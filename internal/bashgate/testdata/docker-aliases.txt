@@ -1,0 +1,59 @@
+# The lines "Aliases:" in the help texts of docker 29.10.2 in the sandbox image, each group once.
+docker build, docker builder build, docker image build, docker buildx b
+docker buildx bake, docker buildx f
+docker checkpoint ls, docker checkpoint list
+docker checkpoint rm, docker checkpoint remove
+docker compose bridge transformations list, docker compose bridge transformations ls
+docker config ls, docker config list
+docker config rm, docker config remove
+docker container attach, docker attach
+docker container commit, docker commit
+docker container cp, docker cp
+docker container create, docker create
+docker container diff, docker diff
+docker container exec, docker exec
+docker container export, docker export
+docker container kill, docker kill
+docker container logs, docker logs
+docker container ls, docker container list, docker container ps, docker ps
+docker container pause, docker pause
+docker container port, docker port
+docker container rename, docker rename
+docker container restart, docker restart
+docker container rm, docker container remove, docker rm
+docker container run, docker run
+docker container start, docker start
+docker container stats, docker stats
+docker container stop, docker stop
+docker container top, docker top
+docker container unpause, docker unpause
+docker container update, docker update
+docker container wait, docker wait
+docker context ls, docker context list
+docker context rm, docker context remove
+docker image history, docker history
+docker image import, docker import
+docker image load, docker load
+docker image ls, docker image list, docker images
+docker image pull, docker pull
+docker image push, docker push
+docker image rm, docker image remove, docker rmi
+docker image save, docker save
+docker image tag, docker tag
+docker network ls, docker network list
+docker network rm, docker network remove
+docker node ls, docker node list
+docker node rm, docker node remove
+docker plugin ls, docker plugin list
+docker plugin rm, docker plugin remove
+docker secret ls, docker secret list
+docker secret rm, docker secret remove
+docker service ls, docker service list
+docker service rm, docker service remove
+docker stack deploy, docker stack up
+docker stack ls, docker stack list
+docker stack rm, docker stack remove, docker stack down
+docker system events, docker events
+docker system info, docker info
+docker volume ls, docker volume list
+docker volume rm, docker volume remove

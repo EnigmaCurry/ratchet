@@ -1,6 +1,7 @@
 package bashgate
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -141,6 +142,64 @@ func TestDockerRemoveIsRm(t *testing.T) {
 	for _, of := range []string{"secret", "volume", "container", "checkpoint"} {
 		if decide("docker "+of+" list a", true, model.BashApprovalRule{Action: "ask", Pattern: "docker " + of + " ls*"}) != ActionAsk {
 			t.Errorf("docker %s list gets past the rule for ls", of)
+		}
+	}
+}
+
+// TestDockerAliases: an ask rule for one name of a command holds for its other names, as
+// docker's help lists them, and an allow rule does not.
+func TestDockerAliases(t *testing.T) {
+	list, err := os.ReadFile("testdata/docker-aliases.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, count := 0, 0
+	for _, line := range strings.Split(strings.TrimSpace(string(list)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		groups++
+		names := strings.Split(line, ", ")
+		for _, a := range names {
+			for _, b := range names {
+				ask, allow := model.BashApprovalRule{Action: "ask", Pattern: a + " *"}, model.BashApprovalRule{Action: "allow", Pattern: a + " *"}
+				sub := strings.TrimPrefix(b, "docker ")
+				for _, cmd := range []string{b + " x", b + " -f x", "docker -D " + sub + " x", "docker --log-level debug " + sub + " x", "docker -l debug " + sub + " x", "docker --context=a " + sub + " x", "podman " + sub + " x"} {
+					count++
+					rule := ask
+					if strings.HasPrefix(cmd, "podman") {
+						rule.Pattern = "podman" + strings.TrimPrefix(rule.Pattern, "docker")
+					}
+					exact := model.BashApprovalRule{Action: "allow", Pattern: cmd}
+					if d := g15decide(cmd, true, []model.BashApprovalRule{rule, exact}); d.Action != ActionAsk || !strings.Contains(d.Reason, rule.Pattern) {
+						t.Errorf("ask %q: %q: %s %s", rule.Pattern, cmd, d.Action, d.Reason)
+					}
+					if a != b && !strings.HasPrefix(cmd, a+" ") {
+						if with, without := g15decide(cmd, false, []model.BashApprovalRule{allow}), g15decide(cmd, false, nil); with.Action != without.Action {
+							t.Errorf("allow %q lets %q run", allow.Pattern, cmd)
+						}
+					}
+				}
+			}
+		}
+	}
+	if groups < 50 {
+		t.Errorf("only %d groups", groups)
+	}
+	t.Logf("%d groups, %d commands", groups, count)
+	for cmd, rule := range map[string]string{
+		`docker container "$X" a`: "docker rm *", `docker "$X" rm a`: "docker rmi *", "docker $X remove a": "docker container rm *", "docker image $X a": "docker rmi *", "/usr/bin/docker container remove a": "docker rm *",
+		"docker container rm -f a": "docker rm -f *", "docker ps -a": "docker container ls*", "docker 'container' rm a": "docker rm *",
+	} {
+		if d := g15decide(cmd, true, []model.BashApprovalRule{{Action: "ask", Pattern: rule}, {Action: "allow", Pattern: "*"}}); d.Action != ActionAsk {
+			t.Errorf("ask %q: %q runs", rule, cmd)
+		}
+	}
+	// Another command is no alias, and a name of a container is not read as one.
+	for cmd, rule := range map[string]string{"docker volume ls": "docker ps*", "docker container ls": "docker images*", "docker inspect rm": "docker rm*", "docker ps": "docker rm *", "docker logs ps": "docker container ls*"} {
+		with, without := g15decide(cmd, true, []model.BashApprovalRule{{Action: "ask", Pattern: rule}}), g15decide(cmd, true, nil)
+		if with.Action != without.Action {
+			t.Errorf("ask %q: %q asks: %s", rule, cmd, with.Reason)
 		}
 	}
 }

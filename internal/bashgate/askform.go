@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -42,6 +43,9 @@ func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, re
 		out = append(out, subcommandTemplate(base))
 		if short := dockerShortForm(base); short != nil {
 			out = append(out, subcommandTemplate(short))
+		}
+		for _, ws := range dockerAliasForms(base) {
+			out = append(out, subcommandTemplate(ws))
 		}
 	}
 	if len(redirs) > 0 { // `dd > /dev/sda` has no words after the name
@@ -114,6 +118,94 @@ func dockerShortForm(words []parsedWord) []parsedWord {
 		short[i] = staticWord(to)
 	}
 	return short
+}
+
+// dockerAliases has the names of one command in each part, from the lines "Aliases:" of
+// docker's help texts. In the table X in {X} stands for each of the words in front.
+var dockerAliases = parseDockerAliases(`
+	attach commit cp create diff exec export kill logs pause port rename restart run start stats stop top unpause update wait: {X}, container {X}
+	history import load pull push save tag: {X}, image {X}
+	checkpoint config context network node plugin secret service stack volume: {X} ls, {X} list
+	checkpoint config context network node plugin secret service volume: {X} rm, {X} remove
+	-: ps, container ls, container list, container ps
+	-: rm, container rm, container remove
+	-: images, image ls, image list
+	-: rmi, image rm, image remove
+	-: build, builder build, image build, buildx build, buildx b
+	-: buildx bake, buildx f
+	-: compose bridge transformations ls, compose bridge transformations list
+	-: stack rm, stack remove, stack down
+	-: stack deploy, stack up
+	-: events, system events
+	-: info, system info
+`)
+
+func parseDockerAliases(table string) [][][]string {
+	var groups [][][]string
+	for _, line := range strings.Split(strings.TrimSpace(table), "\n") {
+		names, forms, _ := strings.Cut(line, ":")
+		for _, name := range strings.Fields(names) {
+			var group [][]string
+			for _, form := range strings.Split(forms, ",") {
+				group = append(group, strings.Fields(strings.ReplaceAll(form, "{X}", name)))
+			}
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+// dockerAliasForms writes docker container remove x as docker rm x and as docker container
+// rm x, and so on. Options in front, and a word behind one, which could be its value, are
+// passed over. In docker container $X y the variable stands for the whole rest of a name,
+// so without the word container that can be every other name; docker $X y can be already.
+func dockerAliasForms(words []parsedWord) [][]parsedWord {
+	if !hasField("docker podman nerdctl", words[0].text) {
+		return nil
+	}
+	var out [][]parsedWord
+	for at := 1; at < len(words); at++ {
+		rest := words[at:]
+		if len(rest) > 1 && !rest[0].dynamic && rest[1].dynamic && slices.ContainsFunc(dockerAliases, func(group [][]string) bool {
+			return slices.ContainsFunc(group, func(name []string) bool { return len(name) > 1 && name[0] == rest[0].text })
+		}) {
+			out = append(out, slices.Concat(words[:at], rest[1:]))
+		}
+		for _, group := range dockerAliases {
+			for i, name := range group {
+				if !startsWithName(rest, name) {
+					continue
+				}
+				for j, other := range group {
+					if i == j {
+						continue
+					}
+					form := slices.Clone(words[:at])
+					for _, w := range other {
+						form = append(form, staticWord(w))
+					}
+					out = append(out, append(form, rest[len(name):]...))
+				}
+			}
+		}
+		option := func(w parsedWord) bool { return w.dynamic || strings.HasPrefix(w.text, "-") }
+		if !option(words[at]) && (at == 1 || !option(words[at-1])) {
+			break
+		}
+	}
+	return out
+}
+
+func startsWithName(words []parsedWord, name []string) bool {
+	if len(words) < len(name) {
+		return false
+	}
+	for i, w := range name {
+		if words[i].dynamic || words[i].text != w {
+			return false
+		}
+	}
+	return true
 }
 
 // pathForms returns the words with paths cleaned up (`//`, `/./`, `x/../`) and ~
