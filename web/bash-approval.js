@@ -1020,15 +1020,6 @@ export function validateBashApprovalPolicyDraft(draft) {
   };
 }
 
-export function reorderRule(rules, idx, delta) {
-  const list = Array.isArray(rules) ? rules.slice() : [];
-  const next = idx + delta;
-  if (idx < 0 || idx >= list.length || next < 0 || next >= list.length) return list;
-  const [item] = list.splice(idx, 1);
-  list.splice(next, 0, item);
-  return list;
-}
-
 // Linear-time glob matcher matching internal/bashgate.MatchGlob semantics
 // (* crosses / and whitespace, ? matches any single rune, [...] char classes, \ escapes).
 export function matchBashGlob(pattern, text) {
@@ -1478,17 +1469,18 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
   const r = rule || { action: "ask", pattern: "", comment: "" };
   const action = String(r.action || "ask").toLowerCase() === "allow" ? "allow" : "ask";
   const note = renderBashApprovalRuleNoteHTML(r, { esc });
+  const noteId = escAttr(`pod-ba-rule-note-${opts.noteId ?? idx}`); // unique in the page, wherever the row is moved to
   return `<div class="pod-ba-rule-row" data-ba-rule-row="${idx}">
     <select class="pod-ba-action" aria-label="Rule action">
       <option value="ask" ${action === "ask" ? "selected" : ""}>Ask</option>
       <option value="allow" ${action === "allow" ? "selected" : ""}>Allow</option>
     </select>
-    <input type="text" class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${idx}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
+    <input type="text" class="pod-ba-pattern mono" aria-describedby="${noteId}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
     <input type="text" class="pod-ba-comment" value="${escAttr(r.comment || "")}" placeholder="Optional note" maxlength="160" aria-label="Rule note">
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
-    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" aria-live="polite" aria-atomic="true">${note}</div>
+    <div class="pod-ba-rule-note small" id="${noteId}" aria-live="polite" aria-atomic="true">${note}</div>
   </div>`;
 }
 

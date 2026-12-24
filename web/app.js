@@ -4,7 +4,6 @@ import {
   normalizeBashApprovalPolicy,
   bashApprovalPolicyToSave,
   validateBashApprovalPolicyDraft,
-  reorderRule,
   patternSubsumesAskRule,
   bashApprovalModeMeta,
   parseBashApprovalPrompt,
@@ -21246,25 +21245,39 @@ function collectPodBashApprovalDraftFromDOM(root) {
   };
 }
 
+// renderPodBashApprovalRulesIntoDOM shows these rules. Rows in front of and behind what
+// changes stay in the page: a screen reader announces the note of every new row.
+let podBashApprovalNoteSeq = 0;
 function renderPodBashApprovalRulesIntoDOM(root, rules) {
   const listEl = root ? root.querySelector("#pod-ba-rules-list") : null;
   if (!listEl) return;
-  listEl.innerHTML = rules
-    .map((r, i) => renderBashApprovalRuleRowHTML(r, i, rules.length, { esc, escAttr }))
+  const rows = [...listEl.querySelectorAll(".pod-ba-rule-row")];
+  const shown = collectPodBashApprovalDraftFromDOM(root).rules;
+  const same = (a, b) => ["action", "pattern", "comment"].every((k) => (a[k] || "") === (b[k] || ""));
+  const most = Math.min(shown.length, rules.length);
+  let head = 0;
+  while (head < most && same(shown[head], rules[head])) head++;
+  let tail = 0;
+  while (tail < most - head && same(shown[shown.length - 1 - tail], rules[rules.length - 1 - tail])) tail++;
+  rows.slice(head, rows.length - tail).forEach((row) => row.remove());
+  const html = rules
+    .slice(head, rules.length - tail)
+    .map((r, i) => renderBashApprovalRuleRowHTML(r, head + i, rules.length, { esc, escAttr, noteId: `new-${++podBashApprovalNoteSeq}` }))
     .join("");
+  if (head) rows[head - 1].insertAdjacentHTML("afterend", html);
+  else listEl.insertAdjacentHTML("afterbegin", html);
   clearPodBashApprovalTest(root);
   syncPodBashApprovalRuleButtons(root);
 }
 
 function addPodBashApprovalRuleRow(root = $("#modal-root")) {
   if (!root) return;
-  const draft = collectPodBashApprovalDraftFromDOM(root);
-  if (draft.rules.length >= MAX_BASH_APPROVAL_RULES) {
+  const { rules } = collectPodBashApprovalDraftFromDOM(root);
+  if (rules.length >= MAX_BASH_APPROVAL_RULES) {
     toast(`Maximum ${MAX_BASH_APPROVAL_RULES} rules reached.`, "error");
     return;
   }
-  draft.rules.push({ action: "ask", pattern: "", comment: "" });
-  renderPodBashApprovalRulesIntoDOM(root, draft.rules);
+  renderPodBashApprovalRulesIntoDOM(root, [...rules, { action: "ask", pattern: "", comment: "" }]);
   const rows = root.querySelectorAll("#pod-ba-rules-list .pod-ba-rule-row");
   const last = rows[rows.length - 1];
   const pat = last ? last.querySelector(".pod-ba-pattern") : null;
@@ -21284,28 +21297,19 @@ function removePodBashApprovalRuleRow(btnEl, root = $("#modal-root")) {
   if (target && typeof target.focus === "function") target.focus();
 }
 
+// movePodBashApprovalRuleRow moves the row itself, so no other one is new to a screen reader.
 function movePodBashApprovalRuleRow(btnEl, delta, root = $("#modal-root")) {
   if (!root) return;
   const row = btnEl && btnEl.closest ? btnEl.closest(".pod-ba-rule-row") : null;
-  if (!row) return;
-  const idx = parseInt(row.dataset.baRuleRow || "-1", 10);
-  const draft = collectPodBashApprovalDraftFromDOM(root);
-  const targetIdx = idx + delta;
-  if (idx < 0 || idx >= draft.rules.length || targetIdx < 0 || targetIdx >= draft.rules.length) return;
-  const next = reorderRule(draft.rules, idx, delta);
-  renderPodBashApprovalRulesIntoDOM(root, next);
-  const movedRow = root.querySelector(`#pod-ba-rules-list .pod-ba-rule-row[data-ba-rule-row="${targetIdx}"]`);
-  if (movedRow) {
-    const preferredSel = delta < 0 ? ".pod-ba-move-up" : ".pod-ba-move-down";
-    const fallbackSel = delta < 0 ? ".pod-ba-move-down" : ".pod-ba-move-up";
-    let focusTarget = movedRow.querySelector(preferredSel);
-    if (!focusTarget || focusTarget.disabled) {
-      focusTarget = movedRow.querySelector(fallbackSel) || movedRow.querySelector(".pod-ba-pattern");
-    }
-    if (focusTarget && typeof focusTarget.focus === "function") {
-      focusTarget.focus();
-    }
-  }
+  const other = row ? (delta < 0 ? row.previousElementSibling : row.nextElementSibling) : null;
+  if (!other) return;
+  if (delta < 0) other.before(row);
+  else other.after(row);
+  clearPodBashApprovalTest(root);
+  syncPodBashApprovalRuleButtons(root);
+  const [same, back] = delta < 0 ? [".pod-ba-move-up", ".pod-ba-move-down"] : [".pod-ba-move-down", ".pod-ba-move-up"];
+  const target = [same, back, ".pod-ba-pattern"].map((sel) => row.querySelector(sel)).find((el) => el && !el.disabled);
+  if (target) target.focus();
 }
 
 function focusPodBashApprovalPresetButton(root) {
