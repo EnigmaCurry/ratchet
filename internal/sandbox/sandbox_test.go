@@ -197,6 +197,7 @@ type fakeDocker struct {
 	// gocryptfsNoMount makes the gocryptfs mount script exit 0 without
 	// mounting anything.
 	gocryptfsNoMount bool
+	nftLost          bool // the rules are loaded, but the answer is that they are not
 	nftFailErr       string
 
 	// podmanInspect makes container inspect answer the way Podman's
@@ -1775,7 +1776,7 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "nft -f -") {
 		f.mu.Lock()
 		missing := f.nftMissing
-		failErr := f.nftFailErr
+		failErr, lost := f.nftFailErr, f.nftLost
 		if !missing && failErr == "" && c != nil {
 			c.nftScripts = append(c.nftScripts, string(stdin))
 		}
@@ -1785,6 +1786,9 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		if failErr != "" {
 			return "", failErr + "\n", 1
+		}
+		if lost {
+			return "", "no answer\n", 1
 		}
 		if len(bytes.TrimSpace(stdin)) == 0 {
 			return "", "nft: empty ruleset\n", 1

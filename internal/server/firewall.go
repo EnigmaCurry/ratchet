@@ -26,15 +26,9 @@ func (s *Server) applyPodFirewallAfterPersist(ctx context.Context, pod model.Pod
 		return "", err
 	}
 	if needsReset {
-		if s.podSSH != nil {
-			s.podSSH.ClosePod(pod.ID)
-		}
-		s.ClosePodPreviewTunnels(pod.ID)
-		s.ClosePodCDPSessions(pod.ID)
-		if err := s.deps.Sandbox.ResetPodVM(ctx, pod); err != nil {
+		if err := s.resetForFirewall(ctx, pod); err != nil {
 			return "", err
 		}
-		s.publishPodVMStatus(ctx, pod)
 		return "restarted", nil
 	}
 	s.publishPodVMStatus(ctx, pod)
@@ -44,7 +38,21 @@ func (s *Server) applyPodFirewallAfterPersist(ctx context.Context, pod model.Pod
 	return "on_next_boot", nil
 }
 
-// firewallWrite is a firewall policy that a request stored, or found stored when it was saved,
+// resetForFirewall ends a running Pod whose container cannot get its firewall policy live.
+func (s *Server) resetForFirewall(ctx context.Context, pod model.Pod) error {
+	if s.podSSH != nil {
+		s.podSSH.ClosePod(pod.ID)
+	}
+	s.ClosePodPreviewTunnels(pod.ID)
+	s.ClosePodCDPSessions(pod.ID)
+	if err := s.deps.Sandbox.ResetPodVM(ctx, pod); err != nil {
+		return err
+	}
+	s.publishPodVMStatus(ctx, pod)
+	return nil
+}
+
+// firewallWrite is a firewall policy that a request stored, or found stored when it came,
 // and has not applied yet.
 type firewallWrite struct {
 	prev   *model.PodEgressPolicy // what the Pod goes back to if that fails
@@ -52,21 +60,49 @@ type firewallWrite struct {
 }
 
 // firewallWrites has the open ones of each Pod, the oldest first. They are added and undone
-// while EditPod has the store, so the order is that of the store. An import stores a policy
+// while EditPod has the store, so the order is that of the store, where a resent policy counts
+// from when it came. failures counts, for each Pod, those that ended without being applied. An import stores a policy
 // too, but only for a Pod without one, which has no open write.
 type firewallWrites struct {
 	mu   sync.Mutex
 	open map[string][]*firewallWrite
+
+	failures map[string]int
 }
 
-func (f *firewallWrites) add(podID string, prev *model.PodEgressPolicy, resent bool) *firewallWrite {
+func (f *firewallWrites) failuresOf(podID string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.open == nil {
-		f.open = map[string][]*firewallWrite{}
+	return f.failures[podID]
+}
+
+// resend adds the policy sent, which was the stored one when its request came, with failures
+// failures before it. If cur has replaced it by now, and that is not applied yet, it is added
+// before that one, which so goes back to it. If cur is there to stay, w is nil: a change is
+// newer, and then the policy sent changes nothing, but if it can have been taken back since,
+// known is false.
+func (f *firewallWrites) resend(podID string, sent, cur *model.PodEgressPolicy, failures int) (w *firewallWrite, known bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	open := f.open[podID]
+	i := len(open)
+	if !sameJSON(sent, cur) {
+		for i--; i >= 0 && !sameJSON(open[i].prev, sent); i-- {
+		}
+		if i < 0 {
+			return nil, f.failures[podID] == failures
+		}
 	}
-	w := &firewallWrite{prev: prev, resent: resent}
-	f.open[podID] = append(f.open[podID], w)
+	w = &firewallWrite{prev: sent, resent: true}
+	f.set(podID, slices.Insert(open, i, w))
+	return w, true
+}
+
+func (f *firewallWrites) add(podID string, prev *model.PodEgressPolicy) *firewallWrite {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := &firewallWrite{prev: prev}
+	f.set(podID, append(f.open[podID], w))
 	return w
 }
 
@@ -88,6 +124,10 @@ func (f *firewallWrites) failed(podID string, w *firewallWrite) (prev *model.Pod
 	if i < 0 {
 		return nil, false
 	}
+	if f.failures == nil {
+		f.failures = map[string]int{}
+	}
+	f.failures[podID]++
 	if last = i == len(open)-1; !last {
 		open[i+1].prev = w.prev
 	}
@@ -96,6 +136,9 @@ func (f *firewallWrites) failed(podID string, w *firewallWrite) (prev *model.Pod
 }
 
 func (f *firewallWrites) set(podID string, open []*firewallWrite) {
+	if f.open == nil {
+		f.open = map[string][]*firewallWrite{}
+	}
 	if len(open) == 0 {
 		delete(f.open, podID)
 	} else {
@@ -112,26 +155,58 @@ func (s *Server) applyFirewallWrite(ctx context.Context, pod model.Pod, w *firew
 		s.firewallWrites.applied(pod.ID, w)
 		return applied, nil
 	}
-	defer s.firewallWrites.failed(pod.ID, w) // if the store did not get to it
-	undone := false
-	_, stored, uerr := s.deps.Store.EditPod(context.WithoutCancel(ctx), pod.ID, func(model.Pod) (c model.PodChange, _ error) {
-		var prev *model.PodEgressPolicy
-		if prev, undone = s.firewallWrites.failed(pod.ID, w); undone {
-			c.EgressPolicy = &prev
-		}
-		return c, nil
-	})
-	if uerr == nil && undone {
-		s.deps.Sandbox.PodFirewallTakenBack(context.WithoutCancel(ctx), stored, pod.EgressPolicy)
-	}
+	back := s.takeBackFirewall(ctx, pod, w, true)
 	switch {
-	case uerr != nil:
-		log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", pod.ID, uerr)
+	case back.err != nil:
 		err = fmt.Errorf("%w; the policy could not be taken back either, so what is stored may not be what is applied", err)
-	case !undone && !errors.Is(err, model.ErrFirewallChanged):
+	case back.again != nil:
+		err = fmt.Errorf("%w; the policy from before is stored again, but could not be applied again: %w", err, back.again)
+	case back.same:
+		err = fmt.Errorf("%w; the policy stays stored, since another request has sent the same one", err)
+	case !back.undone && !errors.Is(err, model.ErrFirewallChanged):
 		err = fmt.Errorf("%w; meanwhile %w, which stays", err, model.ErrFirewallChanged)
 	}
 	return "", err
+}
+
+// firewallTakenBack is what became of a policy that was not applied. If it is not undone, a
+// newer one is stored, which can be the same.
+type firewallTakenBack struct {
+	undone, same bool
+	again        error // from applying the restored one
+	err          error // from the store
+}
+
+// takeBackFirewall ends w, whose policy is that of pod and is not applied. If nothing was
+// stored since, the Pod gets back the policy from before, also in its container if that can
+// have another one: if w was tried, or the policy changes by this. The client can be gone.
+func (s *Server) takeBackFirewall(ctx context.Context, pod model.Pod, w *firewallWrite, tried bool) (back firewallTakenBack) {
+	ctx = context.WithoutCancel(ctx)
+	defer s.firewallWrites.failed(pod.ID, w) // if the store did not get to it
+	var stored model.Pod
+	_, stored, back.err = s.deps.Store.EditPod(ctx, pod.ID, func(cur model.Pod) (c model.PodChange, _ error) {
+		var prev *model.PodEgressPolicy
+		if prev, back.undone = s.firewallWrites.failed(pod.ID, w); !back.undone {
+			back.same = model.EqualEgressPolicy(cur.EgressPolicy, pod.EgressPolicy)
+		} else if !sameJSON(prev, cur.EgressPolicy) {
+			c.EgressPolicy, tried = &prev, true
+		}
+		return c, nil
+	})
+	if back.err != nil {
+		log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", pod.ID, back.err)
+		return back
+	}
+	if back.undone && tried && s.deps.Sandbox != nil {
+		needsReset, err := s.deps.Sandbox.PodFirewallTakenBack(ctx, stored, pod.EgressPolicy)
+		if err == nil && needsReset {
+			err = s.resetForFirewall(ctx, stored)
+		}
+		if back.again = err; err != nil {
+			log.Printf("ratchet [WARN] pod %s: apply its restored firewall policy: %v", pod.ID, err)
+		}
+	}
+	return back
 }
 
 // firewallErrorStatus is the status of an error of applyFirewallWrite.
@@ -174,7 +249,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 		if s.isPodLocked(cur) {
 			return model.PodChange{}, model.ErrPodLocked
 		}
-		write = s.firewallWrites.add(pod.ID, cur.EgressPolicy, false)
+		write = s.firewallWrites.add(pod.ID, cur.EgressPolicy)
 		return model.PodChange{EgressPolicy: &set}, nil
 	})
 	if err != nil {

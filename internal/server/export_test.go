@@ -97,6 +97,8 @@ func (s *Server) MergePodArchiveSettings(ctx context.Context, podID string, cpus
 	return err
 }
 
+const BootAskReadTimeout = bootAskReadTimeout
+
 // OpenFirewallWrites is how many firewall policies wait to be applied, over all Pods.
 func (s *Server) OpenFirewallWrites() (n int) {
 	s.firewallWrites.mu.Lock()

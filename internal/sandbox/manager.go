@@ -822,13 +822,11 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					return "", false, nil
 				}
 				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
-					if lerr := m.loadPodFirewallRules(ctx, fwInsp.ID, policy); lerr != nil {
+					if lerr := m.loadFirewallLocked(ctx, ps, fwInsp.ID, policy); lerr != nil {
 						_ = m.dropContainerLocked(ctx, ps, pod, insp.ID)
 						m.removePodFirewallLocked(ctx, ps, pod)
 						return "", false, lerr
 					}
-					ps.fwContainerID = fwInsp.ID
-					ps.fwPolicyJSON = policyKey
 				}
 				ps.containerID = insp.ID
 				m.recordRunningContainer(pod, insp)
@@ -907,7 +905,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	podNetMode := netName
 	podHostname := PodHostname(pod)
 	if !isOffline {
-		fwID, ferr := m.bootFirewallSidecarLocked(ctx, ps, pod, netName, rt, policy, policyKey)
+		fwID, ferr := m.bootFirewallSidecarLocked(ctx, ps, pod, netName, rt, policy)
 		if ferr != nil {
 			return "", ferr
 		}
