@@ -77,7 +77,9 @@ class MiniEl {
     this._rawHTML = "";
     this._disabled = false;
     this.checked = "checked" in attrs;
-    this.value = attrs.value !== undefined ? attrs.value : "";
+    this._value = attrs.value !== undefined ? attrs.value : "";
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
     this.hidden = "hidden" in attrs;
     this.validity = { badInput: false };
     this.focus = () => { if (!this._disabled) focusedEl = this; };
@@ -91,10 +93,53 @@ class MiniEl {
       contains: (cls) => String(this.attrs.class || "").split(/\s+/).includes(cls),
     };
   }
+  get value() { return this._value; }
+  set value(v) {
+    this._value = String(v ?? "");
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+  }
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
   get disabled() { return this._disabled; }
   set disabled(v) {
     this._disabled = Boolean(v);
     if (this._disabled && focusedEl === this) focusedEl = bodyEl;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parent) return null;
+    const idx = this.parent.children.indexOf(this);
+    return idx >= 0 ? (this.parent.children[idx + 1] || null) : null;
+  }
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parent) child.remove();
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child, ref) {
+    if (!child) return child;
+    if (child.parent) child.remove();
+    child.parent = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  remove() {
+    if (focusedEl && this.contains(focusedEl)) focusedEl = bodyEl;
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx >= 0) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k === "hidden") this.hidden = false;
   }
   contains(node) {
     let cur = node;
@@ -258,6 +303,7 @@ const sb = {
   console,
   document: {
     body: bodyEl,
+    createElement: (tag) => new MiniEl(tag, {}),
     get activeElement() { return focusedEl || bodyEl; },
   },
   CSS: { escape: (s) => String(s) },
@@ -438,6 +484,10 @@ vm.runInContext(codeFromGo, sb);
   assert.equal(puts.length, 1);
   assert.deepEqual({ ...puts[0].body }, { token_limit: 2500, budget_period: "day" });
   assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob", "focus must be restored to Save Budget on acted-on row after Save");
+  // Unrelated Save Budget on Bob's row must preserve the Initial budget input in place.
+  assert.equal(newLimEl.value, "500k", "unrelated row save must preserve Initial budget draft");
+  newLimEl.value = "";
+  newLimEl.dispatch("input");
 
   // Remove Budget canceled via confirm() -> 0 PUTs, prompt names user and model.
   confirmPrompts.length = 0;
@@ -652,6 +702,256 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(curLim && curLim.value, "9000", "Case 4b: newer GET data must win over late-resolving older GET");
     assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
       "Case 4b: Save Budget under live SSE must focus Save Budget button (not BODY)");
+  }
+
+  // #205 Item 1: In-place row patching preserves half-typed value, caret/selection,
+  // and DOM node identity while updating untouched rows/fields to server values;
+  // a grant revoked elsewhere while being edited stays visible with a clear notice
+  // and refuses save truthfully without sending PUT.
+  {
+    const bobLimBefore = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const charlieLimBefore = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charliePerBefore = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    assert.ok(bobLimBefore && charlieLimBefore && charliePerBefore, "both grant rows must exist");
+
+    // Simulate owner half-typing "777" in Bob's input with caret at position 2.
+    bobLimBefore.focus();
+    bobLimBefore.value = "777";
+    bobLimBefore.dispatch("input");
+    bobLimBefore.setSelectionRange(2, 2);
+
+    // Live SSE update arrives: another admin changed Charlie to 8888/month and Bob to 5555/day.
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 5555, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 8888, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const bobLimAfter = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const charlieLimAfter = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charliePerAfter = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    assert.strictEqual(bobLimAfter, bobLimBefore, "Bob input DOM node must stay in place");
+    assert.strictEqual(charlieLimAfter, charlieLimBefore, "Charlie input DOM node must stay in place");
+    assert.equal(bobLimAfter.value, "777", "half-typed value must survive live SSE reload");
+    assert.equal(bobLimAfter.selectionStart, 2, "caret start must survive live SSE reload");
+    assert.equal(bobLimAfter.selectionEnd, 2, "caret end must survive live SSE reload");
+    assert.strictEqual(focusedEl, bobLimAfter, "focus must remain on Bob input");
+    assert.equal(charlieLimAfter.value, "8888", "untouched field must take server's new value");
+    assert.equal(charliePerAfter.value, "month", "untouched period select must take server's new value");
+    assert.ok(activeModal.querySelector('[data-llm-remove-budget="u-charlie"]'), "untouched row gaining budget must mount Remove Budget");
+
+    // Another admin revokes Bob's grant while owner is still editing "777" at caret 2.
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 8888, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const bobRowRemoved = activeModal.querySelector('[data-grant-user-id="u-bob"]');
+    const bobErr = activeModal.querySelector('[data-budget-error-for="u-bob"]');
+    const bobSaveBtn = activeModal.querySelector('[data-llm-save-budget="u-bob"]');
+    assert.ok(bobRowRemoved && bobRowRemoved.dataset.grantRemoved === "1", "dirty row revoked elsewhere must remain visible and marked removed");
+    assert.strictEqual(activeModal.querySelector('[data-budget-limit-for="u-bob"]'), bobLimBefore, "input node kept while showing removed notice");
+    assert.equal(bobLimBefore.value, "777", "unsaved text kept visible when grant revoked elsewhere");
+    assert.equal(bobLimBefore.selectionStart, 2, "caret kept when grant revoked elsewhere");
+    assert.equal(bobErr.hidden, false, "removed-grant notice must be visible");
+    assert.match(bobErr.textContent, /no longer exists/i);
+    assert.equal(activeModal.querySelector('[data-llm-remove-budget="u-bob"]'), null, "Remove Budget removed on deleted grant row");
+    assert.equal(activeModal.querySelector('[data-llm-revoke-user="u-bob"]'), null, "Revoke removed on deleted grant row");
+    assert.ok(activeModal.querySelector('[data-llm-dismiss-removed="u-bob"]'), "Dismiss button shown on deleted grant row");
+
+    // Clicking Save Budget on the removed row must refuse truthfully with 0 PUT requests.
+    const putsBeforeRefusal = apiCalls.filter((c) => c.method === "PUT").length;
+    bobSaveBtn.dispatch("click");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(apiCalls.filter((c) => c.method === "PUT").length, putsBeforeRefusal, "Save on removed grant must send 0 PUTs");
+    assert.equal(bobErr.hidden, false);
+    assert.match(bobErr.textContent, /no longer exists/i);
+    assert.equal(bobLimBefore.value, "777", "refused save must still keep user text visible");
+
+    // Dismissing the removed draft row removes it cleanly and moves focus inside modal.
+    const dismissBtn = activeModal.querySelector('[data-llm-dismiss-removed="u-bob"]');
+    dismissBtn.dispatch("click");
+    assert.equal(activeModal.querySelector('[data-grant-user-id="u-bob"]'), null, "Dismiss must remove stale row");
+    assert.ok(focusedEl && focusedEl !== bodyEl, "Dismiss must keep focus inside modal");
+  }
+
+  // #205 Item 2: GET /grants failure after mutation keeps data-llm-share-model-id,
+  // renders a focused Retry button, and Retry reloads the dialog cleanly in place.
+  {
+    const modalBefore = activeModal;
+    const charlieLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charlieSave = activeModal.querySelector('[data-llm-save-budget="u-charlie"]');
+    charlieLim.value = "7500";
+    charlieLim.dispatch("input");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 7500, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    let failOnce = true;
+    grantsGetHook = async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("simulated GET /grants 500");
+      }
+      return mockGrantsResp;
+    };
+    charlieSave.dispatch("click");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.strictEqual(activeModal, modalBefore, "dialog must remain open");
+    assert.ok(activeModal.querySelector('[data-llm-share-model-id="m1"]'), "error view must preserve data-llm-share-model-id");
+    assert.match(activeModal.querySelector(".ws-error").textContent, /simulated GET \/grants 500/);
+    const retryBtn = activeModal.querySelector("#llm-share-retry-btn");
+    assert.ok(retryBtn && !retryBtn.disabled, "Retry button must be present and enabled");
+    assert.strictEqual(focusedEl, retryBtn, "Retry button must be focused");
+
+    retryBtn.dispatch("click");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    grantsGetHook = null;
+    assert.strictEqual(activeModal, modalBefore, "Retry must keep the same dialog");
+    assert.equal(activeModal.querySelector(".ws-error"), null, "error must clear after Retry succeeds");
+    assert.equal(activeModal.querySelector('[data-budget-limit-for="u-charlie"]').value, "7500", "Retry must show persisted 7500");
+    assert.ok(focusedEl && focusedEl !== bodyEl, "Retry must focus a control inside the reloaded dialog");
+  }
+
+  // #205 R2 Item 1: Reverting an edited field back to its server value clears data-dirty
+  // so subsequent remote updates apply and a remote revoke removes the row cleanly.
+  {
+    const chLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const chPer = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    chLim.value = "75000";
+    chLim.dispatch("input");
+    chLim.value = "7500";
+    chLim.dispatch("input");
+    chPer.value = "day";
+    chPer.dispatch("change");
+    chPer.value = "month";
+    chPer.dispatch("change");
+    assert.equal(chLim.dataset.dirty, "", "reverted limit must clear data-dirty");
+    assert.equal(chPer.dataset.dirty, "", "reverted period must clear data-dirty");
+
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 6666, budget_period: "day", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(chLim.value, "6666", "reverted limit must take remote update");
+    assert.equal(chPer.value, "day", "reverted period must take remote update");
+  }
+
+  // #205 R2 Item 2: Inserting a newly shared user while a kept removed row sits at index 0
+  // must preserve API order for active rows rather than prepending above everyone.
+  {
+    const chLim = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    chLim.value = "1234";
+    chLim.dispatch("input");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    const ids = activeModal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
+    assert.deepEqual(ids, ["u-charlie", "u-bob", "u-dave"], "active rows [bob, dave] must stay in API order after kept removed row");
+    activeModal.querySelector('[data-llm-dismiss-removed="u-charlie"]').dispatch("click");
+    const idsAfterDismiss = activeModal.querySelectorAll(".llm-share-grant-row").map((r) => r.dataset.grantUserId);
+    assert.deepEqual(idsAfterDismiss, ["u-bob", "u-dave"], "after dismiss, DOM order matches API order");
+  }
+
+  // #205 R2 Item 3: Dirty field hiding a newer server value shows a polite plain-text hint.
+  {
+    const bobLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const bobHint = activeModal.querySelector('[data-budget-hint-for="u-bob"]');
+    assert.ok(bobHint && bobHint.getAttribute("aria-live") === "polite", "polite hint element must exist");
+    bobLim.value = "7777";
+    bobLim.dispatch("input");
+    assert.equal(bobHint.hidden, true, "no hint before remote change");
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(bobLim.value, "7777");
+    assert.equal(bobHint.hidden, false);
+    assert.equal(bobHint.textContent, "Changed elsewhere to 8,888 per day");
+  }
+
+  // #205 R3 Item 1: Counterexample 2 — revoke dirty row, share later user, re-share dirty row ->
+  // active DOM order MUST equal API order without moving the focused row.
+  {
+    const daveLim = activeModal.querySelector('[data-budget-limit-for="u-dave"]');
+    const bobLim = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const bobRow = activeModal.querySelector('[data-grant-user-id="u-bob"]');
+    daveLim.value = "9123";
+    daveLim.dispatch("input");
+    bobLim.focus();
+
+    // Revoke dave elsewhere (kept removed), share erin (after bob), then re-share dave (between bob and erin).
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-dave", username: "dave", display_name: "Dave" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 1000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const activeIDs = activeModal.querySelectorAll(".llm-share-grant-row")
+      .filter((r) => r.dataset.grantRemoved !== "1")
+      .map((r) => r.dataset.grantUserId);
+    assert.deepEqual(activeIDs, ["u-bob", "u-dave", "u-erin"], "active DOM order must match API order after re-share");
+    assert.strictEqual(focusedEl, bobLim, "focused bob input must stay focused");
+    assert.strictEqual(activeModal.querySelector('[data-grant-user-id="u-bob"]'), bobRow, "bob row identity unchanged");
+  }
+
+  // #205 R3 Item 2: Focused clean field taking a new server value keeps selection clamped to new length.
+  {
+    const erinLim = activeModal.querySelector('[data-budget-limit-for="u-erin"]');
+    erinLim.focus();
+    erinLim.setSelectionRange(2, 2);
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 8888, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-dave", grantee_username: "dave", grantee_display_name: "Dave", bot_count: 0, token_limit: 2000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-erin", grantee_username: "erin", grantee_display_name: "Erin", bot_count: 0, token_limit: 7777, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(erinLim.value, "7777");
+    assert.equal(erinLim.selectionStart, 2);
+    assert.equal(erinLim.selectionEnd, 2);
+
+    erinLim.setSelectionRange(4, 4);
+    mockGrantsResp.grants[2].token_limit = 55;
+    await sb.reloadLLMModelSharingModalBody("m1");
+    assert.equal(erinLim.value, "55");
+    assert.equal(erinLim.selectionStart, 2);
+    assert.equal(erinLim.selectionEnd, 2);
   }
 })().catch((e) => {
   console.error(e);

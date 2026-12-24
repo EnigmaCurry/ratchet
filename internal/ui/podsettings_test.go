@@ -1,0 +1,18 @@
+package ui
+
+import (
+	"os/exec"
+	"testing"
+)
+
+// TestPodSettingsNodeTests runs web/pod-settings.test.mjs: what saving the settings of a
+// Pod sends.
+func TestPodSettingsNodeTests(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	if out, err := exec.Command(nodePath, "--test", "../../web/pod-settings.test.mjs").CombinedOutput(); err != nil {
+		t.Fatalf("node --test web/pod-settings.test.mjs failed: %v\n%s", err, out)
+	}
+}

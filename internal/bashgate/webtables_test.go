@@ -159,6 +159,17 @@ func TestCutGitSubcommands(t *testing.T) {
 		"stash":    "apply branch clear create drop list pop push save show store",
 		"remote":   "add get-url prune remove rename rm set-branches set-head set-url show update",
 		"worktree": "add list lock move prune remove repair unlock",
+		// Below: the first word behind them, an option or not.
+		"branch":        "-d -D --delete -m --move -c --copy -f --force -l --list -a --all -r --remotes -v -vv -lv -ld --verbose --show-current --no-color --merged --contains dev main",
+		"tag":           "-d --delete -a --annotate -s --sign -m -f --force -l --list -n5 --sort=x --contains v1 dev",
+		"config":        "--get --get-all --get-regexp -l --list --global --local --system --unset --add --edit -e set user.name core.pager",
+		"-C d branch":   "-d dev -l",
+		"config --get":  "user.name --global -l",
+		"branch -l":     "dev -d --all",
+		"stash -q":      "a -m",
+		"stash push":    "a -m -u --quiet --include-untracked",
+		"stash list":    "a --oneline -p",
+		"worktree list": "a --porcelain -v -z",
 	}
 	var rules []string
 	var asks []bool

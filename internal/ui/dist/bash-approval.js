@@ -557,15 +557,21 @@ function gitAsks(args, ends) {
   return n === null ? null : n + 1;
 }
 
-// gitCutWordAsks reports whether no subcommand of git that can run begins with cut, the
-// word a wildcard stands in: git reb*, git stash dr*.
+// gitCutWordAsks reports whether git asks for every word that begins with cut, the word a
+// wildcard stands in: git reb*, git stash dr*, git branch -d*, git tag v*.
 function gitCutWordAsks(args, cut) {
-  if (cut === "" || cut.startsWith("-")) return false;
   const { at } = globalOptionsAsk(GLOBAL_OPTIONS.git, args, false);
+  if (cut === "" || cut === "-" || at > args.length) return false; // "-" can become --
   const path = args.slice(at);
-  if (at > args.length || path.length > 1 || (path.length && path[0].startsWith("-"))) return false;
+  const isOption = cut.startsWith("-");
   const known = Object.keys(OPTION_TABLES).filter((k) => k.startsWith(["git", ...path, ""].join(" ")));
-  return (path.length === 0 || known.length > 0) && !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+  if (!isOption && path.length < 2 && known.length) return !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+  if (!path.length) return false;
+  // What the readers say of an operand or of unknown letters stays true of a longer word.
+  // Only an option can become another one that they know.
+  const table = OPTION_TABLES[`git ${path.slice(0, 2).join(" ")}`] || OPTION_TABLES[`git ${path[0]}`] || {};
+  const words = [table.none, table.value, table.optional].flatMap((list) => (list || "").split(" ")).filter((o) => isOption && o.startsWith(cut));
+  return [cut, ...words].every((word) => [true, false].every((ends) => gitAsks([...path, word], ends) !== null));
 }
 
 // gitConfigAsks is checkGitConfigShape in Go: it runs with one --get NAME or --list, and
@@ -1012,15 +1018,6 @@ export function validateBashApprovalPolicyDraft(draft) {
       rules,
     },
   };
-}
-
-export function reorderRule(rules, idx, delta) {
-  const list = Array.isArray(rules) ? rules.slice() : [];
-  const next = idx + delta;
-  if (idx < 0 || idx >= list.length || next < 0 || next >= list.length) return list;
-  const [item] = list.splice(idx, 1);
-  list.splice(next, 0, item);
-  return list;
 }
 
 // Linear-time glob matcher matching internal/bashgate.MatchGlob semantics
@@ -1472,17 +1469,18 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
   const r = rule || { action: "ask", pattern: "", comment: "" };
   const action = String(r.action || "ask").toLowerCase() === "allow" ? "allow" : "ask";
   const note = renderBashApprovalRuleNoteHTML(r, { esc });
+  const noteId = escAttr(`pod-ba-rule-note-${opts.noteId ?? idx}`); // unique in the page, wherever the row is moved to
   return `<div class="pod-ba-rule-row" data-ba-rule-row="${idx}">
     <select class="pod-ba-action" aria-label="Rule action">
       <option value="ask" ${action === "ask" ? "selected" : ""}>Ask</option>
       <option value="allow" ${action === "allow" ? "selected" : ""}>Allow</option>
     </select>
-    <input type="text" class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${idx}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
+    <input type="text" class="pod-ba-pattern mono" aria-describedby="${noteId}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
     <input type="text" class="pod-ba-comment" value="${escAttr(r.comment || "")}" placeholder="Optional note" maxlength="160" aria-label="Rule note">
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
-    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" aria-live="polite" aria-atomic="true">${note}</div>
+    <div class="pod-ba-rule-note small" id="${noteId}" aria-live="polite" aria-atomic="true">${note}</div>
   </div>`;
 }
 

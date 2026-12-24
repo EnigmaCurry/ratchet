@@ -8,7 +8,6 @@ import {
   STARTER_BASH_APPROVAL_RULES,
   normalizeBashApprovalPolicy,
   validateBashApprovalPolicyDraft,
-  reorderRule,
   matchBashGlob,
   patternSubsumesAskRule,
   parseBashApprovalPrompt,
@@ -96,13 +95,6 @@ test("validateBashApprovalPolicyDraft catches invalid timeout, mode, and pattern
   assert.equal(ok.ok, true);
   assert.equal(ok.policy.timeout_hours, 0);
   assert.equal(ok.policy.rules.length, 1);
-});
-
-test("reorderRule moves items cleanly within bounds", () => {
-  const rules = [{ pattern: "a" }, { pattern: "b" }, { pattern: "c" }];
-  assert.deepEqual(reorderRule(rules, 1, -1).map((r) => r.pattern), ["b", "a", "c"]);
-  assert.deepEqual(reorderRule(rules, 1, 1).map((r) => r.pattern), ["a", "c", "b"]);
-  assert.deepEqual(reorderRule(rules, 0, -1).map((r) => r.pattern), ["a", "b", "c"]);
 });
 
 test("computeBashApprovalState stays active across user_message and clears on decision or expiry", () => {
@@ -242,7 +234,7 @@ test("a mode the owner chose is sent, also when the page knows it already", () =
   assert.equal(bashApprovalPolicyToSave({ mode: "off", rules: [] }, null, false), undefined);
   // The dialog says when the owner chose one.
   assert.match(appJS, /modeSel\.addEventListener\("change", \(\) => \{\s*modeSel\.dataset\.chosen = "1";/);
-  assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1"\);/);
+  assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1" /);
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {
@@ -339,6 +331,102 @@ test("a note is announced after a pause in the typing, and only when it changed"
   const wire = appJS;
   assert.match(wire, /"input", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\), 400\)/);
   assert.match(wire, /"change", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\)\)/);
+});
+
+// The list of rules, with rows that know their neighbours.
+function fakeRuleList(patterns) {
+  const list = { rows: [], drawn: [] };
+  const row = (r, id) => {
+    const parts = {};
+    for (const c of ["move-up", "move-down", "remove"]) parts[`.pod-ba-${c}`] = fakeEl({ disabled: false });
+    parts[".pod-ba-action"] = fakeEl({ value: r.action || "ask" });
+    parts[".pod-ba-pattern"] = fakeEl({ value: r.pattern });
+    parts[".pod-ba-comment"] = fakeEl({ value: r.comment || "" });
+    const el = fakeEl({ id }, parts);
+    const put = (at, els) => { for (const e of els) e.remove(); list.rows.splice(list.rows.indexOf(el) + at, 0, ...els); };
+    Object.assign(el, {
+      closest: () => el,
+      remove() { list.rows = list.rows.filter((x) => x !== el); },
+      before: (e) => put(0, [e]),
+      after: (e) => put(1, [e]),
+      insertAdjacentHTML(where, html) { assert.equal(where, "afterend"); put(1, list.parse(html)); },
+    });
+    Object.defineProperties(el, {
+      previousElementSibling: { get: () => list.rows[list.rows.indexOf(el) - 1] || null },
+      nextElementSibling: { get: () => list.rows[list.rows.indexOf(el) + 1] || null },
+    });
+    return el;
+  };
+  list.parse = (html) => (html ? html.split("\n") : []).map((line) => {
+    const { r, id } = JSON.parse(line);
+    list.drawn.push(r.pattern);
+    return row(r, id);
+  });
+  list.rows = patterns.map((pattern, i) => row({ action: "allow", pattern }, i));
+  const listEl = fakeEl({
+    querySelectorAll: () => list.rows,
+    insertAdjacentHTML(where, html) { assert.equal(where, "afterbegin"); list.rows.unshift(...list.parse(html)); },
+  });
+  list.root = fakeEl({ querySelectorAll: () => list.rows }, { "#pod-ba-rules-list": listEl, "#pod-ba-test-result": fakeEl() });
+  const names = ["renderPodBashApprovalRulesIntoDOM", "addPodBashApprovalRuleRow", "removePodBashApprovalRuleRow", "movePodBashApprovalRuleRow", "retirePodBashApprovalRule",
+    "collectPodBashApprovalDraftFromDOM", "syncPodBashApprovalRuleButtons", "clearPodBashApprovalTest"];
+  list.app = { esc: (x) => x, escAttr: (x) => x, $: () => list.root, toast() {}, retiredRuleInfo, MAX_BASH_APPROVAL_RULES: 200, podBashApprovalNoteSeq: 0,
+    renderBashApprovalRuleRowHTML: (r, i, n, { noteId }) => JSON.stringify({ r, id: noteId }) };
+  // Rows are one line of JSON each here.
+  const code = names.map((n) => extractAppFunction(appJS, n)).join("\n").replace('.join("")', '.join("\\n")');
+  vm.runInNewContext(`${code}\nObject.assign(globalThis, { ${names.join(", ")} });`, list.app);
+  list.app.syncPodBashApprovalRuleButtons(list.root);
+  list.patterns = () => list.rows.map((r) => r.querySelector(".pod-ba-pattern").value);
+  return list;
+}
+
+test("adding or moving a rule leaves the rows of the others in the page", () => {
+  const list = fakeRuleList(["a", "b", "c"]);
+  const [a, b, c] = list.rows;
+  const button = (row, name) => row.querySelector(`.pod-ba-${name}`);
+  list.app.movePodBashApprovalRuleRow(b, -1, list.root);
+  assert.deepEqual(list.rows, [b, a, c]);
+  assert.equal(button(b, "move-up").disabled, true);
+  assert.equal(button(b, "move-down").focused, 1, "up is disabled at the top");
+  assert.equal(button(a, "move-up").disabled, false);
+  list.app.movePodBashApprovalRuleRow(b, -1, list.root);
+  assert.deepEqual(list.rows, [b, a, c]);
+  list.app.movePodBashApprovalRuleRow(a, 1, list.root);
+  assert.deepEqual(list.rows, [b, c, a]);
+  assert.equal(button(a, "move-up").focused, 1);
+  list.app.movePodBashApprovalRuleRow(a, -1, list.root);
+  assert.equal(button(a, "move-up").focused, 2, "the same button while it works");
+  assert.deepEqual(list.rows.map((r) => r.dataset.baRuleRow), ["0", "1", "2"]);
+  assert.deepEqual(list.drawn, []);
+
+  b.querySelector(".pod-ba-pattern").value = "typed";
+  list.app.addPodBashApprovalRuleRow(list.root);
+  assert.deepEqual(list.rows.slice(0, 3), [b, a, c]);
+  assert.deepEqual(list.patterns(), ["typed", "a", "c", ""]);
+  assert.deepEqual(list.drawn, [""]);
+  assert.equal(list.rows[3].querySelector(".pod-ba-pattern").focused, 1);
+  // Two empty rules are alike, and a row that is gone leaves its number free: no id twice.
+  list.app.removePodBashApprovalRuleRow(b, list.root);
+  list.app.addPodBashApprovalRuleRow(list.root);
+  assert.deepEqual(list.rows.slice(0, 2), [a, c]);
+  assert.equal(list.rows.length, 4);
+  assert.equal(new Set(list.rows.map((r) => r.id)).size, 4);
+});
+
+test("an outdated rule is replaced in its place, and a preset draws only what is new", () => {
+  const list = fakeRuleList(["a", "rm *..*", "c"]);
+  const [a, old, c] = list.rows;
+  old.querySelector(".pod-ba-action").value = "ask";
+  const { replacement } = retiredRuleInfo({ action: "ask", pattern: "rm *..*" });
+  list.app.retirePodBashApprovalRule(old, list.root);
+  assert.equal(list.rows[0], a);
+  assert.equal(list.rows.at(-1), c);
+  assert.deepEqual(list.drawn, replacement.map((r) => r.pattern));
+  list.app.renderPodBashApprovalRulesIntoDOM(list.root, [{ action: "ask", pattern: "new" }, { action: "allow", pattern: "c" }]);
+  assert.deepEqual(list.patterns(), ["new", "c"]);
+  assert.equal(list.rows[1], c);
+  list.app.renderPodBashApprovalRulesIntoDOM(list.root, []);
+  assert.deepEqual(list.rows, []);
 });
 
 test("the test box sends every line as written and shows the answer in a live region", async () => {
@@ -673,7 +761,7 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
 test("allow rules that can only match commands which always ask are marked", () => {
-  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git reb*", "git reb*"], ["git stash d*", "git stash d*"], ["git -C d stash dr*", "git -C d stash dr*"], ["git remote ad*", "git remote ad*"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git stash -u *", "git stash -u"], ["git stash --porcelain *", "git stash --porcelain"], ["git remote -u *", "git remote -u"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"],
+  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git reb*", "git reb*"], ["git stash d*", "git stash d*"], ["git -C d stash dr*", "git -C d stash dr*"], ["git remote ad*", "git remote ad*"], ["git branch d*", "git branch d*"], ["git branch -d*", "git branch -d*"], ["git -C d tag v*", "git -C d tag v*"], ["git config s*", "git config s*"], ["git stash -u*", "git stash -u*"], ["git worktree list x*", "git worktree list x*"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git stash -u *", "git stash -u"], ["git stash --porcelain *", "git stash --porcelain"], ["git remote -u *", "git remote -u"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"],
     ["git -C d stash drop *", "git -C d stash drop"], ["git stash -- *", "git stash -- with more words behind it"], ["git tag -- *", "git tag -- with more words behind it"], ["git config --get a *", "git config --get a with more words behind it"], ["git --version *", "git --version with more words behind it"], ["exit 1 *", "exit 1 with more words behind it"], ["git -c a=b *", "git -c"], ["git status -x *", "git status -x"], ["git status -s -bx a *", "git status -s -bx"], ["git tag v1 *", "git tag v1"], ["git remote - *", "git remote -"], ["git clone ext::x *", "git clone ext::x"], ["git config a b *", "git config a"],
     ["node build *", "node build"], ["node '' *", "node ''"], ["python3 --version *", "python3 --version with more words behind it"], ["python3.13 -m *", "python -m"], ["tar build *", "tar build"], ["gtar --to-command=x *", "gtar --to-command=x"], ["curl -K *", "curl -K"], ["ssh -o ProxyCommand=x *", "ssh -o"], ["kubectl --as x *", "kubectl --as"], ["npm --script-shell=x *", "npm --script-shell=x"], ["pnpm run eslint *", "pnpm run eslint"], ["git-lfs *", "git-lfs"], ["printf -v *", "printf -v"], ["curl -w %output{f} *", "curl -w %output{f}"], ["curl -w@f *", "curl -w@f"], ["git clone http::x *", "git clone http::x"], ["git add --all=x *", "git add --all=x"], ["git config --get --get *", "git config --get --get"], ["npm --prefix --x *", "npm --prefix --x"], ["npm install --json true *", "npm install --json true"], ["npm run env *", "npm run env"], ["python3", "python3 alone"], ["node", "node alone"], ["git -C", "git -C alone"], ["git -C d worktree", "git -C d worktree alone"], ["git config --get", "git config --get alone"], ["printf", "printf alone"], ["git stash --porcelain", "git stash --porcelain"], ["perl5.40-x86_64-linux-gnu -e *", "perl -e"], ["cpan5.40-x86_64-linux-gnu *", "cpan"], ["git tag v1", "git tag v1"], ["tar -f", "tar -f alone"]]) {
     const rule = { action: "allow", pattern };
@@ -683,7 +771,7 @@ test("allow rules that can only match commands which always ask are marked", () 
     assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git re*", "git stash*", "git stash p*", "git stash pu*", "git -C d*", "git tag v*", "git status a*", "git stash -*", "git stash -u*", "git remote -v *", "git stash push *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *",
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git re*", "git stash*", "git stash p*", "git stash pu*", "git -C d*", "git branch -*", "git branch --*", "git branch -l*", "git branch --li*", "git branch -l d*", "git tag -*", "git tag -l v*", "git config --g*", "git config --get s*", "git status a*", "git stash -*", "git stash --*", "git stash push a*", "git commit -m a*", "git remote -v *", "git stash push *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *",
     "git status -s *", "git -C *", "git -C d *", "git log -5 *", "git log -n *", "git tag -l v1 *", "git tag *", "git config --get *", "git config --list *", "git config --list", "git config --get a", "git --version", "git push origin *", "git clone https://h/x *", "git clone -- *", "node ./build *", "node a.js *", "bun *", "tar xzf a *", "tar -C *", "curl -w *", "curl -X POST *", "ssh h ls -la *", "ssh -p 2 h ls -x *", "npm install -D *", "npm -- - *", "npm --prefix d run x *", "yarn run build *", "kubectl -n a get --bogus *", "printf %s *", "exit *", "exit 1", "tar --version", "sed -i *", "find -bogus *"]) {
     assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
   }
