@@ -758,10 +758,16 @@ counts messages that a deleted Pod sent to one that exists: those are in use.
 Another one names tables that a newer schema links in a way the check does not
 know, so that it could not check them in full.
 
-Nothing uses the left-over rows: a left-over webhook answers 404, a schedule does
-not run, and a bot's message search does not return left-over messages. Their text
-is still in the database file and its backups, though, and that of messages also in
-its search index, and some of it can be read by whoever has the file:
+No left-over row makes a bot run: a left-over webhook answers 404, a schedule does
+not run, and a bot's message search does not return left-over messages. If the Pod
+of a deleted bot still exists, the bot's webhooks stay in the Pod's webhook list and
+keep their names, so that a new webhook cannot have one of them, and its open command
+approvals are still counted there. Deleting such a webhook from the Pod's webhook
+list removes it.
+
+The text of left-over rows is still in the database file and its backups, that of
+messages also in its search index, and some of it can be read by whoever has the
+file:
 
 - **of a plain Pod:** everything, such as messages, system prompts, webhook secrets
   and the environment values of its bots;
