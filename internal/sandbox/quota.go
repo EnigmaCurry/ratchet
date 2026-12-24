@@ -64,9 +64,30 @@ func (m *SandboxManager) engineCPUs(ctx context.Context) float64 {
 	return float64(localCPUs)
 }
 
-// limits are the caps that pod's settings and the operator's ask for.
+// limits are the limits of pod's own, or the operator's default for a Pod: what a quota
+// must have room for. 0 is none. The operator's maximum is not one, see capAt.
 func (m *SandboxManager) limits(pod model.Pod) podCaps {
+	caps := m.effectiveCaps(pod)
+	if pod.CPULimit <= 0 && m.cfg.DefaultPodCPUs <= 0 {
+		caps.cpus = 0
+	}
+	if pod.MemoryLimitMB <= 0 && m.cfg.DefaultPodMemoryMB <= 0 {
+		caps.memoryMB = 0
+	}
+	return caps
+}
+
+// effectiveCaps are the caps of pod's container if no quota leaves less.
+func (m *SandboxManager) effectiveCaps(pod model.Pod) podCaps {
 	return podCaps{cpus: m.effectiveCPULimit(pod), memoryMB: m.effectiveMemoryLimitMB(pod)}
+}
+
+// capAt is c, but not above most. 0 is no cap, and no bound.
+func capAt[T int64 | float64](c, most T) T {
+	if most > 0 && (c <= 0 || c > most) {
+		return most
+	}
+	return c
 }
 
 // runningCaps are the caps pod's container has, or those it is to get at its next start
@@ -77,14 +98,15 @@ func (m *SandboxManager) runningCaps(pod model.Pod) podCaps {
 	if u, ok := m.runningPods[podKey(pod)]; ok {
 		return u.podCaps
 	}
-	return m.limits(pod)
+	return m.effectiveCaps(pod)
 }
 
 // setQuotaCaps puts into st the caps of a running Pod that it has only because of its
-// owner's quota: none of its settings ask for them.
+// owner's quota: neither its settings nor the operator's set as little.
 func (m *SandboxManager) setQuotaCaps(ctx context.Context, pod model.Pod, st *model.PodVMStatus) {
-	caps, want := m.runningCaps(pod), m.limits(pod)
-	byCPUs, byMemory := caps.cpus > 0 && want.cpus <= 0, caps.memoryMB > 0 && want.memoryMB <= 0
+	caps, want, most := m.runningCaps(pod), m.limits(pod), m.effectiveCaps(pod)
+	byCPUs := want.cpus <= 0 && caps.cpus > 0 && caps.cpus != most.cpus
+	byMemory := want.memoryMB <= 0 && caps.memoryMB > 0 && caps.memoryMB != most.memoryMB
 	if !byCPUs && !byMemory {
 		return
 	}
@@ -489,7 +511,7 @@ func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 // Pods, running or on the way to it, and takes its place there at once, so of
 // several started together no more pass than the quota allows. It returns the caps to
 // start the container with: the Pod's limits or, where it has none and its owner has a
-// quota, what the others leave of that. recordRunningPod makes the place permanent once
+// quota, what the others leave of that, up to the operator's maximum. recordRunningPod makes the place permanent once
 // the container runs. Call release when the start is over: it gives the place back if
 // that did not happen. runningMu is held only to look at the entries, never while waiting
 // for the engine or another lock.
@@ -498,9 +520,10 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 		return podCaps{}, nil, err
 	}
 	caps = m.limits(pod)
+	most := m.effectiveCaps(pod)
 	owner := quotaOwner(pod)
 	if owner == "" {
-		return caps, func() {}, nil
+		return most, func() {}, nil
 	}
 	selfKey := podKey(pod)
 	q, err := m.quotaToCheck(ctx, owner, selfKey)
@@ -532,6 +555,7 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if err != nil {
 		return podCaps{}, nil, err
 	}
+	caps = podCaps{cpus: capAt(caps.cpus, most.cpus), memoryMB: capAt(caps.memoryMB, most.memoryMB)}
 	seq := m.setRunningPodLocked(pod, true, caps)
 	return caps, func() { m.dropRunningPod(selfKey, seq) }, nil
 }
@@ -542,7 +566,8 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 func (m *SandboxManager) checkLimits(pod model.Pod) error {
 	err := model.CheckPodLimits(min(pod.CPULimit, 0), min(pod.MemoryLimitMB, 0))
 	if err == nil {
-		err = model.CheckPodLimits(m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod))
+		limits := m.limits(pod)
+		err = model.CheckPodLimits(limits.cpus, limits.memoryMB)
 	}
 	if err != nil {
 		return fmt.Errorf("the limits of this Pod are not valid, set others in its settings: %w", err)
@@ -682,7 +707,7 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 // lowering one is never refused, not even to a value that is still over a quota that became
 // smaller. A limit that is cleared becomes, if there is a quota, a cap of cur and what is
 // left; one that was not there before leaves the cap as it is, so it does not grow by
-// itself. The place taken is the larger of old and new until the caller records what the
+// itself. Neither is above the operator's maximum. The place taken is the larger of old and new until the caller records what the
 // container then has; undo is for a change that is not made. Caller must hold the Pod's
 // ps.mu.
 func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur podCaps) (caps podCaps, undo func(), err error) {
@@ -742,6 +767,8 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	case q.MaxTotalMemoryMB > 0 && mem == capKeep:
 		caps.memoryMB = cur.memoryMB
 	}
+	most := m.effectiveCaps(pod)
+	caps = podCaps{cpus: capAt(caps.cpus, most.cpus), memoryMB: capAt(caps.memoryMB, most.memoryMB)}
 	if err != nil {
 		return podCaps{}, nil, fmt.Errorf("%w; this Pod is running, so its limits were not raised: stop another Pod, or lower its limits, first", err)
 	}

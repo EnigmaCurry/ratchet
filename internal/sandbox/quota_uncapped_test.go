@@ -420,3 +420,81 @@ func TestStatusShowsTheCaps(t *testing.T) {
 	b.reset(pod)
 	status("reset", 0, 0, 0, 0)
 }
+
+// TestOperatorMaximumBoundsTheCap: a Pod without a limit gets the smaller of the maximum
+// and what is left. Only a limit, its own or the operator's default, must fit whole.
+func TestOperatorMaximumBoundsTheCap(t *testing.T) {
+	ctx := context.Background()
+	bench := func(t *testing.T, mod func(*config.Config)) *limitsBench {
+		b := newLimitsBench(t)
+		b.m, b.f = newTestManager(t, "", mod)
+		b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+		return b
+	}
+	maximum := func(cpus float64, memMB int64) func(*config.Config) {
+		return func(cfg *config.Config) { cfg.MaxPodCPUs, cfg.MaxPodMemoryMB = cpus, memMB }
+	}
+	byQuota := func(b *limitsBench, pod model.Pod, cpus float64, memMB int64) {
+		b.t.Helper()
+		st, err := b.m.PodStatus(ctx, pod)
+		if err != nil || st.QuotaCPUCap != cpus || st.QuotaMemoryCapMB != memMB {
+			b.t.Errorf("shown as the quota's: %v CPUs, %d MiB (%v), want %v, %d", st.QuotaCPUCap, st.QuotaMemoryCapMB, err, cpus, memMB)
+		}
+	}
+	t.Run("above the quota", func(t *testing.T) {
+		b := bench(t, maximum(4, 4096))
+		pod := withLimits(b.a, 0, 0)
+		b.start(pod)
+		b.has("alone", pod, 2, 1024)
+		byQuota(b, pod, 2, 1024)
+	})
+	t.Run("part of the quota", func(t *testing.T) {
+		b := bench(t, maximum(1.5, 768))
+		one, two := withLimits(b.a, 0, 0), withLimits(b.b, 0, 0)
+		b.start(one, two)
+		b.has("the first", one, 1.5, 768)
+		byQuota(b, one, 0, 0)
+		b.has("the second", two, 0.5, 256)
+		byQuota(b, two, 0.5, 256)
+		if _, err := b.change(withLimits(one, 0, 0), 1, 512); err != nil {
+			t.Error(err)
+		}
+		if _, err := b.change(withLimits(one, 1, 512), 0, 0); err != nil {
+			t.Error(err)
+		}
+		b.has("limits cleared", one, 1.5, 768)
+		b.reset(two)
+		b.start(withLimits(two, 0.5, 128))
+		if err := b.m.ApplyPodLimits(ctx, one); err != nil {
+			t.Error(err)
+		}
+		b.has("applied again", one, 1.5, 768)
+	})
+	t.Run("without a quota", func(t *testing.T) {
+		b := bench(t, maximum(1.5, 768))
+		b.quota = UserQuota{}
+		pod := withLimits(b.a, 0, 0)
+		b.start(pod)
+		b.has("started", pod, 1.5, 768)
+		byQuota(b, pod, 0, 0)
+	})
+	t.Run("set while a Pod runs without a cap", func(t *testing.T) {
+		b := bench(t, nil)
+		pod := withLimits(b.a, 0, 0)
+		b.quota = UserQuota{}
+		b.start(pod)
+		b.quota = UserQuota{MaxTotalCPUs: 2, MaxTotalMemoryMB: 1024}
+		b.m.cfg.MaxPodCPUs, b.m.cfg.MaxPodMemoryMB = 1.5, 768
+		if err := b.m.ApplyPodLimits(ctx, pod); err != nil {
+			t.Error(err)
+		}
+		b.has("applied", pod, 1.5, 768)
+	})
+	t.Run("the operator's default", func(t *testing.T) {
+		b := bench(t, func(cfg *config.Config) { cfg.DefaultPodCPUs, cfg.DefaultPodMemoryMB, cfg.MaxPodCPUs = 1.5, 512, 1.8 })
+		one, two := withLimits(b.a, 0, 0), withLimits(b.b, 0, 0)
+		b.start(one)
+		b.has("the first", one, 1.5, 512)
+		b.refused("the second", two, "aggregate CPU quota exceeded")
+	})
+}
