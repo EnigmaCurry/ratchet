@@ -19,10 +19,10 @@ type OrphanRows struct {
 	Sender  bool
 }
 
-// rowLink is a column that holds the id of a row in another table.
+// rowLink is a column that names a row in another table by the column key there.
 type rowLink struct {
-	table, column, parent string
-	setNull               bool // only a reference: the row does not belong to the parent
+	table, column, parent, key string
+	setNull                    bool // only a reference: the row does not belong to the parent
 }
 
 // undeclaredLinks are the parents that the schema does not declare as foreign keys.
@@ -30,12 +30,14 @@ type rowLink struct {
 // llm_usage_daily, llm_budget_notices, matrix_cleanup, bots.task_requester_*), settings
 // that can name something gone (the llm_model_id columns, bots.active_checkpoint_id),
 // users, whom Ratchet never deletes and who need no row in every auth mode, and the
-// search index, which Open repairs.
+// search index: Open takes out what has no message. The messages of a deleted bot in a
+// plain Pod that exists it puts back in, but SearchMessagesFTS returns none of a bot
+// that is gone.
 var undeclaredLinks = []rowLink{
-	{table: "bots", column: "parent_bot_id", parent: "bots"},
-	{table: "task_chains", column: "pod_id", parent: "pods"},
-	{table: "cached_bot_memory", column: "bot_id", parent: "bots"},
-	{table: "cached_pod_skills", column: "pod_id", parent: "pods"},
+	{table: "bots", column: "parent_bot_id", parent: "bots", key: "id"},
+	{table: "task_chains", column: "pod_id", parent: "pods", key: "id"},
+	{table: "cached_bot_memory", column: "bot_id", parent: "bots", key: "id"},
+	{table: "cached_pod_skills", column: "pod_id", parent: "pods", key: "id"},
 }
 
 // parentOrder says which missing parent a row counts for if it lacks several: the bots
@@ -47,32 +49,35 @@ type missingRow struct{ table, id string }
 // FindOrphanRows finds the rows whose parent is missing, by the foreign keys of the
 // schema and undeclaredLinks. Unlike PRAGMA foreign_key_check it also finds the rows
 // below them: a schedule whose bot is there, but not the bot's Pod. It reads the
-// ids from one snapshot and changes nothing.
-func (s *SQLiteStore) FindOrphanRows(ctx context.Context) ([]OrphanRows, error) {
+// ids from one snapshot and changes nothing. skipped are the tables with a foreign key
+// that it cannot follow (see rowLinks); it looks at their other keys only.
+func (s *SQLiteStore) FindOrphanRows(ctx context.Context) (found []OrphanRows, skipped []string, err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
-	links, err := rowLinks(ctx, tx)
+	links, skipped, err := rowLinks(ctx, tx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	// The ids of every table that is a parent, with those of their own parents.
-	parents := map[string]map[string][]string{}
+	// The keys of every table that is a parent, with those of their own parents.
+	type parentKey struct{ table, column string }
+	parents := map[parentKey]map[string][]string{}
 	for _, ls := range links {
 		for _, l := range ls {
-			if parents[l.parent] != nil {
+			key := parentKey{l.parent, l.key}
+			if parents[key] != nil {
 				continue
 			}
 			rows := map[string][]string{}
-			parents[l.parent] = rows
-			err := eachRow(ctx, tx, `SELECT id`+linkColumns(links[l.parent])+` FROM `+quoteName(l.parent), 1+len(links[l.parent]), func(v []string, _ int) {
+			parents[key] = rows
+			err := eachRow(ctx, tx, `SELECT `+quoteName(l.key)+linkColumns(links[l.parent])+` FROM `+quoteName(l.parent), 1+len(links[l.parent]), func(v []string, _ int) {
 				rows[v[0]] = v[1:]
 			})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -84,7 +89,7 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) ([]OrphanRows, error) 
 				continue
 			}
 			m := &missingRow{l.parent, ids[i]}
-			if up, ok := parents[l.parent][ids[i]]; ok {
+			if up, ok := parents[parentKey{l.parent, l.key}][ids[i]]; ok {
 				m = missing(links[l.parent], up, depth+1)
 			}
 			if m != nil && (found == nil || parentOrder[m.table] < parentOrder[found.table]) {
@@ -115,13 +120,13 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) ([]OrphanRows, error) 
 				return
 			}
 			for i, l := range ls {
-				if _, ok := parents[l.parent][v[i]]; l.setNull && v[i] != "" && !ok {
+				if _, ok := parents[parentKey{l.parent, l.key}][v[i]]; l.setNull && v[i] != "" && !ok {
 					add(kind{l.parent, true}, v[i], n)
 				}
 			}
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for k, n := range counts {
 			out = append(out, OrphanRows{Table: table, Rows: n, Parent: k.parent, Parents: len(ids[k]), Sender: k.sender})
@@ -135,21 +140,41 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) ([]OrphanRows, error) 
 		if a.Sender != b.Sender {
 			return b.Sender
 		}
-		return parentOrder[a.Parent] < parentOrder[b.Parent]
+		if x, y := parentOrder[a.Parent], parentOrder[b.Parent]; x != y {
+			return x < y
+		}
+		return a.Parent < b.Parent
 	})
-	return out, nil
+	return out, skipped, nil
 }
 
-// rowLinks returns the links of each table that has any.
-func rowLinks(ctx context.Context, tx *sql.Tx) (map[string][]rowLink, error) {
-	links := map[string][]rowLink{}
-	err := eachRow(ctx, tx, `SELECT m.name, f."from", f."table", f.on_delete FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f WHERE m.type = 'table'`, 4, func(v []string, _ int) {
-		links[v[0]] = append(links[v[0]], rowLink{table: v[0], column: v[1], parent: v[2], setNull: v[3] == "SET NULL"})
+// rowLinks returns the links of each table that has any, and the tables with a foreign
+// key that is left out, because to compare it as text could be wrong: a key of several
+// columns, one to a table or column that is not there, one between columns of different
+// types, and one to a column that does not compare byte by byte (COLLATE NOCASE).
+func rowLinks(ctx context.Context, tx *sql.Tx) (links map[string][]rowLink, skipped []string, err error) {
+	links = map[string][]rowLink{}
+	err = eachRow(ctx, tx, `SELECT m.name, c."name", p.name, k."name", f.on_delete,
+			count(*) OVER (PARTITION BY m.name, f.id) = 1
+			AND k."name" IS NOT NULL AND c.type = k.type COLLATE NOCASE
+			AND (f."to" IS NOT NULL OR (SELECT max(pk) FROM pragma_table_info(p.name)) = 1)
+			AND NOT EXISTS (SELECT 1 FROM pragma_index_list(p.name) i JOIN pragma_index_xinfo(i.name) x
+				WHERE x.name = k."name" AND x.coll <> 'BINARY')
+		FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+		LEFT JOIN pragma_table_info(m.name) c ON c."name" = f."from" COLLATE NOCASE
+		LEFT JOIN sqlite_master p ON p.type = 'table' AND p.name = f."table" COLLATE NOCASE
+		LEFT JOIN pragma_table_info(p.name) k ON k."name" = f."to" COLLATE NOCASE OR f."to" IS NULL AND k.pk = 1
+		WHERE m.type = 'table' ORDER BY m.name`, 5, func(v []string, usable int) {
+		if usable == 1 {
+			links[v[0]] = append(links[v[0]], rowLink{table: v[0], column: v[1], parent: v[2], key: v[3], setNull: v[4] == "SET NULL"})
+		} else if n := len(skipped); n == 0 || skipped[n-1] != v[0] {
+			skipped = append(skipped, v[0])
+		}
 	})
 	for _, l := range undeclaredLinks {
 		links[l.table] = append(links[l.table], l)
 	}
-	return links, err
+	return links, skipped, err
 }
 
 // linkColumns returns ", a, b" for the columns of ls.

@@ -33,7 +33,7 @@ func orphanRowsDoctorChecks(ctx context.Context, cfg config.Config) []doctorChec
 	defer st.Close()
 	ctx, cancel := context.WithTimeout(ctx, orphanRowsTimeout)
 	defer cancel()
-	found, err := st.FindOrphanRows(ctx)
+	found, unknown, err := st.FindOrphanRows(ctx)
 	if ctx.Err() != nil {
 		return []doctorCheck{line("INFO", fmt.Sprintf("%snot done after %v (is the database very large?)", skipped, orphanRowsTimeout))}
 	} else if err != nil {
@@ -56,6 +56,9 @@ func orphanRowsDoctorChecks(ctx context.Context, cfg config.Config) []doctorChec
 	}
 	if len(senders) > 0 {
 		checks = append(checks, line("INFO", "sent from deleted Pods: "+strings.Join(senders, "; ")+". These are in use: they belong to Pods that exist, and only name a deleted one as the sender"))
+	}
+	if len(unknown) > 0 {
+		checks = append(checks, line("INFO", "not checked in full: "+strings.Join(unknown, ", ")+". These tables have a foreign key of a kind that this check does not know"))
 	}
 	return checks
 }

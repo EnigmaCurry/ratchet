@@ -101,6 +101,10 @@ func TestDoctorOrphanRows(t *testing.T) {
 	if status, _ := doctorStatus(t, cfg, orphanRowsCheck); status == "" {
 		t.Error("doctor does not run the check")
 	}
+	if _, err := db.Exec(`CREATE TABLE odd (a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES bots(id, name))`); err != nil {
+		t.Fatal(err)
+	}
+	check("WARN", "", "", "not checked in full: odd. ")
 	n := 0
 	if err := db.QueryRow(`SELECT count(*) FROM messages`).Scan(&n); err != nil || n != 13 {
 		t.Errorf("%d messages after doctor, %v; want all 13", n, err)
