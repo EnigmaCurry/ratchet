@@ -672,6 +672,9 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 	} else {
 		add("config", "PASS", fmt.Sprintf("auth=%s tls=%s listen=%s", cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.EffectiveListenAddr()))
 	}
+	for _, w := range cfg.LimitWarnings {
+		add("limits", "WARN", w)
+	}
 
 	// 2. Data dir writability
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {

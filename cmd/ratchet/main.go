@@ -71,6 +71,9 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("ratchet: invalid configuration: %v", err)
 	}
+	for _, w := range cfg.LimitWarnings {
+		log.Printf("ratchet [WARN] %s", w)
+	}
 	tlsMgr := tlsutil.NewManager(cfg)
 	if cfg.EffectiveTLSMode() == "files" {
 		// Even when SIGHUP was ignored (nohup): here it reloads the certificate.

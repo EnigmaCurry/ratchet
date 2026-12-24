@@ -321,6 +321,10 @@ Under a CPU or memory quota, a Pod without a limit of its own may use all that t
 user's other running Pods leave, so give Pods limits (or set
 `RATCHET_POD_DEFAULT_CPUS` and `RATCHET_POD_DEFAULT_MEMORY_MB`) if a user is to
 run several at once.
+A CPU or memory value above 8192 cores or 67108864 MiB (64 TiB) is lowered to
+that, and Ratchet starts with a warning that names the variable; write `0` for
+no quota. A negative value, or one that is not a plain number (`abc`, `4GB`),
+counts as not set, without a warning.
 
 ## Option B: Docker Compose (`d.rymcg.tech` Traefik TCP TLS passthrough)
 

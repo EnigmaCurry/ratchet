@@ -72,6 +72,7 @@ type Config struct {
 	DefaultUserMaxRunningPods int
 	DefaultUserMaxCPUs        float64
 	DefaultUserMaxMemoryMB    int64
+	LimitWarnings             []string // about limits and quotas above that were set out of range and are bounded
 
 	// Speech-to-Text (optional server-side Cohere Transcribe 2.0 / OpenAI-compatible /v1/audio/transcriptions)
 	STTBaseURL               string
@@ -205,6 +206,9 @@ func FromEnv() Config {
 		autoLockS = 12 * 3600
 	}
 
+	var limits limitEnv
+	userMaxCPUs, userMaxMemoryMB := limits.cpus("RATCHET_DEFAULT_USER_MAX_CPUS"), limits.memoryMB("RATCHET_DEFAULT_USER_MAX_MEMORY_MB")
+
 	return Config{
 		ListenAddr:           listenAddr,
 		ListenAddrExplicit:   listenAddrExplicit,
@@ -249,8 +253,9 @@ func FromEnv() Config {
 		MaxPodMemoryMB:            envInt64("RATCHET_POD_MAX_MEMORY_MB", 0),
 		DefaultUserMaxPods:        envInt("RATCHET_DEFAULT_USER_MAX_PODS", 0),
 		DefaultUserMaxRunningPods: envInt("RATCHET_DEFAULT_USER_MAX_RUNNING_PODS", 0),
-		DefaultUserMaxCPUs:        envFloat("RATCHET_DEFAULT_USER_MAX_CPUS", 0),
-		DefaultUserMaxMemoryMB:    envInt64("RATCHET_DEFAULT_USER_MAX_MEMORY_MB", 0),
+		DefaultUserMaxCPUs:        userMaxCPUs,
+		DefaultUserMaxMemoryMB:    userMaxMemoryMB,
+		LimitWarnings:             limits.warnings,
 
 		STTBaseURL:               sttBaseURL,
 		STTAPIKey:                sttAPIKey,
@@ -430,11 +435,38 @@ func envFloat(key string, def float64) float64 {
 	if v == "" {
 		return def
 	}
-	f, err := strconv.ParseFloat(v, 64) // if out of range, f is infinite
-	if (err != nil && !errors.Is(err, strconv.ErrRange)) || f < 0 {
+	f, err := strconv.ParseFloat(v, 64)                                 // if out of range, f is infinite
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || !(f >= 0) { // NaN is no number
 		return def
 	}
 	return f
+}
+
+// limitEnv reads limits and quotas for CPUs and memory. Too large a value, a usual way to
+// say "no limit", becomes the most there can be, with a warning: it would overflow on its
+// way to the engine.
+type limitEnv struct{ warnings []string }
+
+func (e *limitEnv) cpus(key string) float64 {
+	f := envFloat(key, 0)
+	if f <= model.MaxCPULimit {
+		return f
+	}
+	e.warn(key, fmt.Sprintf("the most there can be, %g cores", model.MaxCPULimit))
+	return model.MaxCPULimit
+}
+
+func (e *limitEnv) memoryMB(key string) int64 {
+	n := envInt64(key, 0)
+	if n <= model.MaxMemoryLimitMB {
+		return n
+	}
+	e.warn(key, fmt.Sprintf("the most there can be, %d MiB", model.MaxMemoryLimitMB))
+	return model.MaxMemoryLimitMB
+}
+
+func (e *limitEnv) warn(key, used string) {
+	e.warnings = append(e.warnings, fmt.Sprintf("%s=%s is out of range: using %s (0 is no limit)", key, strings.TrimSpace(os.Getenv(key)), used))
 }
 
 func envBool(key string, def bool) bool {
@@ -615,9 +647,6 @@ func (c Config) SecureCookies() bool {
 func (c Config) Validate() error {
 	if c.InstanceID != "" && !ValidInstanceID(c.InstanceID) {
 		return fmt.Errorf("config: invalid RATCHET_INSTANCE_ID %q (1-64 characters of a-z, A-Z, 0-9, '.', '_' or '-', starting with a letter or digit)", c.InstanceID)
-	}
-	if err := model.CheckUserQuota(c.DefaultUserMaxCPUs, c.DefaultUserMaxMemoryMB); err != nil {
-		return fmt.Errorf("config: RATCHET_DEFAULT_USER_MAX_CPUS=%g, RATCHET_DEFAULT_USER_MAX_MEMORY_MB=%d: %w", c.DefaultUserMaxCPUs, c.DefaultUserMaxMemoryMB, err)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
 	case "", "proxy", "fido", "dev":

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -496,6 +497,11 @@ func TestRunDoctorChecks(t *testing.T) {
 	}
 	if !foundConfig || !foundFido {
 		t.Fatalf("unexpected doctor checks: %+v", checks)
+	}
+
+	cfg.LimitWarnings = []string{"a limit is out of range"}
+	if checks := runDoctorChecks(context.Background(), cfg, doctorDeps{}); !slices.Contains(checks, doctorCheck{Name: "limits", Status: "WARN", Detail: "a limit is out of range"}) {
+		t.Errorf("no warning of a limit: %+v", checks)
 	}
 
 	// Verify doctor surfaces voice-legacy-key WARN checks when STT/TTS inherit legacy LLM key.
