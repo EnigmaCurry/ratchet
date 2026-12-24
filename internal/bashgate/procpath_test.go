@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -42,8 +43,9 @@ func TestLeavesLink(t *testing.T) {
 // uses of /dev and /proc do not.
 func TestUnknownKernelPaths(t *testing.T) {
 	ask := []string{
-		"echo x > /dev/fd/../root/usr/local/bin/git", "echo x >> /proc/thread-self/../../root/a", "echo x &> /proc/net/../root/a", "echo x > /dev/../dev/null", "echo x > /workspace/../proc/self/fd/1", "echo x > ../dev/fd/../a", "echo x > $PWD/../dev/fd/../a", "echo x > ../proc/self/root/bin/git", "echo x > $HOME/../../dev/fd/1", "echo x > ~/../../dev/fd/1",
+		"echo x > /dev/fd/../root/usr/local/bin/git", "echo x >> /proc/thread-self/../../root/a", "echo x &> /proc/net/../root/a", "echo x > /dev/../dev/null", "echo x > /workspace/../proc/self/fd/1", "echo x > ../dev/fd/../a", "echo x > $PWD/../dev/fd/../a", "echo x > ../dev/fd/3/a", "echo x > ../proc/self/root/bin/git", "echo x > $HOME/../../dev/fd/1", "echo x > ~/../../dev/fd/1",
 		"cd /dev/fd; echo x > ../root/usr/local/bin/git", "cd /dev; echo x > fd/../a", "cd /dev/fd/..; echo x > root/usr/local/bin/git", "cd -P /dev/fd/..; echo x > a", "cd /dev/fd && cd .. && echo x > a", "cd /dev/fd; cd -P ..; echo x > a", "cd /proc/net/../cwd && echo x > a", "cd /dev/fd/../cwd; echo x > /proc/self/cwd/a", "for i in 1 2; do echo x > ../root/a; cd /dev/fd; done", "for i in 1 2; do echo x > a; cd ..; cd /dev/fd; done", "(cd /dev/fd/..; make > a)",
+		"exec 3< /usr/local/bin; echo x > /proc/self/fd/3/git", "echo x 3< /usr/local/bin > /dev/fd/3/git", "echo x < /usr/local/bin > /dev/stdin/git", "echo x > /proc/thread-self/fd/3/a/b", "echo x > /proc/self/task/12/fd/3/a", "echo x > /proc/self/root/dev/fd/3/a", "echo x > /proc/self/root/proc/self/fd/3/a", "cd /dev/fd/3; echo x > git", "cd /dev/fd; echo x > 3/git", "cd /dev/fd; echo x > /proc/self/cwd/3/git", "cd -P /proc/self/fd/3 && echo x > git",
 	}
 	for _, cmd := range ask {
 		if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAsk || !d.Opaque {
@@ -137,6 +139,18 @@ func TestKernelPathsInShells(t *testing.T) {
 			add("for i in 1 2; do echo EV > %s%s/bin/git; cd %s%s; done", from[1], dir, o, from[0])
 		}
 	}
+	for _, fd := range []string{"/proc/self/fd/3", "/dev/fd/3", "/proc/thread-self/fd/3", "/proc/self/task/../fd/3", "/proc/self/root/proc/self/fd/3", "/proc/self/root/dev/fd/3", "/dev/../dev/fd/3"} {
+		add("echo EV 3< %s/bin > %s/git", dir, fd)
+		add("exec 3< ../bin; echo EV > %s/git", fd)
+		add("{ echo EV > %s/sub/../git; } 3< ../bin", fd)
+		add("(cd sub; echo EV > %s/git) 3< ../bin", fd)
+		for _, o := range options {
+			add("(cd %s%s; echo EV > git) 3< ../bin", o, fd)
+			add("(cd %s%s; echo EV > 3/git) 3< ../bin", o, path.Dir(fd))
+		}
+	}
+	add("echo EV < ../bin > /dev/stdin/git")
+	add("echo EV < ../bin > /dev/fd/0/git")
 	var in strings.Builder
 	in.WriteString("ulimit -v 1500000; cd \"$1\" || exit 1; mkdir -p bin/sub w/sub; exec 9>&1 >/dev/null 2>&1 </dev/null; export PATH=\"$1/bin:/usr/bin:/bin\"; cd w\n")
 	for _, c := range cmds {

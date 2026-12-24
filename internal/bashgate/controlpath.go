@@ -576,6 +576,10 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 				p.failOpaque(controlWriteReason(file))
 				return
 			}
+			if belowDescriptor(full) {
+				p.failOpaque(say("writes to %s, a file in a folder that is open as a descriptor, and the gate does not know which; write the path of the folder", file))
+				return
+			}
 			if isGitRepoFile(full) {
 				wait(nextToGit, cardtext.New("writes to %s, which git can take for its settings, next to %s"))
 			}
