@@ -119,39 +119,57 @@ func (p *astExtractor) checkSteersSSH(name string) {
 }
 
 var (
-	variableStart = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[ \t]*[:?+!]*=`)
-	optionStart   = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]*=`)
+	variableName = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)(?::[A-Za-z]+)?[ \t]*[:?+!]*$`)
+	optionStart  = regexp.MustCompile(`^--?[A-Za-z]`)
 )
 
-// variablesInWord finds the NAME of NAME=VALUE at the start of a word, behind an option's
-// letter (-DNAME=1) and behind the = of an option (--setenv=NAME=1, also with one dash).
+// variablesInWord finds every NAME of NAME=VALUE at the start of a word, behind a = or a
+// comma (--env=A=1,NAME=1) and behind an option's letters (-DNAME=1, -xeNAME=1, where the
+// letters could be part of the name). cmake writes NAME:TYPE=VALUE.
 func variablesInWord(w string) (names []string) {
-	readings := []string{w}
-	if strings.HasPrefix(w, "-") {
-		readings = []string{w[min(2, len(w)):], w[len(optionStart.FindString(w)):]}
-	}
-	for _, r := range readings {
-		if m := variableStart.FindStringSubmatch(r); m != nil {
+	add := func(s string) {
+		if m := variableName.FindStringSubmatch(s); m != nil {
 			names = append(names, m[1])
 		}
 	}
-	return names
+	for first := true; ; first = false {
+		at := strings.IndexAny(w, "=,")
+		if at < 0 {
+			return names
+		}
+		switch piece := w[:at]; {
+		case w[at] == ',':
+		case first && strings.HasPrefix(piece, "--"):
+			add(piece[2:])
+		case first && optionStart.MatchString(piece):
+			for i := 2; i < len(piece); i++ {
+				add(piece[i:])
+			}
+		default:
+			add(piece)
+		}
+		w = w[at+1:]
+	}
 }
 
 // checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
-// words on to what they run. What only prints or finds its words does not. While any
-// variable counts, only the programs that are known for it do: go test -run=X sets none.
+// words on to what they run. What only prints or finds its words does not. A name that the
+// value has counts for every program. While any variable counts, the others do only for
+// make and just, which are known for it: go test -run=X sets none.
 func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 	prog := programName(words)
 	g := p.paths()
-	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) || g.sshReadsAny && !hasField("make gmake just", prog) {
+	if !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) {
 		return
 	}
+	makes := hasField("make gmake just", prog)
 	for i, w := range words[1:] {
 		for _, name := range variablesInWord(w.text) {
-			p.checkSteersSSH(name)
+			if makes || slices.Contains(g.sshReads, name) {
+				p.checkSteersSSH(name)
+			}
 		}
-		if hasField("make gmake just", prog) && !isFixedWord(w) && !cannotBeOption(w) {
+		if makes && !isFixedWord(w) && !cannotBeOption(w) {
 			p.failOpaque(say("runs %s with a word that is not fixed (%s) and could set a variable that "+sshVariable+" in the Env of the Pod or the bot reads", progText(prog), word(w.text)))
 		} else if prog == "just" && words[i].text == "--set" { // just --set PORT 1
 			p.checkSteersSSH(w.text)

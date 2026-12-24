@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
+
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -269,7 +271,7 @@ func TestSSHVariables(t *testing.T) {
 			}
 		}
 	}
-	for _, cmd := range []string{"wrap -setenv=PORT=1 git fetch", "wrap --set-env=PORT=1 git fetch", "wrap -EPORT=1 git fetch", "wrap -E PORT=1 git fetch"} {
+	for _, cmd := range []string{"wrap -setenv=PORT=1 git fetch", "wrap --set-env=PORT=1 git fetch", "wrap -EPORT=1 git fetch", "wrap -E PORT=1 git fetch", "wrap -xePORT=1 git fetch", "wrap --env=A=1,PORT=1 git fetch", "wrap A=1,PORT=1", "cmake -D PORT:STRING=1 .", "cmake -DPORT:STRING=1 .", "wrap PORT=1=2", "wrap A=PORT=1"} {
 		if d := judgeAllowed(t, cmd, map[string]string{sshVariable: `ssh -p "$PORT"`}, nil); d.Action != ActionAsk {
 			t.Errorf("%q runs", cmd)
 		}
@@ -432,6 +434,42 @@ func TestSSHVariablesInShells(t *testing.T) {
 	t.Logf("%d commands, %d of them changed the words of ssh", len(runs), changed)
 	if changed < n/10 {
 		t.Errorf("only %d commands changed something", changed)
+	}
+}
+
+// TestSSHMoreInValueAsksMore: a value that also runs a command, or reads a variable whose
+// name cannot be told, never asks less than the value without that.
+func TestSSHMoreInValueAsksMore(t *testing.T) {
+	t.Parallel()
+	wrappers := []string{"cross-env PORT=1 git fetch", "./x PORT=1", "./x -e PORT=1", "./x --set=PORT=1", "./x -xePORT=1", "cmake -DPORT=1 .", "cmake -D PORT:STRING=1 .", "npm run x -- PORT=1", "wrap --env=A=1,PORT=1 git fetch"}
+	cmds := slices.Concat(steeringCommands, wrappers, everyWrite, noWrite, []string{"cd a", "HOME=/x git fetch", "echo x > cfg", "echo x > sub/cfg", "echo x > ~/cfg", "cp a cfg", "make USER=1", "./x USER=1", "./x OTHER=1", "OTHER=1 git fetch", "go test -run=X ./...", "make -j$N"})
+	values := slices.Concat(untoldSSHValues, toldSSHValues, []string{`ssh -p "$PORT"`, `ssh -p "$PORT" -l "$USER" -F "$HOME/cfg"`, "ssh -p $PORT", `ssh -p "$OLDPWD"`, `ssh -F "$PWD//cfg"`, "sh -c 'ssh -p \"$PORT\" \"$@\"'", nested(`ssh -p "$PORT"`, 3)})
+	asked := func(value, cmd string, pod map[string]string) bool {
+		return judgeAllowed(t, cmd, pod, map[string]string{sshVariable: value, "HOME": "/home/x"}).Action == ActionAsk
+	}
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		more := []string{v + ` -l "$(id -un)"`, v + " -l `id -un`", v + ` -l "${!X}"`, `A="$(id -un)" ` + v}
+		for _, cmd := range cmds {
+			if !asked(v, cmd, nil) {
+				continue
+			}
+			for _, m := range more {
+				if !asked(m, cmd, nil) {
+					t.Errorf("%q asks with %q and runs with %q", cmd, v, m)
+				}
+			}
+			if !asked(v, cmd, map[string]string{sshVariable: `ssh -l "$(id -un)"`}) {
+				t.Errorf("%q asks with %q for the bot, and runs with a command in the value of the Pod", cmd, v)
+			}
+		}
+	}
+	for _, cmd := range wrappers {
+		if !asked(`ssh -p "$PORT"`, cmd, nil) {
+			t.Errorf("%q runs", cmd)
+		}
 	}
 }
 
