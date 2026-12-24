@@ -12,8 +12,8 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// The quotas of the tests are not limited by the CPUs of the machine that runs them.
-func init() { localCPUs = 64 }
+// The quotas of the tests are not limited by the machine that runs them.
+func init() { localHost = podCaps{cpus: 64, memoryMB: model.MaxMemoryLimitMB} }
 
 // limitsBench is an owner with 2 CPUs and 1024 MiB, and two Pods that use half each.
 type limitsBench struct {

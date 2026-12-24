@@ -318,7 +318,7 @@ Global default per-user quotas (when a user's individual quota is `0`) can be
 set with `RATCHET_DEFAULT_USER_MAX_PODS`, `RATCHET_DEFAULT_USER_MAX_RUNNING_PODS`,
 `RATCHET_DEFAULT_USER_MAX_CPUS`, and `RATCHET_DEFAULT_USER_MAX_MEMORY_MB`.
 Under a CPU or memory quota, a Pod without a limit of its own may use all that the
-user's other running Pods leave, so give Pods limits (or set
+user's other running Pods leave, but at most what the container host has, so give Pods limits (or set
 `RATCHET_POD_DEFAULT_CPUS` and `RATCHET_POD_DEFAULT_MEMORY_MB`) if a user is to
 run several at once.
 A CPU or memory value above 8192 cores or 67108864 MiB (64 TiB) is lowered to

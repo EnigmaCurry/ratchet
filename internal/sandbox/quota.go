@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"math"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -53,15 +54,35 @@ type podCaps struct {
 // installation would then be killed for want of memory.
 const minQuotaMemoryMB = 128
 
-// localCPUs stands for the engine's CPUs as long as that does not say how many it has.
-var localCPUs = runtime.NumCPU()
+// localHost is what the host that Ratchet runs on has. It stands for the engine's host as
+// long as the engine does not say what that has.
+var localHost = podCaps{cpus: float64(runtime.NumCPU()), memoryMB: localMemoryMB("/proc/meminfo")}
 
-// engineCPUs is the number of the engine's CPUs. Docker refuses a CPU limit above it.
-func (m *SandboxManager) engineCPUs(ctx context.Context) float64 {
-	if n := m.RuntimeInfo(ctx).CPUs; n > 0 {
-		return float64(n)
+// localMemoryMB reads the host's memory from a file like /proc/meminfo. If it cannot, it
+// returns the most that a limit can be.
+func localMemoryMB(path string) int64 {
+	raw, _ := os.ReadFile(path)
+	for line := range strings.Lines(string(raw)) {
+		var kB int64
+		if n, _ := fmt.Sscanf(line, "MemTotal: %d kB", &kB); n == 1 && kB >= 1024 {
+			return min(kB/1024, model.MaxMemoryLimitMB)
+		}
 	}
-	return float64(localCPUs)
+	return model.MaxMemoryLimitMB
+}
+
+// engineHost is what the engine's host has: the most that a Pod without a limit is given
+// of a quota. Docker refuses more CPUs. More memory would be of no use to the Pod, and
+// would count as taken: a large quota would be used up by one Pod.
+func (m *SandboxManager) engineHost(ctx context.Context) podCaps {
+	host, info := localHost, m.RuntimeInfo(ctx)
+	if info.CPUs > 0 {
+		host.cpus = float64(info.CPUs)
+	}
+	if mb := info.MemoryBytes >> 20; mb > 0 {
+		host.memoryMB = mb
+	}
+	return host
 }
 
 // limits are the limits of pod's own, or the operator's default for a Pod: what a quota
@@ -530,7 +551,7 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if err != nil {
 		return podCaps{}, nil, err
 	}
-	engineCPUs := m.engineCPUs(ctx)
+	host := m.engineHost(ctx)
 
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
@@ -542,7 +563,7 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if caps.cpus > 0 {
 		err = q.checkCPUs(used, caps.cpus)
 	} else if q.MaxTotalCPUs > 0 {
-		caps.cpus, err = q.remainingCPUs(used, engineCPUs)
+		caps.cpus, err = q.remainingCPUs(used, host.cpus)
 	}
 	if err != nil {
 		return podCaps{}, nil, err
@@ -550,7 +571,7 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if caps.memoryMB > 0 {
 		err = q.checkMemory(used, caps.memoryMB)
 	} else if q.MaxTotalMemoryMB > 0 {
-		caps.memoryMB, err = q.remainingMemoryMB(used)
+		caps.memoryMB, err = q.remainingMemoryMB(used, host.memoryMB)
 	}
 	if err != nil {
 		return podCaps{}, nil, err
@@ -696,7 +717,7 @@ func (q UserQuota) remainingCPUs(used quotaUse, most float64) (float64, error) {
 }
 
 // remainingMemoryMB is remainingCPUs for the memory.
-func (q UserQuota) remainingMemoryMB(used quotaUse) (int64, error) {
+func (q UserQuota) remainingMemoryMB(used quotaUse, most int64) (int64, error) {
 	if used.memory.noCap != "" {
 		return 0, used.memory.uncappedError(used.owner, "memory")
 	}
@@ -705,7 +726,7 @@ func (q UserQuota) remainingMemoryMB(used quotaUse) (int64, error) {
 		return 0, used.memory.fullError(used.owner, fmt.Sprintf("too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
 			used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB), "set a memory limit, or have an admin raise the quota")
 	}
-	return min(left, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
+	return min(left, most, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
 }
 
 // capChange is what a change of a running Pod's settings does to one of its caps.
@@ -763,7 +784,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	}
 	cpus, mem, known := changes()
 	var q UserQuota
-	var engineCPUs float64
+	var host podCaps
 	takesMore := func(c capChange) bool { return c == capRaise || c == capRemain }
 	if owner != "" {
 		if takesMore(cpus) || takesMore(mem) || (!known && (want.cpus <= 0 || want.memoryMB <= 0)) {
@@ -771,7 +792,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 				return podCaps{}, pod, err
 			}
 			cpus, mem, _ = changes() // the count can have found the Pod
-			engineCPUs = m.engineCPUs(ctx)
+			host = m.engineHost(ctx)
 		} else if cpus != capSet || mem != capSet {
 			if q, err = m.effectiveUserQuota(ctx, owner); err != nil {
 				return podCaps{}, pod, err
@@ -789,7 +810,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	case cpus == capFirst:
 		err = q.checkCPUs(quotaUse{owner: owner}, want.cpus)
 	case q.MaxTotalCPUs > 0 && cpus == capRemain:
-		left, _ := q.remainingCPUs(used, engineCPUs)
+		left, _ := q.remainingCPUs(used, host.cpus)
 		caps.cpus = max(cur.cpus, left)
 	case q.MaxTotalCPUs > 0 && cpus == capKeep:
 		caps.cpus = cur.cpus
@@ -801,7 +822,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	case mem == capFirst:
 		err = q.checkMemory(quotaUse{owner: owner}, want.memoryMB)
 	case q.MaxTotalMemoryMB > 0 && mem == capRemain:
-		left, _ := q.remainingMemoryMB(used)
+		left, _ := q.remainingMemoryMB(used, host.memoryMB)
 		caps.memoryMB = max(cur.memoryMB, left)
 	case q.MaxTotalMemoryMB > 0 && mem == capKeep:
 		caps.memoryMB = cur.memoryMB

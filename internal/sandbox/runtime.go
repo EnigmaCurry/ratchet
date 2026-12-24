@@ -21,7 +21,8 @@ type RuntimeInfo struct {
 	SELinux       bool
 	AppArmor      bool
 	ServerVersion string
-	CPUs          int // of the engine's host; 0 = unknown
+	CPUs          int   // of the engine's host; 0 = unknown
+	MemoryBytes   int64 // of the engine's host; 0 = unknown
 	Probed        bool
 	// KindKnown is whether Kind was identified (by GET /info, by the GET
 	// /version fallback, or by an explicit RATCHET_CONTAINER_RUNTIME), not
@@ -143,6 +144,7 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 	var payload struct {
 		ServerVersion   string   `json:"ServerVersion"`
 		NCPU            int      `json:"NCPU"`
+		MemTotal        int64    `json:"MemTotal"`
 		CgroupVersion   string   `json:"CgroupVersion"`
 		SwapLimit       bool     `json:"SwapLimit"`
 		SecurityOptions []string `json:"SecurityOptions"`
@@ -161,6 +163,7 @@ func (c *DockerClient) InspectRuntime(ctx context.Context) (RuntimeInfo, error) 
 		SwapLimit:     payload.SwapLimit,
 		ServerVersion: strings.TrimSpace(payload.ServerVersion),
 		CPUs:          payload.NCPU,
+		MemoryBytes:   payload.MemTotal,
 		Probed:        true,
 		KindKnown:     true,
 	}

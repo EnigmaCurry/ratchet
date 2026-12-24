@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -621,6 +623,120 @@ func TestOperatorLimitsOutOfRange(t *testing.T) {
 				continue
 			}
 			b.has(key+"_*="+value, pod, model.MaxCPULimit, model.MaxMemoryLimitMB)
+		}
+	}
+}
+
+// TestCapIsNotAboveTheEnginesMemory: a quota above the memory of the host, such as a large
+// number that means no limit, is not used up by the first Pod without a limit.
+func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
+	ctx := context.Background()
+	const host = 16 * 1024 // MiB
+	for _, tc := range []struct {
+		name             string
+		quota, max       int64
+		infoKind         string // "": the engine does not say, and Ratchet's own host counts
+		wantOne, wantTwo int64  // 0: refused
+	}{
+		{"64 TiB", model.MaxMemoryLimitMB, 0, "docker", host, host},
+		{"64 TiB, no info", model.MaxMemoryLimitMB, 0, "", host, host},
+		{"stored out of range", math.MaxInt64, 0, "docker", host, host},
+		{"the host's and more", host + 1024, 0, "docker", host, 1024},
+		{"the host's and too little", host + minQuotaMemoryMB - 1, 0, "docker", host, 0},
+		{"the host's", host, 0, "docker", host, 0},
+		{"below the host's", 1024, 0, "docker", 1024, 0},
+		{"below the host's, no info", 1024, 0, "", 1024, 0},
+		{"a maximum below the host's", model.MaxMemoryLimitMB, 512, "docker", 512, 512},
+		{"a maximum above the host's", model.MaxMemoryLimitMB, 2 * host, "docker", host, host},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newLimitsBench(t)
+			b.m, b.f = newTestManager(t, "", func(cfg *config.Config) { cfg.MaxPodMemoryMB = tc.max })
+			b.quota = UserQuota{MaxTotalMemoryMB: tc.quota}
+			b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+			b.f.infoKind, b.f.memTotal = tc.infoKind, host<<20+4096
+			if tc.infoKind == "" {
+				local := localHost
+				t.Cleanup(func() { localHost = local })
+				localHost.memoryMB = host
+			}
+			one, two := withLimits(b.a, 1, 0), withLimits(b.b, 1, 0)
+			b.start(one)
+			b.has("the first", one, 1, tc.wantOne)
+			if tc.wantTwo == 0 {
+				b.refused("the second", two, "aggregate memory quota")
+			} else {
+				b.start(two)
+				b.has("the second", two, 1, tc.wantTwo)
+			}
+			if st, err := b.m.PodStatus(ctx, one); err != nil || (tc.max != tc.wantOne && st.QuotaMemoryCapMB != tc.wantOne) || st.MemoryLimitMB != tc.wantOne {
+				t.Errorf("status %+v, %v; want a cap of %d MiB", st, err, tc.wantOne)
+			}
+			// A restart counts what the container has.
+			b.m = b.restartedManager()
+			if err := b.m.CountRunningPods(ctx); err != nil {
+				t.Fatal(err)
+			}
+			b.has("after a restart", one, 1, tc.wantOne)
+			// Clearing a limit makes the cap anew.
+			if _, err := b.change(one, 1, 256); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.change(withLimits(one, 1, 256), 1, 0); err != nil {
+				t.Fatal(err)
+			}
+			b.has("limit cleared", one, 1, tc.wantOne)
+		})
+	}
+}
+
+// TestSwapFollowsTheHostsMemory: it is twice the memory, as with any limit.
+func TestSwapFollowsTheHostsMemory(t *testing.T) {
+	b := newLimitsBench(t)
+	b.quota.MaxTotalMemoryMB = model.MaxMemoryLimitMB
+	b.f.infoKind, b.f.memTotal = "docker", 16<<30
+	var sent struct {
+		HostConfig struct{ Memory, MemorySwap int64 }
+	}
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/containers/create" && r.URL.Query().Get("name") == PodContainerName(b.a) {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			_ = json.Unmarshal(raw, &sent)
+		}
+		b.f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	dc, err := NewDockerClient(front.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.m.docker = dc
+	b.start(withLimits(b.a, 1, 0))
+	if sent.HostConfig.Memory != 16<<30 || sent.HostConfig.MemorySwap != 32<<30 {
+		t.Errorf("sent %+v", sent)
+	}
+}
+
+// TestLocalMemory: what cannot be read bounds nothing, but is still a cap.
+func TestLocalMemory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meminfo")
+	if got := localMemoryMB(path); got != model.MaxMemoryLimitMB {
+		t.Errorf("no file: %d MiB", got)
+	}
+	for text, want := range map[string]int64{
+		"MemTotal:       16384000 kB\nMemFree:         1024 kB\n": 16000,
+		"MemFree: 2048 kB\nMemTotal: 4096 kB\n":                   4,
+		"MemTotal: 9223372036854775807 kB\n":                      model.MaxMemoryLimitMB,
+		"MemTotal: 0 kB\n":                                        model.MaxMemoryLimitMB,
+		"MemTotal: many\n":                                        model.MaxMemoryLimitMB,
+		"":                                                        model.MaxMemoryLimitMB,
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := localMemoryMB(path); got != want {
+			t.Errorf("%q: %d MiB, want %d", text, got, want)
 		}
 	}
 }
