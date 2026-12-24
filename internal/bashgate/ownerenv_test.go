@@ -21,11 +21,11 @@ func TestOwnerSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ownerSettings) < 38 {
+	if len(ownerSettings) < 44 {
 		t.Errorf("only %d variables", len(ownerSettings))
 	}
 	for name, kind := range ownerSettings {
-		file := map[ownerSettingKind]string{envFile: "o/x", envFiles: "o/x", envFolder: "o/x/a", envConfigHome: "o/x/git/config", envModules: "o/x/json.py"}[kind]
+		file := map[ownerSettingKind]string{envFile: "o/x", envFiles: "o/x", envFolder: "o/x/a", envConfigHome: "o/x/git/config", envModules: "o/x/json.py", envCommand: "o/x"}[kind]
 		for value, want := range map[string]Action{"/workspace/o/x": ActionAsk, "/workspace/p": ActionAllow} {
 			if pod, bot := ownerEnvAction(t, name, value, "echo x > "+file); pod != want || bot != want {
 				t.Errorf("%s=%s: %s and %s for %s", name, value, pod, bot, file)
@@ -131,6 +131,37 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"PYTHONPATH", "/workspace/src", "echo x > src/json.pyc", ActionAsk},
 		{"DOCKER_CONFIG", "conf/d", "echo x > xconf/d/config.json", ActionAllow},
 		{"PYTHONPATH", ".", "echo x > sub/app.py", ActionAllow},
+		{"BASH_ENV", "$PWD/e.sh", "echo x > sub/e.sh", ActionAsk},
+		{"GIT_SSH", "/workspace/my ssh", "echo x > 'my ssh'", ActionAsk},
+		{"GIT_SSH", "ssh", "echo x > ssh", ActionAllow}, // on PATH
+		{"GIT_SSH_COMMAND", "/workspace/s -v", "echo x > s", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F ~/c -i /workspace/k -oUserKnownHostsFile=/workspace/h", "echo x > ~/c", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F ~/c -i /workspace/k -oUserKnownHostsFile=/workspace/h", "echo x > h", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F ~/c -i /workspace/k -oUserKnownHostsFile=/workspace/h", "echo x > ssh", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -F/workspace/c", "echo x > c", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F~/c", "echo x > ~/c", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F$HOME/c", "echo x > ~/c", ActionAsk},
+		{"GIT_SSH_COMMAND", "'/workspace/my ssh' -v", "echo x > 'my ssh'", ActionAsk},
+		{"GIT_SSH_COMMAND", `sh -c "/workspace/a \"$@\""`, "echo x > a", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -o UserKnownHostsFile=/dev/null", "echo x > /dev/null", ActionAllow},
+		{"RUSTC_WRAPPER", "/workspace/w", "echo x > w", ActionAsk},
+		{"GIT_SSH_COMMAND", "a||/workspace/k;ls", "echo x > k", ActionAsk},
+		{"NODE_OPTIONS", "-r /workspace/a", "echo x > a.node", ActionAsk},
+		{"NODE_OPTIONS", "-r /workspace/a", "echo x > a/index.json", ActionAsk},
+		{"RUSTC_WRAPPER", "sccache", "echo x > sccache", ActionAllow},
+		{"NODE_OPTIONS", "--max-old-space-size=4096 --require /workspace/a.js", "echo x > a.js", ActionAsk},
+		{"NODE_OPTIONS", "--require=./a.js", "echo x > sub/a.js", ActionAsk},
+		{"NODE_OPTIONS", "-r /workspace/a", "echo x > a.js", ActionAsk},
+		{"NODE_OPTIONS", "-r /workspace/a", "echo x > a/index.js", ActionAsk},
+		{"NODE_OPTIONS", "-r /workspace/a", "echo x > a/b.js", ActionAllow},
+		{"NODE_OPTIONS", "--import=file:///workspace/a.mjs", "echo x > a.mjs", ActionAsk},
+		{"NODE_OPTIONS", `--import "/workspace/a b.mjs"`, "echo x > 'a b.mjs'", ActionAsk},
+		{"NODE_OPTIONS", "--diagnostic-dir=/workspace", "echo x > a.txt", ActionAllow},
+		{"NODE_OPTIONS", "--max-old-space-size=4096", "echo x > a.js", ActionAllow},
+		{"LD_PRELOAD", "/usr/lib/a.so:/workspace/b.so", "echo x > b.so", ActionAsk},
+		{"LD_PRELOAD", "/usr/lib/a.so /workspace/b.so", "echo x > b.so", ActionAsk},
+		{"LD_PRELOAD", "libjemalloc.so.2", "echo x > a", ActionAllow},
+		{"LD_LIBRARY_PATH", "/workspace/lib", "echo x > lib/a.so", ActionAllow}, // stated in the design
 		{"OTHER", "/workspace/g", "echo x > g", ActionAllow},
 	} {
 		if pod, bot := ownerEnvAction(t, c.name, c.value, c.cmd); pod != c.want || bot != c.want {

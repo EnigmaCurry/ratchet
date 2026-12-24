@@ -2,8 +2,10 @@ package bashgate
 
 import (
 	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // ---------------------------------------------------------------------------
@@ -23,6 +25,7 @@ const (
 	envFolder                             // a folder with nothing but settings and programs
 	envConfigHome                         // what stands for ~/.config
 	envModules                            // folders of Python modules, with : between them
+	envCommand                            // a command, options or a list: every path in it is a file
 )
 
 var ownerSettingLists = []struct {
@@ -37,6 +40,7 @@ var ownerSettingLists = []struct {
 	{envFolder, "DOCKER_CONFIG CARGO_HOME RUSTUP_HOME GH_CONFIG_DIR COMPOSER_HOME POETRY_CONFIG_DIR DIRENV_CONFIG GNUPGHOME GIT_EXEC_PATH GIT_TEMPLATE_DIR"},
 	{envConfigHome, "XDG_CONFIG_HOME"},
 	{envModules, "PYTHONPATH"},
+	{envCommand, "GIT_SSH GIT_SSH_COMMAND RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER NODE_OPTIONS LD_PRELOAD"},
 }
 
 var ownerSettings = func() map[string]ownerSettingKind {
@@ -57,7 +61,7 @@ type ownerPlace struct {
 }
 
 func (g *gatePaths) addOwnerSettings(env podEnvs) {
-	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home) // bash expands BASH_ENV
+	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home, "${PWD}/", "", "$PWD/", "") // bash expands BASH_ENV
 	for _, vars := range []map[string]string{env.pod, env.bot} {
 		for name, value := range vars {
 			if up := strings.ToUpper(name); strings.HasPrefix(up, "NPM_CONFIG_") {
@@ -67,15 +71,18 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			if !ok || value == "" {
 				continue
 			}
+			value = home.Replace(value)
 			places := []string{value}
-			if kind == envFiles || kind == envModules {
+			switch kind {
+			case envFiles, envModules:
 				places = strings.Split(value, ":")
+			case envCommand:
+				places = pathsInCommand(value)
 			}
 			for _, p := range places {
 				if p == "" && kind != envModules {
 					continue // Python takes an empty one for the current folder
 				}
-				p = home.Replace(p)
 				if p == "~" || strings.HasPrefix(p, "~/") {
 					p = g.home + p[1:]
 				}
@@ -89,6 +96,27 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			}
 		}
 	}
+}
+
+var quotedPart = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+
+// pathsInCommand returns what can be a path in a value such as "ssh -F ~/c -o A=/b" or
+// "--import=file:///a.mjs": the whole, what is in quotes, and every piece with a slash.
+func pathsInCommand(value string) []string {
+	pieces := strings.FieldsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune("\"'`=:;,|&()<>", r) })
+	for _, q := range quotedPart.FindAllString(value, -1) {
+		pieces = append(pieces, q[1:len(q)-1])
+	}
+	var paths []string
+	for _, p := range append(pieces, value) {
+		if strings.HasPrefix(p, "-") { // -F/a/b
+			p = p[max(0, strings.IndexAny(p, "/~")):]
+		}
+		if strings.Contains(p, "/") {
+			paths = append(paths, p)
+		}
+	}
+	return paths
 }
 
 // countsAsPlace leaves out what names no file of its own, such as /dev/null. In
@@ -125,6 +153,15 @@ func (g *gatePaths) isOwnerSetting(full string) bool {
 				dir, module = path.Split(path.Clean(dir))
 			}
 			if (pythonModules[module] || strings.HasPrefix(module, "_sysconfigdata_")) && (p.path == "." || sameFile(path.Clean(dir), p.path)) {
+				return true
+			}
+		case envCommand:
+			// node adds the ending, and takes index.js for a folder.
+			file := full
+			if ext := path.Ext(full); hasField(".js .json .node", ext) {
+				file = strings.TrimSuffix(full, ext)
+			}
+			if sameFile(full, p.path) || sameFile(file, p.path) || path.Base(file) == "index" && sameFile(path.Dir(file), p.path) {
 				return true
 			}
 		default:
