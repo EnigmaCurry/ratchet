@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,6 +125,35 @@ func TestEnsureInstanceIDReplacesEmptyFile(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
 		t.Fatalf("leftover files: %v", entries)
+	}
+}
+
+func TestReadInstanceID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, InstanceIDFile)
+	check := func(name, explicit, want string, fails bool) {
+		t.Helper()
+		if id, err := ReadInstanceID(dir, explicit); id != want || (err != nil) != fails {
+			t.Errorf("%s: %q, %v", name, id, err)
+		}
+	}
+	check("absent", " ", "", false)
+	check("explicit", " mine ", "mine", false)
+	check("malformed explicit", "a b", "", true)
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("it made files: %v", entries)
+	}
+	for _, tc := range []struct {
+		content, want string
+		fails         bool
+	}{{"", "", false}, {"kept\n", "kept", false}, {"a b", "", true}} {
+		if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(fmt.Sprintf("file %q", tc.content), "", tc.want, tc.fails)
+		if data, _ := os.ReadFile(path); string(data) != tc.content {
+			t.Errorf("file %q became %q", tc.content, data)
+		}
 	}
 }
 

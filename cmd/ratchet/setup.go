@@ -628,7 +628,7 @@ WantedBy=multi-user.target
 
 type doctorCheck struct {
 	Name   string
-	Status string // PASS, WARN, FAIL
+	Status string // PASS, INFO, WARN, FAIL
 	Detail string
 }
 
@@ -784,6 +784,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			tip = " (enable with `systemctl --user enable --now podman.socket`)"
 		}
 		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v%s", cfg.DockerHost, err, tip))
+		add(orphanCheck, "INFO", "check for left-over Pod resources skipped: the container engine is unreachable")
 	} else {
 		detail := fmt.Sprintf("%s reachable", cfg.DockerHost)
 		status := "PASS"
@@ -811,6 +812,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			detail += " — Podman backend is EXPERIMENTAL"
 		}
 		add("container-runtime", status, detail)
+		checks = append(checks, orphanDoctorChecks(ctx, cfg)...)
 	}
 
 	// 6. /dev/fuse availability (for encrypted Pods)

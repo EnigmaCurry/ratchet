@@ -127,3 +127,16 @@ func readInstanceID(path string) (string, error) {
 	}
 	return id, nil
 }
+
+// ReadInstanceID is EnsureInstanceID for one that only looks: it makes no file, and
+// returns "" when the instance has no id yet.
+func ReadInstanceID(dataDir, explicit string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		return EnsureInstanceID(dataDir, explicit)
+	}
+	id, err := readInstanceID(filepath.Join(dataDir, InstanceIDFile))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errEmptyInstanceID) {
+		return "", nil
+	}
+	return id, err
+}

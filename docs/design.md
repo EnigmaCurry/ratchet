@@ -1805,7 +1805,7 @@ Run Ratchet directly on any Linux host with Docker (or experimental rootless Pod
 - `ratchet init --env-file ... --domain ... --tls-mode acme-alpn|acme-dns|files|selfsigned`
 - `ratchet --env-file ... tls acme-dns register` (for DNS-01 CNAME delegation)
 - `ratchet sandbox build` (builds `ratchet-sandbox:latest` from the embedded Dockerfile)
-- `ratchet --env-file ... doctor` (verifies config, data dir, TLS readiness, FIDO2 keys, container runtime, FUSE, and configured LLM endpoints/models)
+- `ratchet --env-file ... doctor` (verifies config, data dir, TLS readiness, FIDO2 keys, container runtime, left-over Pod resources (reported only, never changed), FUSE, and configured LLM endpoints/models)
 - `ratchet service systemd [--user] --env-file ... [--output PATH]` (prints a hardened systemd unit, or writes it to a file)
 - `ratchet --env-file ... auth bootstrap|sessions|revoke-all`
 - `ratchet --env-file ... llm list|add-endpoint|add-model|set-default|test|grant|grants|revoke` (headless LLM endpoint/model management; API keys read only from `--api-key-file` or `--api-key-stdin`)
