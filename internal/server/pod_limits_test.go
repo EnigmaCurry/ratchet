@@ -3,10 +3,14 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -95,5 +99,232 @@ func TestLimitsOutOfRangeAreNotStored(t *testing.T) {
 		if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
 			t.Errorf("%s: stored %v CPUs, %d MiB (%v)", limits, pod.CPULimit, pod.MemoryLimitMB, err)
 		}
+	}
+}
+
+// TestPodCarriesTheCapsOfItsQuota: next to its limits, which stay 0.
+func TestPodCarriesTheCapsOfItsQuota(t *testing.T) {
+	b := newBootAPI(t)
+	caps := func(what string, raw []byte, cpus, memMB any) {
+		t.Helper()
+		var pod map[string]any
+		if err := json.Unmarshal(raw, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod["cpu_limit"] != 0.0 || pod["memory_limit_mb"] != 0.0 || pod["quota_cpu_cap"] != cpus || pod["quota_memory_cap_mb"] != memMB {
+			t.Errorf("%s: limits %v, %v; caps %v, %v; want caps %v, %v", what, pod["cpu_limit"], pod["memory_limit_mb"], pod["quota_cpu_cap"], pod["quota_memory_cap_mb"], cpus, memMB)
+		}
+	}
+	all := func(cpus, memMB any) {
+		t.Helper()
+		var list []json.RawMessage
+		if err := json.Unmarshal(b.do("owner", http.MethodGet, "/api/pods", "", http.StatusOK), &list); err != nil || len(list) == 0 {
+			t.Fatalf("%v, %d Pods", err, len(list))
+		}
+		caps("list", list[0], cpus, memMB)
+		caps("get", b.do("owner", http.MethodGet, "/api/pods/p1", "", http.StatusOK), cpus, memMB)
+		caps("put", b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK), cpus, memMB)
+	}
+	all(nil, nil)
+	sent := `"cpu_limit":0,"memory_limit_mb":0,"quota_cpu_cap":7,"quota_memory_cap_mb":7}`
+	caps("sent by the client", b.do("owner", http.MethodPost, "/api/pods", `{"slug":"new",`+sent, http.StatusCreated), nil, nil)
+	caps("sent by the client", b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One",`+sent, http.StatusOK), nil, nil)
+	b.sb.quotaCPUs, b.sb.quotaMemMB = 1.5, 768
+	all(1.5, 768.0)
+}
+
+// TestUserQuotaOutOfRange: a quota that no Pod could use up, and that overflows as a number
+// of bytes, is refused; 0 is none.
+func TestUserQuotaOutOfRange(t *testing.T) {
+	b := newBootAPI(t)
+	if _, err := b.st.EnsureUser(context.Background(), "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	for quota, status := range map[string]int{
+		`"max_total_cpus":8193`:                                http.StatusBadRequest,
+		`"max_total_cpus":1e300`:                               http.StatusBadRequest,
+		`"max_total_memory_mb":67108865`:                       http.StatusBadRequest,
+		`"max_total_memory_mb":9223372036854775807`:            http.StatusBadRequest,
+		`"max_total_cpus":8192,"max_total_memory_mb":67108864`: http.StatusOK,
+		`"max_total_cpus":0,"max_total_memory_mb":0`:           http.StatusOK,
+	} {
+		b.do("admin", http.MethodPut, "/api/admin/users/"+b.pod.OwnerUserID, "{"+quota+"}", status)
+		if status == http.StatusOK {
+			status = http.StatusCreated
+		}
+		b.do("admin", http.MethodPost, "/api/admin/invites", "{"+quota+"}", status)
+	}
+}
+
+// TestQuotaRefusalNamesPodsToTheirOwnerOnly: in the answer to a settings request and in
+// the terminal. An editor of the Pod need not know the owner's others.
+func TestQuotaRefusalNamesPodsToTheirOwnerOnly(t *testing.T) {
+	b := newBootAPI(t)
+	full := &model.UserQuotaError{OwnerUserID: "u-owner", OtherPod: "secret", Reason: "nothing is left", Advice: "stop {pod}"}
+	b.sb.limitsErr = fmt.Errorf("limits: %w", full)
+	put := func() string {
+		return string(b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":8}`, http.StatusTooManyRequests))
+	}
+	if answer := put(); !strings.Contains(answer, `limits: nothing is left: stop Pod \"secret\"`) {
+		t.Errorf("owner: %s", answer)
+	}
+	full.OwnerUserID = "u-other" // a quota that is not theirs
+	if answer := put(); !strings.Contains(answer, "limits: nothing is left: stop another Pod of its owner") {
+		t.Errorf("not the quota's owner: %s", answer)
+	}
+
+	ts := httptest.NewServer(b.srv)
+	defer ts.Close()
+	const dialer = "ryan@rymcg.tech" // the user of wsTestDial
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, dialer, "ryan", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.SetPodMember(ctx, "p1", dialer, model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	for owner, want := range map[string]string{"u-owner": "stop another Pod of its owner", dialer: `stop Pod "secret"`} {
+		full.OwnerUserID = owner
+		b.sb.mu.Lock()
+		b.sb.serveErr = fmt.Errorf("start: %w", full)
+		b.sb.mu.Unlock()
+		_, br := wsTestDial(t, ts.URL, "/api/pods/p1/terminal/ws?mode=start")
+		if m := wsReadText(t, br); m["type"] != "error" || m["message"] != "start: nothing is left: "+want {
+			t.Errorf("terminal, owner %s: %+v", owner, m)
+		}
+		wsReadClose(t, br)
+	}
+}
+
+// TestQuotaChangeReachesOpenPages: the user's pages hear of a new quota, nobody else's, and
+// the members of the user's own Pods what it is to those.
+func TestQuotaChangeReachesOpenPages(t *testing.T) {
+	b := newBootAPI(t)
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	// A Pod of someone else that the owner is a member of has another quota.
+	if _, err := b.st.CreatePod(ctx, model.Pod{ID: "p2", Slug: "p2", OwnerUserID: "u-outsider", CreatedBy: "u-outsider", SandboxImage: "ratchet-sandbox:latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.st.SetPodMember(ctx, "p2", "u-owner", model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	b.sb.quotaCPUs = 1.5
+	_, owners, stop := b.hub.SubscribeClient("u-owner")
+	defer stop()
+	_, others, stop2 := b.hub.SubscribeClient("u-outsider")
+	defer stop2()
+	put := func(body string) {
+		req, done := context.WithCancel(ctx) // as net/http does after the answer
+		defer done()
+		r := httptest.NewRequestWithContext(req, http.MethodPut, "/api/admin/users/u-owner", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Forwarded-User", "u-admin")
+		rec := httptest.NewRecorder()
+		b.srv.ServeHTTP(rec, r)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	// until reads the events up to the one that says the last change is through.
+	until := func(events <-chan model.SSEEvent, last func(model.SSEEvent) bool) (seen []string) {
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if last(ev) {
+					return seen
+				}
+				if ev.Type == "account_quota_updated" || ev.Type == "pod_vm_status" {
+					seen = append(seen, ev.Type+" "+ev.PodID)
+				}
+			case <-deadline:
+				t.Fatalf("only %v", seen)
+			}
+		}
+	}
+	status := func(ev model.SSEEvent) bool {
+		st, ok := ev.Payload.(model.PodVMStatus)
+		return ok && ev.PodID == "p1" && st.QuotaCPUCap == 1.5
+	}
+	for _, body := range []string{`{"max_total_cpus":2}`, `{"max_total_memory_mb":1024}`, `{"max_total_cpus":0,"max_total_memory_mb":0}`} {
+		put(body)
+		if seen := until(owners, status); !slices.Equal(seen, []string{"account_quota_updated "}) {
+			t.Errorf("%s: the owner saw %v before the status of p1", body, seen)
+		}
+	}
+	put(`{"max_total_cpus":0,"display_name":"Same quota"}`)
+	b.hub.Publish(model.SSEEvent{Type: "test_end"})
+	end := func(ev model.SSEEvent) bool { return ev.Type == "test_end" }
+	if seen := until(owners, end); len(seen) != 0 {
+		t.Errorf("the quota is the same, but the owner saw %v", seen)
+	}
+	for _, ev := range until(others, end) {
+		if ev != "pod_vm_status p1" { // the bare hub does not know the members
+			t.Errorf("someone else saw %q", ev)
+		}
+	}
+}
+
+// TestStoredUserQuotaOutOfRange: one from before there were bounds does not keep an admin
+// from changing something else of the user, for the form sends the quotas with everything.
+func TestStoredUserQuotaOutOfRange(t *testing.T) {
+	b := newBootAPI(t)
+	ctx := context.Background()
+	if _, err := b.st.EnsureUser(ctx, "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	user, err := b.st.GetUser(ctx, "u-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.MaxTotalCPUs, user.MaxTotalMemoryMB = 9999, 100000000
+	if _, err := b.st.UpdateUserAdmin(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		body   string
+		status int
+		cpus   float64
+		memMB  int64
+	}{
+		{`{"role":"admin","max_total_cpus":9999,"max_total_memory_mb":100000000}`, http.StatusOK, 9999, 100000000},
+		{`{"disabled":true}`, http.StatusOK, 9999, 100000000},
+		{`{"max_total_cpus":9998,"max_total_memory_mb":100000000}`, http.StatusBadRequest, 9999, 100000000},
+		{`{"max_total_cpus":9999,"max_total_memory_mb":100000001}`, http.StatusBadRequest, 9999, 100000000},
+		{`{"max_total_cpus":2,"max_total_memory_mb":100000000}`, http.StatusOK, 2, 100000000},
+		{`{"max_total_cpus":9999}`, http.StatusBadRequest, 2, 100000000},
+		{`{"max_total_memory_mb":0}`, http.StatusOK, 2, 0},
+	} {
+		b.do("admin", http.MethodPut, "/api/admin/users/u-owner", tc.body, tc.status)
+		if u, err := b.st.GetUser(ctx, "u-owner"); err != nil || u.MaxTotalCPUs != tc.cpus || u.MaxTotalMemoryMB != tc.memMB {
+			t.Errorf("after %s: %v CPUs, %d MiB, %v", tc.body, u.MaxTotalCPUs, u.MaxTotalMemoryMB, err)
+		}
+	}
+}
+
+// TestLimitsNotAppliedIsNotADatabaseError: the user reads that the engine failed, and an
+// admin's log says the same.
+func TestLimitsNotAppliedIsNotADatabaseError(t *testing.T) {
+	b := newBootAPI(t)
+	b.serveWith(b.st, b.sb)
+	b.sb.limitsErr = fmt.Errorf("%w (docker: HTTP 500)", model.ErrLimitsNotApplied)
+	answer := string(b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1}`, http.StatusInternalServerError))
+	if !strings.Contains(answer, b.sb.limitsErr.Error()) {
+		t.Errorf("answer %s", answer)
+	}
+	entries := b.logs.List()
+	if len(entries) != 1 {
+		t.Fatalf("log: %+v", entries)
+	}
+	if e := entries[0]; e.Source != "sandbox" || e.Level != "warn" || e.PodID != "p1" || e.Details != b.sb.limitsErr.Error() || strings.Contains(e.Message, "atabase") {
+		t.Errorf("log: %+v", e)
+	}
+	b.sb.limitsErr = errors.New("disk I/O error") // of the store
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1}`, http.StatusInternalServerError)
+	if entries := b.logs.List(); len(entries) != 2 || entries[0].Source != "store" || entries[0].Level != "error" {
+		t.Errorf("log: %+v", entries)
 	}
 }

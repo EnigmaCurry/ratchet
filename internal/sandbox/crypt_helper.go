@@ -10,6 +10,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -133,7 +134,7 @@ func (m *SandboxManager) cryptHelperConfig(rt RuntimeInfo, pod model.Pod, podCID
 			},
 			Memory:     cryptHelperMemory,
 			MemorySwap: rt.MemorySwapFor(cryptHelperMemory),
-			NanoCPUs:   podNanoCPUs(m.effectiveCPULimit(pod)),
+			NanoCPUs:   podNanoCPUs(m.runningCaps(pod).cpus),
 			PidsLimit:  256,
 		},
 	}
@@ -242,7 +243,8 @@ func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Po
 // (cryptmount umount), before the helper and the Pod container are removed:
 // on a lock the plaintext disappears in milliseconds, however long the
 // engine takes to remove containers. The exec is bounded by
-// cryptUmountTimeout and survives the caller's cancellation; if it fails or
+// cryptUmountTimeout and, unless ctx is a removalContext, which has its own end,
+// survives the caller's cancellation; if it fails or
 // times out the helper container is removed. A helper labelled for another
 // instance gets neither the exec nor the removal: it serves that
 // instance's workspace, not this one's (backlog #135); its
@@ -251,7 +253,10 @@ func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod) 
 	if strings.TrimSpace(podResourceKey(pod)) == "" {
 		return nil
 	}
-	base := context.WithoutCancel(ctx)
+	base := ctx
+	if !inRemoval(ctx) {
+		base = context.WithoutCancel(ctx)
+	}
 	uctx, cancel := context.WithTimeout(base, cryptUmountTimeout)
 	defer cancel()
 	name := PodCryptHelperName(pod)
@@ -345,12 +350,22 @@ func (m *SandboxManager) podContainerIDs(ps *podState, pod model.Pod, ids ...str
 	return known
 }
 
-// removalContext is ctx for removing what a Pod runs. That must not stop half way because
-// the client left or another teardown wants the Pod: what is left runs on. The caller of
-// a ctx that is cancelled waits for createGrace more, and nobody longer than
-// reapRemoveTimeout.
-func removalContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reapRemoveTimeout)
+// removalTime is what one operation on a Pod may wait for the engine to remove things, in
+// all its steps together.
+type removalTime struct {
+	ctx  context.Context // ends createGrace after the operation's
+	left time.Duration   // used by the operation's goroutine only
+}
+
+type (
+	removalTimeKey struct{} // the operation's *removalTime
+	inRemovalKey   struct{} // set in a removalContext
+)
+
+// withRemovalTime returns ctx for one operation, whose removalContexts share one
+// removalTime. Call done when the operation is over.
+func withRemovalTime(ctx context.Context) (_ context.Context, done func()) {
+	late, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	grace := createGrace
 	stop := context.AfterFunc(ctx, func() {
 		timer := time.NewTimer(grace)
@@ -358,11 +373,36 @@ func removalContext(ctx context.Context) (context.Context, context.CancelFunc) {
 		select {
 		case <-timer.C:
 			cancel()
-		case <-rctx.Done():
+		case <-late.Done():
 		}
 	})
-	return rctx, func() { stop(); cancel() }
+	return context.WithValue(ctx, removalTimeKey{}, &removalTime{ctx: late, left: reapRemoveTimeout}), func() { stop(); cancel() }
 }
+
+// removalContext is ctx for removing what a Pod runs. That must not stop half way because
+// the client left or another teardown wants the Pod: what is left runs on. It ends
+// createGrace after ctx, and when the operation (podState.lock, or else this call) has
+// spent reapRemoveTimeout in removals. Within a removalContext it is that one.
+func removalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if inRemoval(ctx) {
+		return ctx, func() {}
+	}
+	done := func() {}
+	t, ok := ctx.Value(removalTimeKey{}).(*removalTime)
+	if !ok {
+		ctx, done = withRemovalTime(ctx)
+		t = ctx.Value(removalTimeKey{}).(*removalTime)
+	}
+	began := time.Now()
+	rctx, cancel := context.WithTimeout(context.WithValue(t.ctx, inRemovalKey{}, true), t.left)
+	return rctx, sync.OnceFunc(func() {
+		cancel()
+		t.left -= time.Since(began)
+		done()
+	})
+}
+
+func inRemoval(ctx context.Context) bool { return ctx.Value(inRemovalKey{}) != nil }
 
 // cryptHelperRunning reports whether pod's crypt helper still runs joined to
 // the Pod container podCID. An engine error other than "not found" counts

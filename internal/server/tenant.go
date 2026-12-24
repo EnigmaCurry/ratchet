@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -307,6 +308,7 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	oldCPUs, oldMemoryMB := target.MaxTotalCPUs, target.MaxTotalMemoryMB
 	wasActiveAdmin := target.IsAdmin()
 	newUsername := ""
 	if req.Username != nil {
@@ -360,6 +362,18 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		target.MaxTotalMemoryMB = *req.MaxTotalMemoryMB
+	}
+	// A quota from before there were bounds goes on, also when the form sends it back.
+	newCPUs, newMemoryMB := target.MaxTotalCPUs, target.MaxTotalMemoryMB
+	if newCPUs == oldCPUs {
+		newCPUs = 0
+	}
+	if newMemoryMB == oldMemoryMB {
+		newMemoryMB = 0
+	}
+	if err := model.CheckUserQuota(newCPUs, newMemoryMB); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// Guard: never demote or disable the last active admin.
@@ -424,7 +438,29 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	} else if wasDisabled && s.deps.Matrix != nil {
 		s.deps.Matrix.Kick()
 	}
+	if updated.MaxTotalCPUs != oldCPUs || updated.MaxTotalMemoryMB != oldMemoryMB {
+		s.publishQuotaChange(r.Context(), updated.ID)
+	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// publishQuotaChange tells the user's open pages that their quota changed, and all members
+// of the user's Pods how it caps those now (PodVMStatus.QuotaCPUCap).
+func (s *Server) publishQuotaChange(ctx context.Context, userID string) {
+	if s.deps.Hub == nil {
+		return
+	}
+	s.deps.Hub.Publish(model.SSEEvent{Type: "account_quota_updated", UserID: userID, Payload: map[string]any{}})
+	pods, err := s.deps.Store.ListPodsForUser(ctx, userID)
+	if err != nil {
+		log.Printf("ratchet [WARN] list the Pods of a user with a new quota: %v", err)
+		return
+	}
+	for _, pod := range pods {
+		if pod.OwnerUserID == userID {
+			go s.publishPodVMStatus(context.WithoutCancel(ctx), pod) // waits for a Pod that starts
+		}
+	}
 }
 
 func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Request) {
@@ -455,6 +491,10 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+	if err := model.CheckUserQuota(req.MaxTotalCPUs, req.MaxTotalMemoryMB); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {

@@ -89,6 +89,7 @@ func TestRemovalOutlivesTheClient(t *testing.T) {
 	for name, call := range map[string]func(context.Context, *limitsBench) error{
 		"reset": func(ctx context.Context, b *limitsBench) error { return b.m.ResetPodVM(ctx, b.a) },
 		"cap cleared": func(ctx context.Context, b *limitsBench) error {
+			b.quota.MaxTotalCPUs = 0 // else the container goes on, with another cap
 			return b.m.ApplyPodLimits(ctx, withLimits(b.a, 0, 512))
 		},
 		"new workspace": func(ctx context.Context, b *limitsBench) error {
@@ -130,6 +131,9 @@ func TestRemovalOutlivesTheClient(t *testing.T) {
 				}
 				b.f.mu.Lock()
 				defer b.f.mu.Unlock()
+				if _, ok := b.f.volumes[PodVolumeName(b.a)]; !ok {
+					t.Error("the workspace is gone")
+				}
 				if len(b.f.containers) != 0 {
 					t.Errorf("left: %v", b.f.containers)
 				}
@@ -144,6 +148,7 @@ func TestHungRemovalLetsTheClientGo(t *testing.T) {
 	defer func(d time.Duration) { createGrace = d }(createGrace)
 	createGrace = 20 * time.Millisecond
 	b := newLimitsBench(t)
+	b.quota.MaxTotalCPUs = 0 // or a cleared cap is no reason to remove the container
 	b.start(b.a)
 	cid := containerOf(b.m, b.a)
 	ctx, gone := context.WithCancel(context.Background())
@@ -178,12 +183,7 @@ func TestContainerIsKnownByItsID(t *testing.T) {
 	outside := func(b *limitsBench) model.Pod { renameOutside(b.f, b.a, "mine"); return b.a }
 	otherSlug := func(b *limitsBench) model.Pod { next := b.a; next.Slug = "renamed"; return next }
 	restarted := func(b *limitsBench) model.Pod {
-		m, err := NewManager(b.m.cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
-		m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
+		m := b.restartedManager()
 		if err := m.CountRunningPods(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -287,6 +287,145 @@ func TestDropLeavesNoneOfOursBehindAForeignOne(t *testing.T) {
 		_, counted := m.runningPods[podKey(pod)]
 		if !errors.Is(err, ErrForeignInstance) || counted != refused || (ps.containerID == c.id) != refused || f.has("mine") != refused || !f.has(theirs.name) {
 			t.Errorf("refused %v: %v, counted %v, tracked %q, ours is there %v, theirs %v", refused, err, counted, ps.containerID, f.has("mine"), f.has(theirs.name))
+		}
+	}
+}
+
+// restartedManager is a manager of a new process, with the same engine and quota.
+func (b *limitsBench) restartedManager() *SandboxManager {
+	b.t.Helper()
+	m, err := NewManager(b.m.cfg)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+	m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
+	return m
+}
+
+// TestFailedDropOfAnUntrackedContainer: a process that has not used the Pod since its start
+// knows its container by the name only. If that is not removed it is not forgotten.
+func TestFailedDropOfAnUntrackedContainer(t *testing.T) {
+	ctx := context.Background()
+	for _, counted := range []bool{true, false} {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		cid := containerOf(b.m, b.a)
+		b.m = b.restartedManager()
+		if counted {
+			if err := b.m.CountRunningPods(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		refuseDeletes(b.f, true)
+		ps := b.m.getPodState(podKey(b.a))
+		ps.mu.Lock()
+		err := b.m.dropContainerLocked(ctx, ps, b.a)
+		tracked := ps.containerID
+		ps.mu.Unlock()
+		if err == nil || (counted && tracked != cid) {
+			t.Errorf("counted %v: %v, tracked %q, want %q", counted, err, tracked, cid)
+		}
+		b.quota = UserQuota{MaxRunningPods: 1}
+		if err := b.m.EnsurePodResources(ctx, b.b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+			t.Errorf("counted %v: another start: %v, want ErrUserQuotaExceeded", counted, err)
+		}
+	}
+}
+
+// TestContainerRenamedBeforeTheCount: someone gave a Pod's container another name while
+// Ratchet did not run. It is found by its label, counts, and is reaped when idle.
+func TestContainerRenamedBeforeTheCount(t *testing.T) {
+	ctx := context.Background()
+	b := newLimitsBench(t)
+	b.quota = UserQuota{MaxRunningPods: 1}
+	b.start(b.a)
+	renameOutside(b.f, b.a, "mine")
+	b.m = b.restartedManager()
+	if err := b.m.EnsurePodResources(ctx, b.b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Errorf("another start: %v, want ErrUserQuotaExceeded", err)
+	}
+	b.m.reapPass(ctx) // sees it idle
+	idleFor(b.m.getPodState(podKey(b.a)), time.Hour)
+	b.m.reapPass(ctx)
+	if n := podContainers(b.f); n != 0 {
+		t.Errorf("%d containers run after the reaper, want 0", n)
+	}
+	b.start(b.b)
+}
+
+// TestLabelledContainerOfAnotherInstanceIsNotCounted: the label alone makes none ours.
+func TestLabelledContainerOfAnotherInstanceIsNotCounted(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "ours" })
+	pod := testPod("a")
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.containers[PodContainerName(pod)].labels[InstanceLabel] = "theirs"
+	f.mu.Unlock()
+	renameOutside(f, pod, "mine")
+	next, err := NewManager(m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{pod}, nil })
+	if err := next.CountRunningPods(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(next.runningPods) != 0 {
+		t.Errorf("counted: %v", next.runningPods)
+	}
+}
+
+// TestHelperIsNotTakenForAPod: an image can carry the label of a Pod's container, and what
+// is made of it has it too unless the request says otherwise.
+func TestHelperIsNotTakenForAPod(t *testing.T) {
+	m, f, pod, _ := bootEncryptedPod(t, nil)
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.PodVolumeUsage(context.Background(), pod, "u", true)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kinds := map[string]bool{}
+	for what, labels := range f.createdLabels {
+		name, ok := strings.CutPrefix(what, "container:")
+		if !ok {
+			continue
+		}
+		kinds[strings.Join(strings.SplitN(name, "-", 3)[:2], "-")] = true
+		want := ""
+		if name == PodContainerName(pod) {
+			want = podResourceKey(pod)
+		}
+		if key, set := labels[podContainerLabel]; !set || key != want {
+			t.Errorf("%s is made with the label %q (set %v), want %q", name, key, set, want)
+		}
+	}
+	if len(kinds) != 4 {
+		t.Errorf("made only %v; want the Pod's container, its firewall, crypt helper and volume helper", kinds)
+	}
+}
+
+// TestNameCountsBeforeLabel: someone renamed the Pod's container and gave its name to
+// another one. The Pod uses the one with its name, so that is counted.
+func TestNameCountsBeforeLabel(t *testing.T) {
+	b := newLimitsBench(t)
+	b.start(b.a)
+	renameOutside(b.f, b.a, "mine")
+	b.f.mu.Lock()
+	other := *b.f.containers["mine"]
+	other.id, other.name, other.nanoCPUs = "other", PodContainerName(b.a), 5e8
+	b.f.containers[other.name], b.f.byID[other.id] = &other, &other
+	b.f.mu.Unlock()
+	for range 20 { // the engine lists them in any order
+		b.m = b.restartedManager()
+		if err := b.m.CountRunningPods(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if u, _ := b.counted(b.a); u.containerID != "other" || u.cpus != 0.5 {
+			t.Fatalf("counted %q with %v CPUs", u.containerID, u.cpus)
 		}
 	}
 }

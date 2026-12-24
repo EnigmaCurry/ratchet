@@ -1,7 +1,7 @@
 // Pod slug charset, mirroring model.PodSlugPattern (internal/model/podslug.go):
 // a lowercase letter or digit, then up to 62 lowercase letters, digits,
-// hyphens or underscores. The server refuses anything else for a new or
-// renamed Pod; checking here gives the error before the request is sent.
+// hyphens or underscores. The server refuses anything else for a new Pod;
+// checking here gives the error before the request is sent.
 
 export const POD_SLUG_MAX_LEN = 63;
 

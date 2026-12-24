@@ -153,6 +153,7 @@ import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
+import { limitHint, stepFor, syncLimitHints } from "/podlimits.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -19159,6 +19160,11 @@ function updateRestoreSubmitLabel() {
   }
 }
 
+// Open Pod settings show what the quota leaves the Pod now, also when that changes.
+function syncPodSettingsHints() {
+  syncLimitHints($("#modal-root"), state.pods, state.me);
+}
+
 function openPodModal(existing, opts = {}) {
   const p = existing || {};
   const isNew = !existing;
@@ -19188,8 +19194,6 @@ function openPodModal(existing, opts = {}) {
   const initMem = isNew ? (me.default_pod_memory_mb > 0 ? String(me.default_pod_memory_mb) : "") : p.memory_limit_mb > 0 ? String(p.memory_limit_mb) : "";
   const cpuMaxAttr = me.max_pod_cpus > 0 ? `max="${me.max_pod_cpus}"` : "";
   const memMaxAttr = me.max_pod_memory_mb > 0 ? `max="${me.max_pod_memory_mb}"` : "";
-  const cpuHint = me.max_pod_cpus > 0 ? `0 or blank = max ${me.max_pod_cpus} cores (e.g. 0.5, 2)` : "0 or blank = unlimited (e.g. 0.5, 2, 4)";
-  const memHint = me.max_pod_memory_mb > 0 ? `0 or blank = max ${me.max_pod_memory_mb} MB (e.g. 2048 = 2 GiB)` : "0 or blank = unlimited (e.g. 2048 = 2 GiB, 4096 = 4 GiB)";
   const defaultAutoLockHours = ((Number(me.default_auto_lock_seconds) || 43200) / 3600);
   const autoLockHoursVal = p.auto_lock_seconds > 0 ? Number((p.auto_lock_seconds / 3600).toFixed(2)) : defaultAutoLockHours;
   const lockedNow = isPodLocked(p);
@@ -19300,8 +19304,8 @@ function openPodModal(existing, opts = {}) {
           ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
         </div>
         <div class="field-row">
-          ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
-          ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
+          ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="No limit">`, `<span data-limit-hint="cpu">${esc(limitHint(p, me, "cpu"))}</span>`)}
+          ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="No limit">`, `<span data-limit-hint="memory">${esc(limitHint(p, me, "memory"))}</span>`)}
         </div>
         ${renderPodExtraPackagesSection(p, { isNew })}
         ${renderPodFirewallSection(p, { isNew })}
@@ -22241,6 +22245,7 @@ async function fetchPodTop(podId) {
     podTop.vm = vm;
     const pod = state.pods.find((p) => p.id === podId);
     if (pod) pod.vm_status = vm;
+    syncPodSettingsHints();
     renderSidebar();
     renderPodTopUI();
   } catch (e) {
@@ -23816,6 +23821,7 @@ function updateMe(me) {
     }
   }
   if (typeof syncLLMGateUI === "function") syncLLMGateUI();
+  syncPodSettingsHints();
 }
 
 async function runWebAuthnPRFAssertion() {
@@ -25927,6 +25933,7 @@ async function refreshPods() {
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
+    syncPodSettingsHints();
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
@@ -30287,8 +30294,8 @@ function openAdminEditUserModal(userId) {
         ${field("Max Running Pods", `<input type="number" name="max_running_pods" min="0" value="${Number(u.max_running_pods) || 0}">`)}
       </div>
       <div class="field-row">
-        ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="${Number(u.max_total_cpus) || 0}">`)}
-        ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="256" value="${Number(u.max_total_memory_mb) || 0}">`)}
+        ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="${stepFor(u.max_total_cpus, 0.5)}" value="${Number(u.max_total_cpus) || 0}">`)}
+        ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="${stepFor(u.max_total_memory_mb, 256)}" value="${Number(u.max_total_memory_mb) || 0}">`)}
       </div>
     </form>
     <div id="admin-edit-user-grants" class="admin-section" style="display:none; margin-top:14px"></div>`;
@@ -30418,6 +30425,11 @@ async function saveAdminEditUser(form) {
     max_total_cpus: Math.max(0, parseFloat(String(fd.get("max_total_cpus") || "0")) || 0),
     max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
   };
+  // A quota that is as it was is not sent: a number can be too large for JavaScript to keep.
+  for (const name of ["max_pods", "max_running_pods", "max_total_cpus", "max_total_memory_mb"]) {
+    const input = form.querySelector(`[name="${name}"]`);
+    if (input && input.value === input.defaultValue) delete body[name];
+  }
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
@@ -40703,7 +40715,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "llm_budget_notice"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "account_quota_updated", "llm_budget_notice"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -40788,6 +40800,9 @@ function handleSSEEvent(data) {
       break;
     case "account_llm_updated":
       void handleAccountLLMChangedRemote();
+      break;
+    case "account_quota_updated":
+      void refreshMeSilent();
       break;
     case "llm_budget_notice":
       handleLLMBudgetNoticeEvent(ev);
@@ -41361,6 +41376,7 @@ function handlePodVMStatus(ev) {
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
     pod.vm_status = p;
+    syncPodSettingsHints();
     // The Pod's image went from awaiting approval to approved (or reset): a
     // reopen parked on it retries. Only on that transition, never on any
     // status that merely says "not quarantined".

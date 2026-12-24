@@ -569,7 +569,8 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = ws.WriteJSON(map[string]any{"type": "error", "message": result.err.Error(), "tmux_active": result.stillActive})
 		_ = ws.CloseNormal("")
 	case result.err != nil && !result.stillActive:
-		_ = ws.WriteJSON(map[string]any{"type": "error", "message": result.err.Error(), "tmux_active": false})
+		viewer := s.resolveUserReadOnly(context.WithoutCancel(r.Context()), s.deps.UserFromContext(r.Context()))
+		_ = ws.WriteJSON(map[string]any{"type": "error", "message": model.QuotaErrorText(result.err, viewer.ID), "tmux_active": false})
 		_ = ws.CloseNormal("")
 	case result.stillActive:
 		_ = ws.WriteJSON(map[string]any{"type": "detached", "tmux_active": true})

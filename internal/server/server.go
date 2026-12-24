@@ -1124,6 +1124,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		vm := s.podVMStatus(r.Context(), p)
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
+		p.QuotaCPUCap, p.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 		s.decoratePodSandboxImage(&p)
 		bots := []model.Bot{}
 		if !locked {
@@ -1362,6 +1363,7 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		return
 	}
 	req := body.Pod
+	req.QuotaCPUCap, req.QuotaMemoryCapMB = 0, 0 // the server's to say
 	if req.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may create privileged Pods")
 		return
@@ -1562,6 +1564,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
+	pod.QuotaCPUCap, pod.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	s.decoratePodSandboxImage(&pod)
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
 		Pod:                  pod,
@@ -1738,6 +1741,20 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		updated, err = save(r.Context())
 	}
 	unlock()
+	if errors.Is(err, model.ErrUserQuotaExceeded) {
+		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
+		return
+	}
+	if errors.Is(err, model.ErrLimitsNotApplied) { // the store is fine
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{Level: "warn", Source: "sandbox", PodID: existing.ID, PodSlug: existing.Slug,
+				Message: "New limits of a Pod were not applied", Details: err.Error()})
+		} else {
+			log.Printf("ratchet [WARN] sandbox: pod %s: %v", existing.Slug, err)
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1779,13 +1796,15 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Encrypted != existing.Encrypted) {
 		s.deps.Matrix.Kick()
 	}
+	vm := s.podVMStatus(r.Context(), updated)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
 			PodID:   updated.ID,
-			Payload: s.podVMStatus(r.Context(), updated),
+			Payload: vm,
 		})
 	}
+	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	writeJSON(w, http.StatusOK, updated)
 }
 

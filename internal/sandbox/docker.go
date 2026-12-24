@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -368,9 +369,19 @@ func (c *DockerClient) url(path string, query url.Values) string {
 	return u.String()
 }
 
+// queryTimeout bounds a request that only asks the engine something, for a caller that
+// would wait for ever. A variable for tests.
+var queryTimeout = 30 * time.Second
+
 // doJSON performs a JSON request, decoding a JSON response into out when
-// provided. On a 4xx/5xx response it returns a *DockerError.
+// provided. On a 4xx/5xx response it returns a *DockerError. A GET ends after
+// queryTimeout.
 func (c *DockerClient) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) (int, error) {
+	if method == http.MethodGet {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, queryTimeout)
+		defer cancel()
+	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -719,6 +730,8 @@ func (c *DockerClient) ListImages(ctx context.Context) ([]ImageSummary, error) {
 // reference is path-escaped in the raw URL (matching RemoveImage) so slashes,
 // '?' and '#' in a tag or digest never break URL parsing.
 func (c *DockerClient) InspectImage(ctx context.Context, image string) (*ImageInspect, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
 	u := url.URL{
 		Scheme:  c.scheme,
 		Host:    c.host,
@@ -856,9 +869,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	if len(cfg.Entrypoint) > 0 {
 		body["Entrypoint"] = cfg.Entrypoint
 	}
-	if l := c.withInstanceLabels(cfg.Labels); len(l) > 0 {
-		body["Labels"] = l
-	}
+	labels := map[string]string{podContainerLabel: ""} // not to be had from the image
+	maps.Copy(labels, c.withInstanceLabels(cfg.Labels))
+	body["Labels"] = labels
 	if cfg.User != "" {
 		body["User"] = cfg.User
 	}

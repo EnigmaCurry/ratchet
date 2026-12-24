@@ -111,6 +111,9 @@ const MaxWorkspaceBatchPaths = 500
 // running-container, CPU, or memory quota.
 var ErrUserQuotaExceeded = errors.New("user resource quota exceeded")
 
+// ErrLimitsNotApplied is that the container engine did not apply a running Pod's new limits.
+var ErrLimitsNotApplied = errors.New("the container engine did not apply the new limits, so they were not saved: try again, or stop the Pod first")
+
 // ErrUserDisabled indicates the authenticated user account has been disabled by an admin.
 var ErrUserDisabled = errors.New("user account is disabled")
 
@@ -429,14 +432,16 @@ type Pod struct {
 	AllowPrivilegedMessages  bool              `json:"allow_privileged_messages"`
 	AllowedPrivilegedPods    []string          `json:"allowed_privileged_pods"`
 	IdleReapSeconds          int               `json:"idle_reap_seconds"`
-	CPULimit                 float64           `json:"cpu_limit"`         // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
-	MemoryLimitMB            int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
-	Encrypted                bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
-	EncryptedDEK             string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
-	SSHEnabled               bool              `json:"ssh_enabled"`       // opt-in native SSH access via OpenSSH ProxyCommand
-	SpeechEnabled            bool              `json:"speech_enabled"`    // opt-in: programs in the Pod may use the server's text-to-speech
-	AutoLockSeconds          int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
-	Locked                   bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
+	CPULimit                 float64           `json:"cpu_limit"`                     // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
+	MemoryLimitMB            int64             `json:"memory_limit_mb"`               // max RAM in MiB (e.g. 4096); 0 = unlimited
+	QuotaCPUCap              float64           `json:"quota_cpu_cap,omitempty"`       // runtime derived: CPU cores a running Pod without a limit may use by its owner's quota
+	QuotaMemoryCapMB         int64             `json:"quota_memory_cap_mb,omitempty"` // runtime derived: the same for its RAM in MiB
+	Encrypted                bool              `json:"encrypted"`                     // true when workspace volume uses gocryptfs encryption
+	EncryptedDEK             string            `json:"-"`                             // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
+	SSHEnabled               bool              `json:"ssh_enabled"`                   // opt-in native SSH access via OpenSSH ProxyCommand
+	SpeechEnabled            bool              `json:"speech_enabled"`                // opt-in: programs in the Pod may use the server's text-to-speech
+	AutoLockSeconds          int               `json:"auto_lock_seconds"`             // FIDO auth auto-lockout duration in seconds (default 12 hours)
+	Locked                   bool              `json:"locked"`                        // runtime derived: true when Encrypted && key not in RAM
 	SortOrder                int               `json:"sort_order"`
 	CreatedAt                time.Time         `json:"created_at"`
 }
@@ -975,20 +980,23 @@ type SkillMeta struct {
 
 // PodVMStatus describes the live container state of a Pod's stateless sandbox.
 type PodVMStatus struct {
-	PodID            string        `json:"pod_id"`
-	PodSlug          string        `json:"pod_slug"`
-	State            string        `json:"state"` // reaped | booting | active | idle_grace
-	ContainerName    string        `json:"container_name"`
-	ContainerID      string        `json:"container_id,omitempty"`
-	Image            string        `json:"image"`
-	ActiveTurns      int           `json:"active_turns"`
-	UserProcs        int           `json:"user_procs"`
-	CPUPercent       float64       `json:"cpu_percent"`                  // 100.0 = 1 full CPU core
-	CPUCores         int           `json:"cpu_cores,omitempty"`          // online CPUs available to container
-	CPULimit         float64       `json:"cpu_limit,omitempty"`          // configured Pod max CPU cores (0 = unlimited)
-	MemoryBytes      uint64        `json:"memory_bytes,omitempty"`       // current working-set RAM bytes
-	MemoryLimitBytes uint64        `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
-	MemoryLimitMB    int64         `json:"memory_limit_mb,omitempty"`    // configured Pod max RAM in MiB (0 = unlimited)
+	PodID            string  `json:"pod_id"`
+	PodSlug          string  `json:"pod_slug"`
+	State            string  `json:"state"` // reaped | booting | active | idle_grace
+	ContainerName    string  `json:"container_name"`
+	ContainerID      string  `json:"container_id,omitempty"`
+	Image            string  `json:"image"`
+	ActiveTurns      int     `json:"active_turns"`
+	UserProcs        int     `json:"user_procs"`
+	CPUPercent       float64 `json:"cpu_percent"`                  // 100.0 = 1 full CPU core
+	CPUCores         int     `json:"cpu_cores,omitempty"`          // online CPUs available to container
+	CPULimit         float64 `json:"cpu_limit,omitempty"`          // max CPU cores: what a running container has, else the configured limit (0 = unlimited)
+	MemoryBytes      uint64  `json:"memory_bytes,omitempty"`       // current working-set RAM bytes
+	MemoryLimitBytes uint64  `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
+	MemoryLimitMB    int64   `json:"memory_limit_mb,omitempty"`    // max RAM in MiB, like CPULimit
+	// The caps that a running Pod without such a limit has because of its owner's quota.
+	QuotaCPUCap      float64       `json:"quota_cpu_cap,omitempty"`
+	QuotaMemoryCapMB int64         `json:"quota_memory_cap_mb,omitempty"`
 	Processes        []ProcessInfo `json:"processes,omitempty"`
 	TmuxActive       bool          `json:"tmux_active,omitempty"`
 	Encrypted        bool          `json:"encrypted,omitempty"`
@@ -1390,9 +1398,9 @@ type SandboxManager interface {
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
 	ListPodBinaries(ctx context.Context, pod Pod, wake bool) (PodBinariesResponse, error)
 	ApplyPodLimits(ctx context.Context, pod Pod) error
-	// ChangePodLimits stores a Pod's new CPU and memory limits with save and applies
-	// them, unless the Pod runs and they would take its owner over their quota: then
-	// nothing is stored, and the error is an ErrUserQuotaExceeded.
+	// ChangePodLimits applies a Pod's new CPU and memory limits, if it runs, and stores
+	// them with save. On an error nothing is stored: an ErrUserQuotaExceeded if they would
+	// take the owner of a running Pod over their quota, or that the engine failed.
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
@@ -1503,7 +1511,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import, account_quota_updated
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`

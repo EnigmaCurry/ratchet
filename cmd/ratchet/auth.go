@@ -242,6 +242,10 @@ func runAuthInvite(args []string) int {
 		}
 	}
 
+	if err := model.CheckUserQuota(*maxCPUs, *maxMemMB); err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet auth invite: %v\n", err)
+		return 1
+	}
 	raw, hash, err := auth.GenerateToken()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet auth invite: %v\n", err)

@@ -12,6 +12,9 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// The quotas of the tests are not limited by the machine that runs them.
+func init() { localHost = podCaps{cpus: 64, memoryMB: model.MaxMemoryLimitMB} }
+
 // limitsBench is an owner with 2 CPUs and 1024 MiB, and two Pods that use half each.
 type limitsBench struct {
 	t     *testing.T
@@ -91,7 +94,7 @@ func TestLimitsOfARunningPodKeepToTheQuota(t *testing.T) {
 		stored, err := b.change(b.a, l.cpus, l.memMB)
 		if !errors.Is(err, model.ErrUserQuotaExceeded) || stored {
 			t.Errorf("%v: %v, stored %v; want ErrUserQuotaExceeded", l, err, stored)
-		} else if !strings.Contains(err.Error(), "limits were not raised") {
+		} else if !strings.Contains(err.Error(), "limits were not changed") {
 			t.Errorf("%v: the error does not say what became of the limits: %v", l, err)
 		}
 		b.has("after a refusal", b.a, 1, 512)
@@ -217,10 +220,10 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 		b.start(b.a)
 		busy(b)
 		fail(b, http.MethodPost, "/update")
-		if stored, err := b.change(b.a, 2, 256); err != nil || !stored {
+		if stored, err := b.change(b.a, 2, 256); err == nil || stored {
 			t.Fatalf("%v, stored %v", err, stored)
 		}
-		b.counts("the engine failed", b.a, 2, 512) // it can have done either
+		b.has("the engine failed", b.a, 1, 512)
 		if u, _ := b.counted(b.a); u.containerID != containerOf(b.m, b.a) {
 			t.Errorf("counted for container %q, want %q", u.containerID, containerOf(b.m, b.a))
 		}
@@ -241,13 +244,12 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 		b := newLimitsBench(t)
 		b.start(b.a, b.b)
 		fail(b, http.MethodGet, "/json")
-		if stored, err := b.change(b.a, 1.5, 512); !errors.Is(err, model.ErrUserQuotaExceeded) || stored {
-			t.Errorf("raised: %v, stored %v", err, stored)
+		for _, cpus := range []float64{1.5, 0.5} {
+			if stored, err := b.change(b.a, cpus, 512); err == nil || stored {
+				t.Errorf("%v CPUs: %v, stored %v", cpus, err, stored)
+			}
 		}
-		if stored, err := b.change(b.a, 0.5, 512); err != nil || !stored {
-			t.Errorf("lowered: %v, stored %v", err, stored)
-		}
-		b.counts("lowered, not applied", b.a, 1, 512)
+		b.has("not changed", b.a, 1, 512)
 	})
 	t.Run("the running Pods cannot be counted", func(t *testing.T) {
 		b := newLimitsBench(t)
@@ -299,15 +301,16 @@ func TestCPULimitsAreWholeSteps(t *testing.T) {
 	// A container made by another version, or changed outside, can have parts of a step.
 	c := &ContainerInspect{}
 	c.HostConfig.NanoCPUs = 166_666_667
-	if got, _ := m.containerLimits(pods[0], c); got != 0.16666 {
+	if got := containerCaps(c).cpus; got != 0.16666 {
 		t.Errorf("a container with 166666667 nano CPUs counts with %v, want 0.16666", got)
 	}
 	// As numbers, three tenths add up to a little more than 0.3.
 	tenth, q := 0.1, UserQuota{MaxTotalCPUs: 0.3}
-	if err := q.checkCPUs(tenth+tenth, tenth); err != nil {
+	used := quotaUse{podCaps: podCaps{cpus: tenth + tenth}}
+	if err := q.checkCPUs(used, tenth); err != nil {
 		t.Error(err)
 	}
-	if q.checkCPUs(tenth+tenth, tenth+0.00001) == nil {
+	if q.checkCPUs(used, tenth+0.00001) == nil {
 		t.Error("a step too much is let in")
 	}
 }
@@ -360,11 +363,11 @@ func TestLimitsOutOfRangeAreRefused(t *testing.T) {
 
 	// Stored by an older version for a Pod that runs: it counts as all there is.
 	b := newLimitsBench(t)
-	x, y := withLimits(testPod("x"), 0, 1), withLimits(testPod("y"), 0, 1)
+	x, y := withLimits(testPod("x"), 0.5, 1), withLimits(testPod("y"), 0.5, 1)
 	x.OwnerUserID, y.OwnerUserID = "u", "u"
 	b.start(x, y)
-	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64), "")
-	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64), "")
+	b.m.recordRunningPod(x, "", podCaps{0.5, math.MaxInt64})
+	b.m.recordRunningPod(y, "", podCaps{0.5, math.MaxInt64})
 	if err := b.m.EnsurePodResources(ctx, b.a); !errors.Is(err, model.ErrUserQuotaExceeded) {
 		t.Errorf("beside them: %v, want ErrUserQuotaExceeded", err)
 	}
