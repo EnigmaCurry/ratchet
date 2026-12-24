@@ -483,7 +483,7 @@ func TestSSHSpellingsOfFolders(t *testing.T) {
 		t.Skip("no bash")
 	}
 	var values []string
-	for _, start := range []string{`$PWD`, `${PWD}`, `"$PWD"`, `"${PWD}"`, `.`, `$HOME`, `${HOME}`, `"$HOME"`, `~`, `'~'`, `$PWD/$HOME`, `$PWD/.`} {
+	for _, start := range []string{`$PWD`, `${PWD}`, `"$PWD"`, `"${PWD}"`, `.`, `$HOME`, `${HOME}`, `"$HOME"`, `~`, `'~'`, `$PWD/$HOME`, `$PWD/.`, "/proc/self/cwd", "/dev/../proc/self/cwd", "/proc/thread-self/cwd/", "/proc//self/./cwd", "/proc/self/root/proc/self/cwd", "/proc/self/root$HOME", "/proc/self/cwd/sub/..", "../../../../../../../../../../../../proc/self/cwd"} {
 		for _, slashes := range []string{"/", "//", "///", "/./", "//./", "/.//", "/sub/../", "/~/", "//~/", "/~//"} {
 			for _, name := range []string{"a", `"b c"`} {
 				v := "ssh -F " + start + slashes + name
@@ -520,6 +520,12 @@ func TestSSHSpellingsOfFolders(t *testing.T) {
 			t.Fatalf("no file from %q", v)
 		}
 		names := []string{file}
+		if at := strings.LastIndex(file, "/cwd/"); at >= 0 { // in the folder w too
+			file = dir + "/w/" + file[at+len("/cwd/"):]
+		} else if rest, ok := strings.CutPrefix(file, "/proc/self/root/"); ok {
+			file = "/" + rest
+			names = []string{file}
+		}
 		if inside, ok := strings.CutPrefix(file, dir+"/w/"); ok { // the folder that git runs in
 			names = []string{inside, "./" + inside, "/workspace/" + inside, path.Clean("./" + strings.TrimLeft(inside, "/"))}
 		}
@@ -534,8 +540,13 @@ func TestSSHSpellingsOfFolders(t *testing.T) {
 		}
 	}
 	t.Logf("%d values", len(values))
+	for v, name := range map[string]string{"ssh -F /proc/self/cwd/../a": "a", "ssh -F /proc/12/task/13/cwd/a": "sub/a", "ssh -F /proc/1/root/k/cfg": "/k/cfg", "ssh -F /proc/self/cwd/../../k/a": "/x/k/a", "ssh -F /proc/12/cwd/a%%b": "a%b"} {
+		if d := judgeAllowed(t, "echo x > '"+name+"'", map[string]string{sshVariable: v}, nil); d.Action != ActionAsk {
+			t.Errorf("%q can be written with %q", name, v)
+		}
+	}
 	// The files of other variables are found the same way.
-	for name, v := range map[string]string{"BASH_ENV": "$PWD//a", "PIP_CONFIG_FILE": "${PWD}//a", "KUBECONFIG": "/b:$PWD//a"} {
+	for name, v := range map[string]string{"BASH_ENV": "$PWD//a", "PIP_CONFIG_FILE": "${PWD}//a", "KUBECONFIG": "/b:$PWD//a", "GIT_CONFIG_GLOBAL": "/proc/self/cwd/a"} {
 		if d := judgeAllowed(t, "echo x > a", map[string]string{name: v}, nil); d.Action != ActionAsk {
 			t.Errorf("a can be written with %s=%s", name, v)
 		}
