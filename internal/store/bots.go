@@ -1075,6 +1075,60 @@ func (s *SQLiteStore) CloseTask(ctx context.Context, taskID, result string) (mod
 	return s.GetBot(ctx, taskID)
 }
 
+// CompleteTask closes an open task and stores what its parent hears of it in one
+// transaction, so that an archive, a cut turn or a crash finds all of it or nothing.
+// It refuses with model.ErrBotArchived if the task or its turn was archived before.
+func (s *SQLiteStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, c.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	result, err := s.sealTaskTextField(podID, encrypted, taskResultScope, c.Result, "")
+	if err != nil {
+		return nil, err
+	}
+	payload := string(c.Event.Payload)
+	if encFlag {
+		if payload, err = vault.SealPodText(dek, podID, "mailbox.payload", payload); err != nil {
+			return nil, err
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ? WHERE id = ? AND kind = ? AND task_status = ?`,
+		model.TaskStatusClosed, toNanos(nowUTC()), result, c.TaskID, model.BotKindTask, model.TaskStatusOpen)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, fmt.Errorf("store: %q is not an open task", c.TaskID)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM schedules WHERE bot_id = ? AND enabled = 1`, c.TaskID); err != nil {
+		return nil, err
+	}
+	if err := insertEvent(ctx, tx, c.Event, payload); err != nil {
+		return nil, err
+	}
+	saved := make([]model.Message, len(c.Messages))
+	for i, msg := range c.Messages {
+		if saved[i], err = storeWithEvents(ctx, tx, msg, encFlag, dek); err != nil {
+			return nil, err
+		}
+	}
+	return saved, tx.Commit()
+}
+
 // MarkTaskReportedToParent flags a task as explicitly reported to its parent by
 // the user, authorizing the parent's send_to_task evaluation/send-back loop.
 func (s *SQLiteStore) MarkTaskReportedToParent(ctx context.Context, taskID string) error {

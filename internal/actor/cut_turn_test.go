@@ -2,11 +2,13 @@ package actor
 
 import (
 	"context"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 func countMessages(msgs []model.Message, text string) (n int) {
@@ -91,4 +93,194 @@ func TestResumedMessageStoredOnce(t *testing.T) {
 			})
 		}
 	}
+}
+
+// completingStore tells when a task has been completed, or could not be.
+type completingStore struct {
+	*store.SQLiteStore
+	done chan error
+}
+
+func (s *completingStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	saved, err := s.SQLiteStore.CompleteTask(ctx, c)
+	s.done <- err
+	return saved, err
+}
+
+// TestCompleteTaskIsAllOrNothing cuts complete_task at a random moment between the
+// call and its end. Either the task is closed and its parent told, or neither.
+func TestCompleteTaskIsAllOrNothing(t *testing.T) {
+	tries := 300
+	if testing.Short() {
+		tries = 40
+	}
+	const rehearsals = 5 // uncut, to see how long it takes
+	for _, how := range []string{"archive", "failed archive", "restart"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			h, first := newArchiveHarness(t)
+			st := &completingStore{SQLiteStore: h.st, done: make(chan error, 4)}
+			start := func() (*Engine, func()) {
+				eng := h.newEngine()
+				eng.deps.Store = st
+				return eng, startEngine(t, eng)
+			}
+			eng, stop := start()
+			called := make(chan struct{}, 4)
+			h.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+				if req.TaskID == "" {
+					return model.ChatResponse{Content: "thanks"}, true
+				}
+				called <- struct{}{}
+				return model.ChatResponse{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"THE-RESULT"}`)}}, true
+			}
+			r := rand.New(rand.NewSource(1))
+			var takes time.Duration
+			before, after := 0, 0
+			for i := range rehearsals + tries {
+				bot, err := h.st.CreateBot(ctx, model.Bot{PodID: first.PodID, Name: "b" + newChainID(), Model: "m"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				task, err := eng.CreateTaskWithMode(ctx, bot.ID, "t", "d", "do it", model.TaskModeOneOff, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				<-called
+				began := time.Now()
+				if i < rehearsals {
+					<-st.done
+					takes = max(takes, time.Since(began))
+				} else {
+					time.Sleep(time.Duration(r.Int63n(int64(takes))))
+				}
+				if how == "restart" {
+					stop()
+					eng, stop = start()
+				} else {
+					release := eng.EndBot(bot.ID)
+					if how == "archive" {
+						archiveBot(t, h.st, bot.ID, true)
+					}
+					release()
+				}
+				status := func() string { b, _ := h.st.GetBot(ctx, task.ID); return b.TaskStatus }
+				waitUntil(t, 30*time.Second, "the turns to end", func() bool {
+					if how != "archive" { // an open task goes on, and the parent answers
+						if l := h.log(t, bot.ID); l[len(l)-1].Content != "thanks" {
+							return false
+						}
+					}
+					return !h.isRunning(eng, task.ID) && !h.isRunning(eng, bot.ID)
+				})
+				h.noQueued(t, task.ID)
+				h.noQueued(t, bot.ID)
+				if len(called) > 0 || status() == model.TaskStatusOpen {
+					before++
+				} else if i >= rehearsals {
+					after++
+				}
+				for len(called) > 0 {
+					<-called
+				}
+				for len(st.done) > 0 {
+					<-st.done
+				}
+
+				taskLog, parentLog := h.log(t, task.ID), h.log(t, bot.ID)
+				told, notes := 0, 0
+				for _, m := range parentLog {
+					if m.EventType == model.EventTaskEvent && strings.Contains(m.Content, "THE-RESULT") {
+						told++
+					}
+					if isArchiveNote(m, "1") {
+						notes++
+					}
+				}
+				last := taskLog[len(taskLog)-1]
+				if status() == model.TaskStatusClosed {
+					if told != 1 {
+						t.Fatalf("try %d: the task is closed and its parent told %d times", i, told)
+					}
+					if last.Role != "tool" || !strings.Contains(last.Content, "Task completed") {
+						t.Fatalf("try %d: the closed task's log ends with %+v", i, last)
+					}
+					if answered := parentLog[len(parentLog)-1].Content == "thanks"; answered == (notes == 1) {
+						t.Fatalf("try %d: the parent answered: %v, notes: %d; want one of both", i, answered, notes)
+					}
+				} else if told != 0 || !isArchiveNote(last, "1") {
+					t.Fatalf("try %d: the task is open, its parent told %d times, its log ends with %+v", i, told, last)
+				}
+				if how != "archive" && notes != 0 {
+					t.Fatalf("try %d: a note without an archive", i)
+				}
+			}
+			t.Logf("%d tries within %v: %d cut before the task was closed, %d after; 0 lost", tries, takes, before, after)
+			if !testing.Short() && (before == 0 || after == 0) {
+				t.Error("the cut always came on the same side")
+			}
+		})
+	}
+}
+
+// completedStore archives the parent as soon as the task has completed.
+type completedStore struct {
+	*store.SQLiteStore
+	t     *testing.T
+	notes chan []model.Message
+}
+
+func (s *completedStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	saved, err := s.SQLiteStore.CompleteTask(ctx, c)
+	s.notes <- archiveBot(s.t, s.SQLiteStore, c.Event.BotID, true).ArchiveNotes
+	return saved, err
+}
+
+// TestArchiveRightAfterCompletion: the turn that completed its task is over, so an
+// archive in the next moment drops only the parent's event, and says so there.
+func TestArchiveRightAfterCompletion(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	st := &completedStore{SQLiteStore: h.st, t: t, notes: make(chan []model.Message, 1)}
+	eng.deps.Store = st
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"ok"}`)}}}
+	startEngine(t, eng)
+	task, err := eng.CreateTaskWithMode(ctx, bot.ID, "t", "d", "do it", model.TaskModeOneOff, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes := <-st.notes; len(notes) != 1 || notes[0].BotID != bot.ID || !isArchiveNote(notes[0], "1") {
+		t.Errorf("notes = %+v, want one in the parent's log", notes)
+	}
+	waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the turn to end")
+	h.noQueued(t, task.ID)
+	h.noQueued(t, bot.ID)
+	answers := 0
+	for _, m := range h.log(t, task.ID) {
+		if m.Role == "tool" {
+			answers++
+		}
+	}
+	if answers != 1 {
+		t.Errorf("%d answers to the one tool call", answers)
+	}
+}
+
+// TestCompletionWaitsForBudget: the result for a parent whose budget is used up waits
+// until the pause is over.
+func TestCompletionWaitsForBudget(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	if err := h.st.UpsertBotBudgetPause(ctx, model.BotBudgetPause{BotID: bot.ID, PodID: bot.PodID, Purpose: "chat", PauseReason: model.BudgetPauseReasonExhausted, PausedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	eng := h.newEngine()
+	startEngine(t, eng)
+	h.llm.byModel["m"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"ok"}`)}}}
+	if _, err := eng.CreateTaskWithMode(ctx, bot.ID, "t", "d", "do it", model.TaskModeOneOff, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { evs, _ := h.st.ListBudgetPausedMailbox(ctx, bot.ID); return len(evs) == 1 }, "the result to wait")
 }

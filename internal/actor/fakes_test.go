@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -963,6 +964,27 @@ func (s *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model
 	b.TaskResult = result
 	s.bots[taskID] = b
 	return b, nil
+}
+func (s *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	if _, err := s.CloseTask(ctx, c.TaskID, c.Result); err != nil {
+		return nil, err
+	}
+	_, _ = s.CancelSchedulesByBot(ctx, c.TaskID)
+	saved := make([]model.Message, len(c.Messages))
+	for i, m := range c.Messages {
+		var err error
+		if saved[i], err = s.AppendMessage(ctx, m); err != nil {
+			return nil, err
+		}
+		if m.OfEvent == c.Event.ID {
+			var p inboxPayload
+			_ = json.Unmarshal(c.Event.Payload, &p)
+			p.AlreadyAppended, p.MessageSeq = true, saved[i].Seq
+			c.Event.Payload, _ = json.Marshal(p)
+		}
+	}
+	_, err := s.EnqueueMailbox(ctx, c.Event)
+	return saved, err
 }
 func (s *fakeStore) MarkTaskReportedToParent(ctx context.Context, taskID string) error {
 	s.mu.Lock()

@@ -773,6 +773,16 @@ type Message struct {
 	OfEvent string `json:"-"`
 }
 
+// TaskCompletion is a task that ends by itself, and the report to its parent.
+type TaskCompletion struct {
+	TaskID string
+	Result string
+	// Messages go into the logs of the task and of its parent, in this order.
+	Messages []Message
+	// Event tells the parent.
+	Event MailboxEvent
+}
+
 // MessageOriginMatrix marks a user message that arrived through the Matrix
 // bridge, so the bridge never posts it back.
 const MessageOriginMatrix = "matrix"
@@ -1743,6 +1753,9 @@ type Store interface {
 	// whether the title changed to a different non-empty value.
 	PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (updated Bot, titleChanged bool, err error)
 	CloseTask(ctx context.Context, taskID, result string) (Bot, error)
+	// CompleteTask closes an open task, cancels its schedules and stores the report
+	// to its parent, all or nothing. It returns the stored messages.
+	CompleteTask(ctx context.Context, c TaskCompletion) ([]Message, error)
 	MarkTaskReportedToParent(ctx context.Context, taskID string) error
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)
 	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)

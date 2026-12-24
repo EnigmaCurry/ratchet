@@ -861,6 +861,18 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 	if targetBot.IsTask() && targetBot.TaskStatus == model.TaskStatusClosed {
 		return fmt.Errorf("task %q is closed", targetBot.ID)
 	}
+	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, e.newEvent(targetPod, targetBot, spec, nextHop, model.MailboxPausedHopLimit))
+	if err != nil {
+		return err
+	}
+	if !enqueued.Deduplicated {
+		e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
+	}
+	return nil
+}
+
+// newEvent returns a mailbox event whose message is not in the log yet.
+func (e *Engine) newEvent(targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int, status string) model.MailboxEvent {
 	now := time.Now().UTC()
 	content := spec.content
 	if spec.eventType != model.EventTaskEvent {
@@ -877,7 +889,8 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		Privileged:      spec.privileged,
 		AlreadyAppended: false,
 	})
-	mb := model.MailboxEvent{
+	return model.MailboxEvent{
+		ID:          uuid.NewString(),
 		BotID:       targetBot.ID,
 		PodID:       targetPod.ID,
 		SenderPodID: spec.senderPodID,
@@ -886,17 +899,9 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		Payload:     payload,
 		ChainID:     spec.chainID,
 		HopCount:    nextHop,
-		Status:      model.MailboxPausedHopLimit,
+		Status:      status,
 		CreatedAt:   now,
 	}
-	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
-	if err != nil {
-		return err
-	}
-	if !enqueued.Deduplicated {
-		e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
-	}
-	return nil
 }
 
 func (e *Engine) isPodLocked(pod model.Pod) bool {
@@ -1603,7 +1608,14 @@ func (e *Engine) recordLog(level, source string, pod model.Pod, bot model.Bot, m
 }
 
 func (e *Engine) appendErrorNotice(ctx context.Context, pod model.Pod, bot model.Bot, chainID string, hop int, text string) {
-	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+	saved, err := e.deps.Store.AppendMessage(ctx, errorNotice(pod, bot, chainID, hop, text))
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+}
+
+func errorNotice(pod model.Pod, bot model.Bot, chainID string, hop int, text string) model.Message {
+	return model.Message{
 		BotID:     bot.ID,
 		PodID:     pod.ID,
 		Role:      "system",
@@ -1613,9 +1625,6 @@ func (e *Engine) appendErrorNotice(ctx context.Context, pod model.Pod, bot model
 		HopCount:  hop,
 		Content:   text,
 		CreatedAt: time.Now().UTC(),
-	})
-	if err == nil {
-		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 	}
 }
 

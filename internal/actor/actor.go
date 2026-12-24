@@ -346,6 +346,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			priority = p
 		}
 	}
+	turnEventIDs := func() []string {
+		ids := []string{ev.ID}
+		for i := range preDrained {
+			ids = append(ids, preDrained[i].ID)
+		}
+		return ids
+	}
 	// endTurn is for a turn that came to its own end, finishTurnEvents for one that
 	// did not: if EndBot cut it short, its events go back to the queue.
 	endTurn := func(status string) {
@@ -935,10 +942,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(resp.ToolCalls) == 0 {
 				// The final answer and the end of its events are stored in one: an
 				// archive comes before both or after both.
-				ends = append(ends, ev.ID)
-				for i := range preDrained {
-					ends = append(ends, preDrained[i].ID)
-				}
+				ends = turnEventIDs()
 			}
 			savedAsst, err = e.deps.Store.AppendMessage(ctx, model.Message{
 				EndsEvents:       ends,
@@ -1044,6 +1048,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			assistantText:    resp.Content,
 			pendingMedia:     turnMedia,
 			mediaSynced:      &mediaSynced,
+			turnEvents:       turnEventIDs(),
 		}
 		answerUnrun := func(callID, content string) {
 			savedSkip, err := e.deps.Store.AppendMessage(ctx, model.Message{
@@ -1094,17 +1099,20 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			} else if tc.alertOut != nil {
 				eventType = model.EventUserAlert
 			}
-			savedTool, terr := e.deps.Store.AppendMessage(ctx, model.Message{
-				BotID:      bot.ID,
-				PodID:      pod.ID,
-				Role:       "tool",
-				EventType:  eventType,
-				ChainID:    turnEv.chainID,
-				HopCount:   turnEv.hop,
-				Content:    result,
-				ToolCallID: call.ID,
-				CreatedAt:  time.Now().UTC(),
-			})
+			savedTool, terr := tc.savedResult, error(nil)
+			if savedTool.Seq == 0 {
+				savedTool, terr = e.deps.Store.AppendMessage(ctx, model.Message{
+					BotID:      bot.ID,
+					PodID:      pod.ID,
+					Role:       "tool",
+					EventType:  eventType,
+					ChainID:    turnEv.chainID,
+					HopCount:   turnEv.hop,
+					Content:    result,
+					ToolCallID: call.ID,
+					CreatedAt:  time.Now().UTC(),
+				})
+			}
 			if !errors.Is(terr, model.ErrBotArchived) {
 				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
 				e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
@@ -2415,6 +2423,10 @@ type toolCtx struct {
 	// tool calls execute and no further LLM iteration runs. The turn's own
 	// context is never cancelled by it (only a user Close cancels an active turn).
 	completeTask bool
+	// turnEvents are the IDs of the turn's mailbox events: complete_task ends them.
+	turnEvents []string
+	// savedResult is the tool's answer if the tool has put it in the log itself.
+	savedResult model.Message
 
 	// pendingMedia holds Pod media files referenced in the conversation that
 	// should be synced into /workspace/uploads/ before sandbox tools run.

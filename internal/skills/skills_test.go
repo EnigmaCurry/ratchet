@@ -570,6 +570,9 @@ func (f *fakeStore) UpdateTaskAutoMetadata(ctx context.Context, taskID, title, d
 func (f *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
 	return model.Bot{}, nil
 }
+func (f *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	return nil, nil
+}
 func (f *fakeStore) MarkTaskReportedToParent(ctx context.Context, taskID string) error {
 	return nil
 }

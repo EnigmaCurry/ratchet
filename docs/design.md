@@ -719,6 +719,11 @@ stateDiagram-v2
     turn that takes it in. The same transaction marks its event `already_appended`
     (`Message.OfEvent`), so if that turn is cut, by a failed archive or by a restart,
     the message is not put there a second time.
+  - *A task that completes:* `complete_task` closes the task, ends the turn's events,
+    cancels its schedules, and stores the result and the event for the parent in one
+    transaction (`Store.CompleteTask`). A cut finds the task open and the parent not
+    told, or both done; an archive just after it drops the parent's event with a note
+    in the parent's log.
   - *The same request again:* a dropped event gives up its `request_id`, so a webhook
     sent again after unarchiving runs as new, once.
   - *Unarchiving* drops likewise what an older version left queued.
@@ -750,7 +755,7 @@ sequenceDiagram
     Task->>Store: "RecordTaskChain(c1, task_id)"
     Task->>Sibling: "send_bot_message(from=parent, task=taskID, chain=c1)"
     Sibling->>Task: "reply on chain c1 (reply_to_task echo / task_chains lookup)"
-    Task->>Store: "complete_task: CloseTask + CancelSchedulesByBot + ReassignBotJobs→parent"
+    Task->>Store: "complete_task: ReassignBotJobs→parent, CompleteTask (close, cancel schedules, result and event for the parent)"
     Task->>Parent: "task_event (completed) on fresh chain=c2, hop+1"
 ```
 

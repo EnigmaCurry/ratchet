@@ -107,18 +107,8 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	}
 
 	if ev.RequestID == "" {
-		res, err := s.db.ExecContext(ctx,
-			`INSERT INTO mailbox_events (`+mailboxColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+botIsArchivedSQL+` AND NOT `+turnIsDroppedSQL,
-			ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
-			payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt), ev.BotID, model.TurnEvent(ctx),
-		)
-		if err != nil {
+		if err := insertEvent(ctx, s.db, ev, payloadStr); err != nil {
 			return model.MailboxEvent{}, err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return model.MailboxEvent{}, err
-		} else if n == 0 {
-			return model.MailboxEvent{}, model.ErrBotArchived
 		}
 		return ev, nil
 	}
@@ -194,6 +184,25 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 		return model.MailboxEvent{}, err
 	}
 	return ev, nil
+}
+
+// insertEvent stores ev with the payload as it goes into the database (sealed if need
+// be), or refuses with model.ErrBotArchived.
+func insertEvent(ctx context.Context, exe dbExecer, ev model.MailboxEvent, payload string) error {
+	res, err := exe.ExecContext(ctx,
+		`INSERT INTO mailbox_events (`+mailboxColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+botIsArchivedSQL+` AND NOT `+turnIsDroppedSQL,
+		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
+		payload, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt), ev.BotID, model.TurnEvent(ctx),
+	)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return model.ErrBotArchived
+	}
+	return nil
 }
 
 // markEventAppended notes in an event's payload that its message is in the log, under
