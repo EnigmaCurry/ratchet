@@ -77,7 +77,9 @@ class MiniEl {
     this._rawHTML = "";
     this._disabled = false;
     this.checked = "checked" in attrs;
-    this.value = attrs.value !== undefined ? attrs.value : "";
+    this._value = attrs.value !== undefined ? attrs.value : "";
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
     this.hidden = "hidden" in attrs;
     this.validity = { badInput: false };
     this.focus = () => { if (!this._disabled) focusedEl = this; };
@@ -91,10 +93,53 @@ class MiniEl {
       contains: (cls) => String(this.attrs.class || "").split(/\s+/).includes(cls),
     };
   }
+  get value() { return this._value; }
+  set value(v) {
+    this._value = String(v ?? "");
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+  }
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
   get disabled() { return this._disabled; }
   set disabled(v) {
     this._disabled = Boolean(v);
     if (this._disabled && focusedEl === this) focusedEl = bodyEl;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parent) return null;
+    const idx = this.parent.children.indexOf(this);
+    return idx >= 0 ? (this.parent.children[idx + 1] || null) : null;
+  }
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parent) child.remove();
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child, ref) {
+    if (!child) return child;
+    if (child.parent) child.remove();
+    child.parent = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, child);
+    else this.children.push(child);
+    return child;
+  }
+  remove() {
+    if (focusedEl && this.contains(focusedEl)) focusedEl = bodyEl;
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx >= 0) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k === "hidden") this.hidden = false;
   }
   contains(node) {
     let cur = node;
@@ -258,6 +303,7 @@ const sb = {
   console,
   document: {
     body: bodyEl,
+    createElement: (tag) => new MiniEl(tag, {}),
     get activeElement() { return focusedEl || bodyEl; },
   },
   CSS: { escape: (s) => String(s) },
@@ -438,6 +484,10 @@ vm.runInContext(codeFromGo, sb);
   assert.equal(puts.length, 1);
   assert.deepEqual({ ...puts[0].body }, { token_limit: 2500, budget_period: "day" });
   assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob", "focus must be restored to Save Budget on acted-on row after Save");
+  // Unrelated Save Budget on Bob's row must preserve the Initial budget input in place.
+  assert.equal(newLimEl.value, "500k", "unrelated row save must preserve Initial budget draft");
+  newLimEl.value = "";
+  newLimEl.dispatch("input");
 
   // Remove Budget canceled via confirm() -> 0 PUTs, prompt names user and model.
   confirmPrompts.length = 0;
@@ -652,6 +702,83 @@ vm.runInContext(codeFromGo, sb);
     assert.equal(curLim && curLim.value, "9000", "Case 4b: newer GET data must win over late-resolving older GET");
     assert.ok(focusedEl && focusedEl.dataset.llmSaveBudget === "u-bob",
       "Case 4b: Save Budget under live SSE must focus Save Budget button (not BODY)");
+  }
+
+  // #205 Item 1: In-place row patching preserves half-typed value, caret/selection,
+  // and DOM node identity while updating untouched rows/fields to server values;
+  // a grant revoked elsewhere while being edited stays visible with a clear notice
+  // and refuses save truthfully without sending PUT.
+  {
+    const bobLimBefore = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const charlieLimBefore = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charliePerBefore = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    assert.ok(bobLimBefore && charlieLimBefore && charliePerBefore, "both grant rows must exist");
+
+    // Simulate owner half-typing "777" in Bob's input with caret at position 2.
+    bobLimBefore.focus();
+    bobLimBefore.value = "777";
+    bobLimBefore.dispatch("input");
+    bobLimBefore.setSelectionRange(2, 2);
+
+    // Live SSE update arrives: another admin changed Charlie to 8888/month and Bob to 5555/day.
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 5555, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 8888, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const bobLimAfter = activeModal.querySelector('[data-budget-limit-for="u-bob"]');
+    const charlieLimAfter = activeModal.querySelector('[data-budget-limit-for="u-charlie"]');
+    const charliePerAfter = activeModal.querySelector('[data-budget-period-for="u-charlie"]');
+    assert.strictEqual(bobLimAfter, bobLimBefore, "Bob input DOM node must stay in place");
+    assert.strictEqual(charlieLimAfter, charlieLimBefore, "Charlie input DOM node must stay in place");
+    assert.equal(bobLimAfter.value, "777", "half-typed value must survive live SSE reload");
+    assert.equal(bobLimAfter.selectionStart, 2, "caret start must survive live SSE reload");
+    assert.equal(bobLimAfter.selectionEnd, 2, "caret end must survive live SSE reload");
+    assert.strictEqual(focusedEl, bobLimAfter, "focus must remain on Bob input");
+    assert.equal(charlieLimAfter.value, "8888", "untouched field must take server's new value");
+    assert.equal(charliePerAfter.value, "month", "untouched period select must take server's new value");
+    assert.ok(activeModal.querySelector('[data-llm-remove-budget="u-charlie"]'), "untouched row gaining budget must mount Remove Budget");
+
+    // Another admin revokes Bob's grant while owner is still editing "777" at caret 2.
+    mockGrantsResp = {
+      grants: [
+        { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 8888, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+      ],
+      users: [{ id: "u-bob", username: "bob", display_name: "Bob" }],
+    };
+    await sb.reloadLLMModelSharingModalBody("m1");
+
+    const bobRowRemoved = activeModal.querySelector('[data-grant-user-id="u-bob"]');
+    const bobErr = activeModal.querySelector('[data-budget-error-for="u-bob"]');
+    const bobSaveBtn = activeModal.querySelector('[data-llm-save-budget="u-bob"]');
+    assert.ok(bobRowRemoved && bobRowRemoved.dataset.grantRemoved === "1", "dirty row revoked elsewhere must remain visible and marked removed");
+    assert.strictEqual(activeModal.querySelector('[data-budget-limit-for="u-bob"]'), bobLimBefore, "input node kept while showing removed notice");
+    assert.equal(bobLimBefore.value, "777", "unsaved text kept visible when grant revoked elsewhere");
+    assert.equal(bobLimBefore.selectionStart, 2, "caret kept when grant revoked elsewhere");
+    assert.equal(bobErr.hidden, false, "removed-grant notice must be visible");
+    assert.match(bobErr.textContent, /no longer exists/i);
+    assert.equal(activeModal.querySelector('[data-llm-remove-budget="u-bob"]'), null, "Remove Budget removed on deleted grant row");
+    assert.equal(activeModal.querySelector('[data-llm-revoke-user="u-bob"]'), null, "Revoke removed on deleted grant row");
+    assert.ok(activeModal.querySelector('[data-llm-dismiss-removed="u-bob"]'), "Dismiss button shown on deleted grant row");
+
+    // Clicking Save Budget on the removed row must refuse truthfully with 0 PUT requests.
+    const putsBeforeRefusal = apiCalls.filter((c) => c.method === "PUT").length;
+    bobSaveBtn.dispatch("click");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(apiCalls.filter((c) => c.method === "PUT").length, putsBeforeRefusal, "Save on removed grant must send 0 PUTs");
+    assert.equal(bobErr.hidden, false);
+    assert.match(bobErr.textContent, /no longer exists/i);
+    assert.equal(bobLimBefore.value, "777", "refused save must still keep user text visible");
+
+    // Dismissing the removed draft row removes it cleanly and moves focus inside modal.
+    const dismissBtn = activeModal.querySelector('[data-llm-dismiss-removed="u-bob"]');
+    dismissBtn.dispatch("click");
+    assert.equal(activeModal.querySelector('[data-grant-user-id="u-bob"]'), null, "Dismiss must remove stale row");
+    assert.ok(focusedEl && focusedEl !== bodyEl, "Dismiss must keep focus inside modal");
   }
 })().catch((e) => {
   console.error(e);

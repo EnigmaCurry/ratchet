@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import {
   budgetUsageStatus,
   createUsageRequestGuard,
@@ -18,6 +22,7 @@ import {
   renderAccountLLMUsageErrorHTML,
   renderAccountLLMUsageHTML,
   renderBudgetPauseCardHTML,
+  renderBudgetQuotaBadgeHTML,
 } from "./llm-usage.js";
 
 test("formatters handle exact, estimated, unknown cached vs zero cached, and durations", () => {
@@ -370,4 +375,385 @@ test("budget status, pause card, notice toast, and owner shared-usage view rende
   });
   assert.match(singleCallHTML, /150 tokens · 1 call</);
   assert.doesNotMatch(singleCallHTML, /1 calls/);
+});
+
+// Harness running the real Share modal functions from web/app.js in a minimal
+// DOM capable of tracking node identity, focus, selectionStart/selectionEnd,
+// and in-place row reconciliation.
+function createShareModalHarness(initialGrants, initialUsers) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const appJS = readFileSync(join(here, "app.js"), "utf8");
+  const start = appJS.indexOf("function openLLMModelSharingModal(");
+  const end = appJS.indexOf("async function confirmAccountLLMDelete(");
+  assert.ok(start >= 0 && end > start, "could not locate Share modal functions in web/app.js");
+  const slice = appJS.slice(start, end);
+
+  function parseAttrs(raw) {
+    const attrs = {};
+    const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+    let m;
+    while ((m = re.exec(raw))) {
+      attrs[m[1]] = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ""));
+    }
+    return attrs;
+  }
+
+  let focusedEl = null;
+  let bodyEl = null;
+
+  class El {
+    constructor(tag, attrs = {}, parent = null) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = { ...attrs };
+      this.parent = parent;
+      this.children = [];
+      this.listeners = {};
+      this._text = "";
+      this._rawHTML = "";
+      this._disabled = false;
+      this.checked = "checked" in attrs;
+      this._value = attrs.value !== undefined ? attrs.value : "";
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+      this.hidden = "hidden" in attrs;
+      this.validity = { badInput: false };
+      this.classList = {
+        toggle: (cls, force) => {
+          const set = new Set(String(this.attrs.class || "").split(/\s+/).filter(Boolean));
+          if (force === undefined ? !set.has(cls) : Boolean(force)) set.add(cls);
+          else set.delete(cls);
+          this.attrs.class = Array.from(set).join(" ");
+        },
+        contains: (cls) => String(this.attrs.class || "").split(/\s+/).includes(cls),
+      };
+    }
+    get id() { return this.attrs.id || ""; }
+    get dataset() {
+      const out = {};
+      for (const [k, v] of Object.entries(this.attrs)) {
+        if (!k.startsWith("data-")) continue;
+        out[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
+      }
+      return out;
+    }
+    get value() { return this._value; }
+    set value(v) {
+      this._value = String(v ?? "");
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+    }
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+    get disabled() { return this._disabled; }
+    set disabled(v) {
+      this._disabled = Boolean(v);
+      if (this._disabled && focusedEl === this) focusedEl = bodyEl;
+    }
+    focus() { if (!this._disabled) focusedEl = this; }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parent;
+      }
+      return false;
+    }
+    get firstElementChild() { return this.children[0] || null; }
+    get nextElementSibling() {
+      if (!this.parent) return null;
+      const idx = this.parent.children.indexOf(this);
+      return idx >= 0 ? (this.parent.children[idx + 1] || null) : null;
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.parent) child.remove();
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (!child) return child;
+      if (child.parent) child.remove();
+      child.parent = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (focusedEl && this.contains(focusedEl)) focusedEl = bodyEl;
+      if (!this.parent) return;
+      const idx = this.parent.children.indexOf(this);
+      if (idx >= 0) this.parent.children.splice(idx, 1);
+      this.parent = null;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === "value") this.value = String(v);
+      if (k === "hidden") this.hidden = true;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+      if (k === "hidden") this.hidden = false;
+    }
+    getAttribute(k) { return this.attrs[k] ?? null; }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    dispatch(ev) { for (const fn of this.listeners[ev] || []) fn({ target: this, preventDefault() {} }); }
+    get textContent() { return this._text; }
+    set textContent(v) { this._text = String(v ?? ""); this.children = []; this._rawHTML = this._text; }
+    get innerHTML() { return this._rawHTML; }
+    set innerHTML(html) {
+      if (focusedEl && this.contains(focusedEl) && focusedEl !== this) focusedEl = bodyEl;
+      this._rawHTML = String(html ?? "");
+      this.children = parseHTML(this._rawHTML, this);
+    }
+    matches(sel) {
+      sel = sel.trim();
+      if (sel.startsWith("#")) return this.id === sel.slice(1);
+      if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
+      const m = sel.match(/^([a-zA-Z0-9_-]*)\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/);
+      if (m) {
+        if (m[1] && this.tagName !== m[1].toUpperCase()) return false;
+        if (!(m[2] in this.attrs)) return false;
+        if (m[3] !== undefined) return this.attrs[m[2]] === m[3];
+        return true;
+      }
+      return this.tagName === sel.toUpperCase();
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parent;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const VOID = new Set(["input", "br", "hr", "img", "meta", "link"]);
+  function parseHTML(html, rootParent) {
+    const roots = [];
+    const stack = [{ el: rootParent, list: roots }];
+    const re = /<(\/?)([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+    let m;
+    while ((m = re.exec(html))) {
+      if (m[4] !== undefined) {
+        const top = stack[stack.length - 1];
+        if (top && top.el) top.el._text += m[4];
+        continue;
+      }
+      const closing = m[1] === "/";
+      const tag = m[2].toLowerCase();
+      const rawAttrs = m[3] || "";
+      if (closing) {
+        for (let i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].el.tagName === tag.toUpperCase()) { stack.length = i; break; }
+        }
+        continue;
+      }
+      const top = stack[stack.length - 1];
+      const el = new El(tag, parseAttrs(rawAttrs), top.el);
+      top.list.push(el);
+      if (!VOID.has(tag) && !rawAttrs.trim().endsWith("/")) stack.push({ el, list: el.children });
+    }
+    const fixSelects = (list) => {
+      for (const el of list) {
+        if (el.tagName === "SELECT") {
+          const opt = el.querySelector("option[selected]") || el.querySelector("option");
+          if (opt) el._value = opt.value;
+        }
+        fixSelects(el.children);
+      }
+    };
+    fixSelects(roots);
+    return roots;
+  }
+
+  bodyEl = new El("body");
+  focusedEl = bodyEl;
+  const modalRoot = new El("div", { id: "modal-root" });
+  let activeModal = null;
+  const apiCalls = [];
+  const state = {
+    grantsResp: { grants: initialGrants, users: initialUsers },
+    nextGetError: null,
+  };
+
+  const sb = {
+    console,
+    document: {
+      body: bodyEl,
+      createElement: (tag) => new El(tag),
+      get activeElement() { return focusedEl || bodyEl; },
+    },
+    CSS: { escape: (s) => String(s) },
+    $: (sel) => (sel === "#modal-root" ? modalRoot : null),
+    esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+    escAttr: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;"),
+    fmtDate: () => "Dec 24",
+    toast: () => {},
+    confirm: () => true,
+    formatShareAllToast: () => "Shared",
+    parseGrantBudgetInput,
+    renderBudgetQuotaBadgeHTML,
+    accountLLMCache: { models: [{ id: "m1", display_name: "Model Primary", model_id: "qwen" }] },
+    refreshAccountLLMCache: async () => sb.accountLLMCache,
+    resolveModalElement: () => activeModal,
+    isActiveModalElement: (el) => Boolean(el && activeModal),
+    openModal: (_title, html, opts = {}) => {
+      const modal = new El("div", { class: "modal" }, modalRoot);
+      const mb = new El("div", { class: "modal-body" }, modal);
+      const foot = new El("div", { class: "modal-foot" }, modal);
+      const backBtn = new El("button", { type: "button", "data-action": "open-account-llm" }, foot);
+      foot.children.push(backBtn);
+      mb.innerHTML = html;
+      modal.children.push(mb, foot);
+      modalRoot.children = [modal];
+      activeModal = modal;
+      if (opts.onMount) opts.onMount(modalRoot, modal);
+    },
+    api: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      apiCalls.push({ url, method, body: opts.body || null });
+      if (url.endsWith("/grants") && method === "GET") {
+        if (state.nextGetError) {
+          const err = state.nextGetError;
+          state.nextGetError = null;
+          throw err;
+        }
+        return state.grantsResp;
+      }
+      return { ok: true };
+    },
+  };
+  vm.createContext(sb);
+  vm.runInContext(slice, sb);
+
+  return {
+    sb,
+    state,
+    apiCalls,
+    get modal() { return activeModal; },
+    get activeElement() { return focusedEl; },
+    get body() { return bodyEl; },
+  };
+}
+
+test("Share dialog keeps half-typed value and caret under live update while updating untouched fields", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 5555, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 4444, budget_period: "day", period_used_tokens: 50, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [{ id: "u-dave", username: "dave", display_name: "Dave" }],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const bobInput = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  const charlieInput = h.modal.querySelector('[data-budget-limit-for="u-charlie"]');
+  const charliePer = h.modal.querySelector('[data-budget-period-for="u-charlie"]');
+  const newBudgetInput = h.modal.querySelector("#llm-share-new-budget-limit");
+
+  // User types "777" in Bob's input with caret at 2, and starts typing an Initial budget.
+  bobInput.focus();
+  bobInput.value = "777";
+  bobInput.dispatch("input");
+  bobInput.setSelectionRange(2, 2);
+  newBudgetInput.value = "123";
+  newBudgetInput.dispatch("input");
+
+  // Live update from another tab: Bob changed to 6666, Charlie changed to 8888/month.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 6666, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 2, token_limit: 8888, budget_period: "month", period_used_tokens: 200, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [{ id: "u-dave", username: "dave", display_name: "Dave" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+
+  assert.strictEqual(h.modal.querySelector('[data-budget-limit-for="u-bob"]'), bobInput, "Bob input stays in place");
+  assert.equal(bobInput.value, "777", "unsaved half-typed value preserved");
+  assert.equal(bobInput.selectionStart, 2, "caret start preserved");
+  assert.equal(bobInput.selectionEnd, 2, "caret end preserved");
+  assert.strictEqual(h.activeElement, bobInput, "focus stays on Bob input");
+  assert.equal(charlieInput.value, "8888", "untouched limit takes server value");
+  assert.equal(charliePer.value, "month", "untouched period takes server value");
+  assert.equal(newBudgetInput.value, "123", "unsaved Initial budget draft preserved");
+});
+
+test("Share dialog keeps unsaved row text with notice and refuses save when grant is revoked elsewhere", async () => {
+  const h = createShareModalHarness(
+    [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 5000, budget_period: "day", period_used_tokens: 100, created_at: "2026-06-10T00:00:00Z" },
+      { grantee_user_id: "u-charlie", grantee_username: "charlie", grantee_display_name: "Charlie", bot_count: 1, token_limit: 3000, budget_period: "day", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    [],
+  );
+  h.sb.openLLMModelSharingModal("m1");
+  await new Promise((r) => setImmediate(r));
+
+  const bobInput = h.modal.querySelector('[data-budget-limit-for="u-bob"]');
+  bobInput.focus();
+  bobInput.value = "9999";
+  bobInput.dispatch("input");
+  bobInput.setSelectionRange(3, 3);
+
+  // Another admin revokes BOTH Bob (being edited) and Charlie (untouched).
+  h.state.grantsResp = {
+    grants: [],
+    users: [
+      { id: "u-bob", username: "bob", display_name: "Bob" },
+      { id: "u-charlie", username: "charlie", display_name: "Charlie" },
+    ],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+
+  // Untouched Charlie row is removed; edited Bob row stays with text, caret, and notice.
+  assert.equal(h.modal.querySelector('[data-grant-user-id="u-charlie"]'), null, "untouched revoked row removed");
+  const bobRow = h.modal.querySelector('[data-grant-user-id="u-bob"]');
+  assert.ok(bobRow && bobRow.dataset.grantRemoved === "1", "edited revoked row kept and marked removed");
+  assert.equal(bobInput.value, "9999", "unsaved text preserved");
+  assert.equal(bobInput.selectionStart, 3, "caret preserved");
+  const errEl = bobRow.querySelector('[data-budget-error-for="u-bob"]');
+  assert.equal(errEl.hidden, false);
+  assert.match(errEl.textContent, /no longer exists/i);
+  assert.equal(h.modal.querySelector("#llm-share-grants-heading").textContent, "Shared With (0)");
+
+  // Clicking Save Budget refuses truthfully with 0 PUTs and keeps text visible.
+  const saveBtn = bobRow.querySelector('[data-llm-save-budget="u-bob"]');
+  saveBtn.dispatch("click");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.apiCalls.filter((c) => c.method === "PUT").length, 0, "no PUT sent for revoked grant");
+  assert.equal(errEl.hidden, false);
+  assert.match(errEl.textContent, /no longer exists/i);
+  assert.equal(bobInput.value, "9999");
+
+  // If the user re-shares with Bob, Bob's row reactivates in place with their draft text still intact.
+  h.state.grantsResp = {
+    grants: [
+      { grantee_user_id: "u-bob", grantee_username: "bob", grantee_display_name: "Bob", bot_count: 1, token_limit: 0, budget_period: "", period_used_tokens: 0, created_at: "2026-06-10T00:00:00Z" },
+    ],
+    users: [{ id: "u-charlie", username: "charlie", display_name: "Charlie" }],
+  };
+  await h.sb.reloadLLMModelSharingModalBody("m1");
+  assert.ok(!bobRow.dataset.grantRemoved, "re-shared row clears removed flag");
+  assert.equal(errEl.hidden, true, "removed notice cleared once re-shared");
+  assert.equal(bobInput.value, "9999", "draft text still kept after re-share");
+  assert.ok(bobRow.querySelector('[data-llm-revoke-user="u-bob"]'), "Revoke button restored");
 });
