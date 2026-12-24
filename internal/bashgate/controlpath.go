@@ -87,11 +87,6 @@ var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/
 	"/etc/docker", "/usr/libexec/docker", "/usr/lib/docker", "/usr/local/libexec/docker", "/usr/local/lib/docker", "/etc/containers", "/etc/ssl/openssl", "/etc/apt",
 	"/etc/mise", "/etc/ld.so"}
 
-// settingsFileVars name a settings file. A script that sets one asks (isExecEnvVar);
-// where the owner set it in the Env of the Pod or the bot, that file counts.
-var settingsFileVars = strings.Fields("PIP_CONFIG_FILE UV_CONFIG_FILE NPM_CONFIG_USERCONFIG NPM_CONFIG_GLOBALCONFIG npm_config_userconfig npm_config_globalconfig " +
-	"MISE_GLOBAL_CONFIG_FILE GOENV KUBECONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM WGETRC SYSTEM_WGETRC RIPGREP_CONFIG_PATH")
-
 var gitHookNames = map[string]bool{
 	"applypatch-msg": true, "pre-applypatch": true, "post-applypatch": true, "pre-commit": true, "pre-merge-commit": true,
 	"prepare-commit-msg": true, "commit-msg": true, "post-commit": true, "pre-rebase": true, "post-checkout": true, "post-merge": true,
@@ -107,7 +102,8 @@ type gatePaths struct {
 	dirs     []string // on PATH, absolute and clean
 	relative []string // PATH entries that count from the current folder, "." included
 	below    []string // PATH folders below a home folder, without it
-	settings []string // files, and folders whose files, decide what programs run; one that is not absolute counts in any folder
+	settings []string // folders whose files decide what programs run
+	owner    []ownerPlace
 	vars     map[string]string
 }
 
@@ -121,18 +117,7 @@ func gatePathsFor(env podEnvs) *gatePaths {
 		return defaultPaths
 	}
 	g := newGatePaths(model.PodPathsFor(env.pod, env.bot))
-	for _, vars := range []map[string]string{env.pod, env.bot} {
-		for _, name := range settingsFileVars {
-			for _, file := range strings.Split(vars[name], ":") { // KUBECONFIG is a list
-				if rest, ok := strings.CutPrefix(file, "~/"); ok {
-					file = g.home + "/" + rest // pip and git read it so
-				}
-				if file = path.Clean(file); file != "/" && !within(file, "/dev") {
-					g.settings = append(g.settings, file)
-				}
-			}
-		}
-	}
+	g.addOwnerSettings(env)
 	return g
 }
 
@@ -225,11 +210,11 @@ func (p *astExtractor) isSettingsPath(full string) bool {
 		return true
 	}
 	for _, d := range g.settings {
-		if within(full, d) || !strings.HasPrefix(d, "/") && strings.HasSuffix("/"+full, "/"+d) {
+		if within(full, d) {
 			return true
 		}
 	}
-	return false
+	return g.isOwnerSetting(full)
 }
 
 // decidesPrograms is the question asked of every written path.

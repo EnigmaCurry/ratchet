@@ -1,0 +1,159 @@
+package bashgate
+
+import (
+	"path"
+	"slices"
+	"strings"
+)
+
+// ---------------------------------------------------------------------------
+// Settings that the owner moved with a variable of the Env
+//
+// A script that sets one of these variables asks (isExecEnvVar). Where the owner set
+// it, for the Pod or the bot, the file it names decides what later commands run, so a
+// redirection to it asks. docs/design.md names every variable (TestOwnerSettings).
+// ---------------------------------------------------------------------------
+
+// ownerSettingKind says what the value of a variable is.
+type ownerSettingKind uint8
+
+const (
+	envFile       ownerSettingKind = iota // a file
+	envFiles                              // files, with : between them
+	envFolder                             // a folder with nothing but settings and programs
+	envConfigHome                         // what stands for ~/.config
+	envModules                            // folders of Python modules, with : between them
+)
+
+var ownerSettingLists = []struct {
+	kind  ownerSettingKind
+	names string
+}{
+	{envFile, "BASH_ENV ENV PYTHONSTARTUP " + // read by every bash -c, sh -i and python3 -i
+		"PIP_CONFIG_FILE UV_CONFIG_FILE NPM_CONFIG_USERCONFIG NPM_CONFIG_GLOBALCONFIG GOENV " +
+		"GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM WGETRC SYSTEM_WGETRC RIPGREP_CONFIG_PATH LESSKEY LESSKEYIN LESSKEY_SYSTEM LESSKEYIN_SYSTEM " +
+		"TF_CLI_CONFIG_FILE TERRAFORM_CONFIG OPENSSL_CONF MISE_GLOBAL_CONFIG_FILE MISE_SYSTEM_CONFIG_FILE MISE_ENV_FILE MISE_DEFAULT_CONFIG_FILENAME MISE_DEFAULT_TOOL_VERSIONS_FILENAME"},
+	{envFiles, "KUBECONFIG MISE_OVERRIDE_CONFIG_FILENAMES MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES"},
+	{envFolder, "DOCKER_CONFIG CARGO_HOME RUSTUP_HOME GH_CONFIG_DIR COMPOSER_HOME POETRY_CONFIG_DIR DIRENV_CONFIG GNUPGHOME GIT_EXEC_PATH GIT_TEMPLATE_DIR"},
+	{envConfigHome, "XDG_CONFIG_HOME"},
+	{envModules, "PYTHONPATH"},
+}
+
+var ownerSettings = func() map[string]ownerSettingKind {
+	m := map[string]ownerSettingKind{}
+	for _, l := range ownerSettingLists {
+		for _, name := range strings.Fields(l.names) {
+			m[name] = l.kind
+		}
+	}
+	return m
+}()
+
+// ownerPlace is one path from such a variable. One that is not absolute counts in every
+// folder, because the program can start in any.
+type ownerPlace struct {
+	kind ownerSettingKind
+	path string // clean
+}
+
+func (g *gatePaths) addOwnerSettings(env podEnvs) {
+	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home) // bash expands BASH_ENV
+	for _, vars := range []map[string]string{env.pod, env.bot} {
+		for name, value := range vars {
+			if up := strings.ToUpper(name); strings.HasPrefix(up, "NPM_CONFIG_") {
+				name = up // npm takes any case
+			}
+			kind, ok := ownerSettings[name]
+			if !ok || value == "" {
+				continue
+			}
+			places := []string{value}
+			if kind == envFiles || kind == envModules {
+				places = strings.Split(value, ":")
+			}
+			for _, p := range places {
+				if p == "" && kind != envModules {
+					continue // Python takes an empty one for the current folder
+				}
+				p = home.Replace(p)
+				if p == "~" || strings.HasPrefix(p, "~/") {
+					p = g.home + p[1:]
+				}
+				p = path.Clean(p)
+				for strings.HasPrefix(p, "../") {
+					p = p[len("../"):]
+				}
+				if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
+					g.owner = append(g.owner, place)
+				}
+			}
+		}
+	}
+}
+
+// countsAsPlace leaves out what names no file of its own, such as /dev/null. In
+// /dev/shm and /dev/mqueue anybody can make files.
+func countsAsPlace(p ownerPlace) bool {
+	switch {
+	case p.path == "/":
+		return false
+	case within(p.path, "/dev"):
+		return strings.HasPrefix(p.path, "/dev/shm/") || strings.HasPrefix(p.path, "/dev/mqueue/")
+	}
+	return true
+}
+
+// isOwnerSetting reports whether full, which is clean, is such a file.
+func (g *gatePaths) isOwnerSetting(full string) bool {
+	for _, p := range g.owner {
+		switch p.kind {
+		case envConfigHome:
+			if rest, ok := strings.CutPrefix(full, p.path+"/"); ok && isToolControlPath(".config/"+rest) {
+				return true
+			}
+		case envModules:
+			if sameFile(full, p.path) {
+				return true // an archive
+			}
+			dir, module := path.Split(full)
+			dot := strings.IndexByte(module, '.')
+			if dot < 0 || !strings.HasSuffix(module, ".py") && !strings.HasSuffix(module, ".pyc") && !strings.HasSuffix(module, ".so") {
+				continue
+			}
+			module = module[:dot]
+			if module == "__init__" {
+				dir, module = path.Split(path.Clean(dir))
+			}
+			if pythonModules[module] && (p.path == "." || sameFile(path.Clean(dir), p.path)) {
+				return true
+			}
+		default:
+			if within(full, p.path) || !strings.HasPrefix(p.path, "/") && (sameFile(full, p.path) || strings.Contains("/"+full, "/"+p.path+"/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameFile compares a clean path with one that can be relative to any folder.
+func sameFile(full, place string) bool {
+	return full == place || !strings.HasPrefix(place, "/") && strings.HasSuffix("/"+full, "/"+place)
+}
+
+// pythonModules are the modules that come with Python 3.12 to 3.14. A file of that name
+// in a folder of PYTHONPATH takes the place of the module in every Python program; any
+// other name there is the owner's own code.
+var pythonModules = envSet(`
+	abc aifc annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb binascii bisect builtins bz2 cProfile
+	calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib contextvars copy
+	copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum errno faulthandler fcntl
+	filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib
+	imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes
+	mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb
+	pickle pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat
+	queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr
+	socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys
+	sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback
+	tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref
+	xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo `)
