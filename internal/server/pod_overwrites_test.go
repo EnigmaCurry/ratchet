@@ -312,30 +312,44 @@ func TestAbsentSettingsAreUnchanged(t *testing.T) {
 	}
 }
 
-// TestOnlyAdminsChangePrivilege: nobody else does, in either direction, and a request that
-// tries changes nothing. One that has the settings as they are is fine.
-func TestOnlyAdminsChangePrivilege(t *testing.T) {
+// TestWhoChangesPrivilege: only an admin changes whether a Pod is privileged. A request of its
+// owner to make it so is refused and changes nothing; one to end it, which a page sends that
+// does not offer the setting, saves the rest. Who may message the Pod is the owner's to say.
+func TestWhoChangesPrivilege(t *testing.T) {
 	b := newBootAPI(t)
 	b.addAdmin()
 	if err := b.st.SetPodMember(context.Background(), "p1", "u-admin", model.PodRoleOwner); err != nil {
 		t.Fatal(err)
 	}
-	off, on := `"privileged":false,"allow_privileged_messages":false,"allowed_privileged_pods":[]`, `"privileged":true,"allow_privileged_messages":true,"allowed_privileged_pods":["y"]`
-	for i, stored := range []string{off, on} {
-		b.do("admin", "PUT", "/api/pods/p1", "{"+stored+"}", 200)
-		b.do("owner", "PUT", "/api/pods/p1", fmt.Sprintf(`{"display_name":"a%d"}`, i), 200)
-		b.do("owner", "PUT", "/api/pods/p1", fmt.Sprintf(`{"display_name":"b%d",%s}`, i, stored), 200)
-		want := b.stored("p1")
-		if want.Privileged != (i == 1) || want.AllowPrivilegedMessages != (i == 1) || len(want.AllowedPrivilegedPods) != i || want.DisplayName != fmt.Sprintf("b%d", i) {
-			t.Errorf("after a rename: %+v", want)
+	put := func(user, body string, code int, want model.Pod) {
+		t.Helper()
+		raw := b.do(user, "PUT", "/api/pods/p1", body, code)
+		if got := b.stored("p1"); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %s\n got %+v\nwant %+v", user, body, got, want)
 		}
-		for _, change := range strings.Split([]string{on, off}[i], ",") {
-			b.do("owner", "PUT", "/api/pods/p1", `{"display_name":"c","env":{"A":"1"},`+change+`}`, http.StatusForbidden)
-			if got := b.stored("p1"); !reflect.DeepEqual(got, want) {
-				t.Errorf("refused %s:\n got %+v\nwant %+v", change, got, want)
-			}
+		var answer model.Pod
+		if code == http.StatusOK && (json.Unmarshal(raw, &answer) != nil || answer.Privileged != want.Privileged || answer.DisplayName != want.DisplayName) {
+			t.Errorf("%s: %s: answered %s", user, body, raw)
 		}
 	}
+	want := b.stored("p1")
+	put("owner", `{"display_name":"no","privileged":true}`, http.StatusForbidden, want)
+	want.DisplayName = "a"
+	put("owner", `{"display_name":"a","privileged":false}`, http.StatusOK, want)
+	want.Privileged = true
+	want.PrivilegedRestartNeeded = true
+	put("admin", `{"privileged":true}`, http.StatusOK, want)
+	for _, body := range []string{`{"display_name":"b"}`, `{"display_name":"c","privileged":false}`, `{"display_name":"d","privileged":true}`} {
+		want.DisplayName = body[17:18]
+		put("owner", body, http.StatusOK, want)
+	}
+	want.AllowPrivilegedMessages, want.AllowedPrivilegedPods = true, []string{"y"}
+	put("owner", `{"privileged":false,"allow_privileged_messages":true,"allowed_privileged_pods":["y"]}`, http.StatusOK, want)
+	want.AllowPrivilegedMessages, want.AllowedPrivilegedPods = false, []string{}
+	put("owner", `{"allow_privileged_messages":false,"allowed_privileged_pods":[]}`, http.StatusOK, want)
+	want.Privileged = false
+	want.PrivilegedRestartNeeded = false
+	put("admin", `{"privileged":false}`, http.StatusOK, want)
 }
 
 // TestFailedFirewallKeepsANewerOne: a policy that cannot be applied goes back to the one

@@ -147,22 +147,22 @@ func (s *Server) podChange(u model.User, pod model.Pod, body podMutationRequest)
 }
 
 // podPrivilegeChange adds to c what body changes of the settings that let bots reach other
-// Pods. Only an admin may, in either direction.
+// Pods. Whether the Pod is privileged only an admin may change: from anyone else, to make it
+// so is an error, and to make it not so is ignored, because a page that does not offer the
+// setting can send false all the same.
 func podPrivilegeChange(c *model.PodChange, u model.User, pod model.Pod, body podMutationRequest) error {
 	if p := body.PrivilegedPtr; p != nil && *p != pod.Privileged {
-		if *p && !u.IsAdmin() {
+		if u.IsAdmin() {
+			c.Privileged = p
+		} else if *p {
 			return errors.New("only admins may enable privileged Pods")
 		}
-		c.Privileged = p
 	}
 	if p := body.AllowPrivilegedMessagesPtr; p != nil && *p != pod.AllowPrivilegedMessages {
 		c.AllowPrivilegedMessages = p
 	}
 	if p := body.AllowedPrivilegedPodsPtr; p != nil && !slices.Equal(*p, pod.AllowedPrivilegedPods) {
 		c.AllowedPrivilegedPods = p
-	}
-	if (c.Privileged != nil || c.AllowPrivilegedMessages != nil || c.AllowedPrivilegedPods != nil) && !u.IsAdmin() {
-		return errors.New("only admins may change whether a Pod is privileged, and which privileged Pods may message it")
 	}
 	return nil
 }
