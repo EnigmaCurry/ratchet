@@ -216,7 +216,7 @@ func (m *SandboxManager) settleChangeLocked(ctx context.Context, ps *podState, p
 	if now, ok := m.runningPods[key]; ok && now.seq == u.seq {
 		now.podCaps, now.unsettled, now.late = containerCaps(insp), false, pending
 		if len(pending) == 0 {
-			now.waits, now.warned = false, false
+			now.waits = false
 		}
 		m.runningPods[key] = now
 	}

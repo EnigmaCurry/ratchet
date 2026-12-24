@@ -254,6 +254,28 @@ func TestPutBackWaitsForRoom(t *testing.T) {
 	b.has("room", b.a, 1, 512)
 }
 
+// TestPutBackKeepsThePodsLimits: while a Pod without limits waits for the caps that the
+// quota gave it, those do not count as limits of its own.
+func TestPutBackKeepsThePodsLimits(t *testing.T) {
+	b := newLimitsBench(t)
+	b.a = withLimits(b.a, 0, 0)
+	b.start(b.a)
+	b.landsLate(b.a, 0.5, 256)
+	for range maxOpenUpdates {
+		b.m.docker.updates <- struct{}{}
+	}
+	b.reap(b.a)
+	b.counts("no room", b.a, 2, 1024) // the larger of what it has and is to get
+	if u, _ := b.counted(b.a); u.pod.CPULimit != 0 || u.pod.MemoryLimitMB != 0 {
+		t.Errorf("entered with limits of %v CPUs, %d MiB", u.pod.CPULimit, u.pod.MemoryLimitMB)
+	}
+	for range maxOpenUpdates {
+		<-b.m.docker.updates
+	}
+	b.reap(b.a)
+	b.has("room", b.a, 2, 1024)
+}
+
 // TestBusyUnlessKnown: a container of which the engine does not say what runs in it is not
 // removed because its limits cannot be changed.
 func TestBusyUnlessKnown(t *testing.T) {
@@ -383,6 +405,38 @@ func TestPutBackKnowsWhatIsStored(t *testing.T) {
 		b.landsLate(b.a, 2, 1024)
 		b.reap(b.a)
 		b.has("as before the change", b.a, 1.5, 700)
+	})
+	t.Run("the store cannot be read, and it is settled without that", func(t *testing.T) {
+		logged := captureLog(t)
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return b.a, errors.New("the disk is full") })
+		set := func(cpus float64, memMB int64) {
+			b.f.mu.Lock()
+			defer b.f.mu.Unlock()
+			c := b.f.containers[PodContainerName(b.a)]
+			c.nanoCPUs, c.memory = podNanoCPUs(cpus), podMemoryBytes(memMB)
+		}
+		for n := 1; n <= 2; n++ { // the second time is as new as the first
+			b.landsLate(b.a, 0.5, 256)
+			b.reap(b.a)
+			b.reap(b.a)
+			if got := strings.Count(logged(), "put its limits back"); got != n {
+				t.Errorf("logged %d times, want %d:\n%s", got, n, logged())
+			}
+			set(1, 512)
+			b.reap(b.a)
+			b.has("as it was", b.a, 1, 512)
+		}
+		// So nothing waits any more, and this is not looked at.
+		b.m.SetPodLookup(nil)
+		set(0.75, 300)
+		b.reap(b.a)
+		b.f.mu.Lock()
+		defer b.f.mu.Unlock()
+		if c := b.f.containers[PodContainerName(b.a)]; c.nanoCPUs != podNanoCPUs(0.75) {
+			t.Errorf("put back once more, to %d nano CPUs", c.nanoCPUs)
+		}
 	})
 	t.Run("the store cannot be read", func(t *testing.T) {
 		logged := captureLog(t)
