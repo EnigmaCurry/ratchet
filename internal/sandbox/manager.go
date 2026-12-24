@@ -5010,6 +5010,10 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 	}
 
 	caps, before, err := m.reserveLimits(lctx, pod, containerCaps(insp))
+	var tooMany *hostCPUsError
+	if errors.As(err, &tooMany) {
+		err = limitsNotChanged(err)
+	}
 	if err != nil {
 		return model.Pod{}, err
 	}

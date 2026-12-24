@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -51,7 +52,7 @@ func TestOperatorLimitsAboveTheHost(t *testing.T) {
 			})
 			b.quota = UserQuota{MaxTotalCPUs: tc.quota.cpus, MaxTotalMemoryMB: tc.quota.memoryMB}
 			if tc.silent {
-				b.f.infoKind = ""
+				b.f.infoKind, b.f.cpus = "", 0
 			}
 			pod := withLimits(b.a, tc.own.cpus, tc.own.memoryMB)
 			b.start(pod)
@@ -85,26 +86,66 @@ func TestOwnLimitAboveTheHost(t *testing.T) {
 			t.Errorf("%s: %v, want %q", what, err, says)
 		}
 	}
-	for _, busy := range []bool{false, true} {
-		b := hostBench(t, nil)
-		check("start", b.m.EnsurePodResources(context.Background(), withLimits(b.a, 16, 512)))
-		b.start(b.a)
-		if busy {
-			b.m.BeginTurn(b.a.ID)
-		}
-		stored, err := b.change(b.a, 16, 512)
-		check("change", err)
-		if !errors.Is(err, model.ErrLimitsNotApplied) || stored {
-			t.Errorf("busy %v: %v, stored %v; want ErrLimitsNotApplied", busy, err, stored)
-		}
-		b.has("as before", b.a, 1, 512)
-		if stored, err := b.change(b.a, 8, 512); err != nil || !stored {
-			t.Errorf("busy %v: as many as there are: %v, stored %v", busy, err, stored)
+	for name, engine := range map[string]func(f *fakeDocker){
+		"asked before":              func(f *fakeDocker) { f.cpuRefusal = "in other words" },
+		"known by its refusal":      func(f *fakeDocker) { f.versionKind = "none" }, // it could be Podman
+		"known by its refusal only": func(f *fakeDocker) { f.infoKind = "" },
+	} {
+		for _, busy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, busy %v", name, busy), func(t *testing.T) {
+				b := hostBench(t, nil)
+				engine(b.f)
+				check("start", b.m.EnsurePodResources(context.Background(), withLimits(b.a, 16, 512)))
+				b.start(b.a)
+				if busy {
+					b.m.BeginTurn(b.a.ID)
+				}
+				stored, err := b.change(b.a, 16, 512)
+				check("change", err)
+				if !errors.Is(err, model.ErrLimitsNotApplied) || stored {
+					t.Errorf("%v, stored %v; want ErrLimitsNotApplied", err, stored)
+				}
+				b.has("as before", b.a, 1, 512)
+				if stored, err := b.change(b.a, 8, 512); err != nil || !stored {
+					t.Errorf("as many as there are: %v, stored %v", err, stored)
+				}
+			})
 		}
 	}
 	other := &DockerError{Status: 400, Message: "invalid CPU set"}
 	if err := asHostCPUsError(other, 16); err != error(other) {
 		t.Errorf("another refusal became %v", err)
+	}
+}
+
+// TestOwnLimitTheEngineTakes: Podman takes more CPUs than there are, and a host can have got
+// more since the engine was asked.
+func TestOwnLimitTheEngineTakes(t *testing.T) {
+	for name, engine := range map[string]func(f *fakeDocker){
+		"Podman":                      func(f *fakeDocker) { f.infoKind, f.versionKind = "podman", "podman" },
+		"Podman behind a proxy":       func(f *fakeDocker) { f.infoKind, f.versionKind = "podman-stripped", "podman-components" },
+		"Podman that does not say so": func(f *fakeDocker) { f.infoKind, f.versionKind = "podman-stripped", "none" },
+		"a larger host": func(f *fakeDocker) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.cpus = 32
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := hostBench(t, nil)
+			if name != "a larger host" {
+				engine(b.f)
+			}
+			b.start(b.a)
+			engine(b.f)
+			if stored, err := b.change(b.a, 16, 512); err != nil || !stored {
+				t.Errorf("%v, stored %v", err, stored)
+			}
+			b.has("changed", b.a, 16, 512)
+			other := withLimits(b.b, 16, 512)
+			b.start(other)
+			b.has("started", other, 16, 512)
+		})
 	}
 }
 
