@@ -284,3 +284,28 @@ func TestCompletionWaitsForBudget(t *testing.T) {
 	}
 	waitFor(t, func() bool { evs, _ := h.st.ListBudgetPausedMailbox(ctx, bot.ID); return len(evs) == 1 }, "the result to wait")
 }
+
+// TestAnswerWhileBotEnds: the model answers without an error, the bot is ending, and
+// the turn is not cancelled yet. The answer is thrown away and the message waits.
+func TestAnswerWhileBotEnds(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	h.llm.onCall = func(int, model.ChatRequest) {
+		eng.mu.Lock()
+		eng.ending[bot.ID] = true
+		eng.holds[bot.ID]++
+		eng.mu.Unlock()
+	}
+	startEngine(t, eng)
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "work"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.llm.requestCount() == 1 && !h.isRunning(eng, bot.ID) }, "the turn to end")
+	if log := h.log(t, bot.ID); len(log) != 1 {
+		t.Errorf("log = %+v, want the message only", log)
+	}
+	if ids, _ := h.st.ListBotsWithPendingMailbox(ctx); !containsString(ids, bot.ID) {
+		t.Error("the message does not wait")
+	}
+}

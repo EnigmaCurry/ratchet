@@ -773,9 +773,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.spawnTaskMetadataInference(pod, bot, metaPrompt)
 			metaPrompt = ""
 		}
-		if lerr != nil || e.isEnding(bot.ID) {
+		if ending := e.isEnding(bot.ID); lerr != nil || ending {
 			e.clearLiveStream(pod.ID, bot.ID)
-			if turnCtx.Err() != nil {
+			if ending || turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
 				// If the bot is being ended, an answer that came all the same is
 				// thrown away: the message it answers counts as not answered.
