@@ -123,37 +123,113 @@ func pathsInCommand(value string) []string {
 }
 
 const (
-	sshFlags = "1246AaCfGgKkMNnqsTtVvXxYy" // options of ssh without a value
-	sshFiles = "FiSEI"                     // options whose value is a file
+	// Options of ssh with a value. Any other letter counts as one without, also P, which
+	// had none in older versions.
+	sshValues = "BbcDEeFIiJLlmOopQRSWw"
+	sshFiles  = "FiSEI" // those whose value is a file
+	// Settings for -o whose value is a file, next to those with "file" in the name. (ssh
+	// takes no Include there.)
+	sshFileKeys = "controlpath forwardagent identityagent pkcs11provider revokedhostkeys securitykeyprovider smartcarddevice xauthlocation"
 )
 
+var sshSetting = regexp.MustCompile(`(?s)^[\s"']*([A-Za-z0-9]+)["']?\s*=?\s*(.*)$`)
+
 // namesInSSH returns what can be a file in the folder git runs in: `ssh -F cfg`, -Fcfg,
-// -vFcfg. The first word is a program, looked up on PATH, as a GIT_SSH=wrap.sh is. (A name
-// in RUSTC_WRAPPER too; one in NODE_OPTIONS is a package, one in LD_PRELOAD a library.)
+// -vFcfg, -o "ControlPath =cfg". The first word is a program, looked up on PATH, as a
+// GIT_SSH=wrap.sh is. (A name in RUSTC_WRAPPER too; one in NODE_OPTIONS is a package, one
+// in LD_PRELOAD a library.) The words are read twice, without any quotes (for sh -c '...')
+// and as a shell does.
 func namesInSSH(value string) []string {
-	words := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
-	if len(words) > 0 && !strings.Contains(strings.ToLower(words[0]), "file=") {
-		words = words[1:]
-	}
+	flat := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
+	names := namesInSSHWords(flat, true)
+	names = append(names, namesInSSHWords(shellWords(value), false)...)
 	for _, q := range quotedPart.FindAllString(value, -1) {
-		words = append(words, q[1:len(q)-1]) // -F "my cfg"
+		names = append(names, namesInSSHWords([]string{"", q[1 : len(q)-1]}, false)...) // -F "my cfg"
 	}
+	return names
+}
+
+// namesInSSHWords reads a value of -o up to the next option if the words are flat.
+func namesInSSHWords(words []string, flat bool) []string {
 	var names []string
-	for _, w := range words {
-		if at := strings.Index(strings.ToLower(w), "file="); at >= 0 { // -o IdentityFile=key
-			w = w[at+len("file="):]
-		} else if strings.HasPrefix(w, "-") {
-			w = strings.TrimLeft(w[1:], sshFlags)
-			if w == "" || !strings.Contains(sshFiles, w[:1]) {
+	for i, w := range words {
+		if at := strings.Index(strings.ToLower(w), "file="); at >= 0 { // IdentityFile=key
+			names = append(names, w[at+len("file="):])
+		}
+		if i == 0 {
+			continue
+		}
+		if !strings.HasPrefix(w, "-") {
+			if !strings.Contains(w, "=") && strings.Trim(w, "0123456789") != "" {
+				names = append(names, w)
+			}
+			continue
+		}
+		at := strings.IndexAny(w, sshValues)
+		if at < 0 {
+			continue
+		}
+		val, rest := w[at+1:], words[i+1:]
+		if val == "" && len(rest) > 0 {
+			val, rest = rest[0], rest[1:]
+		}
+		switch {
+		case strings.Contains(sshFiles, w[at:at+1]):
+			names = append(names, val)
+		case w[at] == 'o':
+			for flat && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+				val, rest = val+" "+rest[0], rest[1:]
+			}
+			m := sshSetting.FindStringSubmatch(val)
+			if m == nil {
 				continue
 			}
-			w = w[1:]
-		}
-		if w != "" && !strings.Contains(w, "=") && strings.Trim(w, "0123456789") != "" {
-			names = append(names, w)
+			if key := strings.ToLower(m[1]); strings.Contains(key, "file") || hasField(sshFileKeys, key) {
+				names = append(append(names, m[2]), shellWords(m[2])...)
+			}
 		}
 	}
 	return names
+}
+
+// shellWords splits s as a shell does, without expanding anything. An operator ends a word.
+func shellWords(s string) []string {
+	var words []string
+	var word strings.Builder
+	var quote rune
+	in, escaped := false, false
+	end := func() {
+		if in {
+			words = append(words, word.String())
+		}
+		word.Reset()
+		in = false
+	}
+	for _, r := range s {
+		switch {
+		case escaped:
+			if quote == '"' && !strings.ContainsRune("\"\\$`", r) {
+				word.WriteByte('\\')
+			}
+			word.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			in, escaped = true, true
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			word.WriteRune(r)
+		case r == '"' || r == '\'':
+			in, quote = true, r
+		case unicode.IsSpace(r) || strings.ContainsRune(";|&<>()", r):
+			end()
+		default:
+			in = true
+			word.WriteRune(r)
+		}
+	}
+	end()
+	return words
 }
 
 // countsAsPlace leaves out what names no file of its own, such as /dev/null. In
