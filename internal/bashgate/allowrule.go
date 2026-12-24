@@ -84,6 +84,15 @@ func quoteRuleWord(s string, tilde bool) string {
 	return quoteRuleWordTail(s)
 }
 
+// quoteCommandName is quoteRuleWord for the first word.
+func quoteCommandName(s string, tilde bool) string {
+	w := quoteRuleWord(s, tilde)
+	if name, _, eq := strings.Cut(s, "="); eq && isPlainIdent(name) && w == s {
+		return "'" + s + "'" // a program called A=1, not an assignment
+	}
+	return w
+}
+
 func quoteRuleWordTail(s string) string {
 	if s == "" {
 		return "''"
@@ -412,11 +421,12 @@ func ProposeAllowPattern(cmd SimpleCommand) string {
 	}
 	parts := append([]string(nil), cmd.shape.assigns...)
 	for i, a := range cmd.Argv {
-		w := quoteRuleWord(a, i < len(cmd.Tilde) && cmd.Tilde[i])
-		if name, _, eq := strings.Cut(a, "="); i == 0 && eq && isPlainIdent(name) && w == a {
-			w = "'" + a + "'" // a program called A=1, not an assignment
+		tilde := i < len(cmd.Tilde) && cmd.Tilde[i]
+		if i == 0 {
+			parts = append(parts, quoteCommandName(a, tilde))
+			continue
 		}
-		parts = append(parts, w)
+		parts = append(parts, quoteRuleWord(a, tilde))
 	}
 	for _, r := range cmd.shape.redirs {
 		parts = append(parts, r.op+" "+r.target)

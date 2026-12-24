@@ -21,6 +21,7 @@ import {
   renderPresetConfirmHTML,
   visibleHTML,
   reasonHTML,
+  renderTestedCommandsHTML,
   visibleText,
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
@@ -21356,15 +21357,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
       body: { command: cmd, policy: check.policy, human_started: humanStarted },
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
-    const typed = dec.evaluations && dec.evaluations.length === 1 ? cmd : "";
-    const evalRows = Array.isArray(dec.evaluations) && dec.evaluations.length
-      ? `<ul class="pod-ba-test-evals">${dec.evaluations
-          .map(
-            (ev) =>
-              `<li><code class="mono approval-text reason-word" dir="ltr">${visibleHTML(typed || (ev.command && ev.command.raw ? ev.command.raw : ""), esc)}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${reasonHTML(ev.reason_parts, ev.reason, esc)})</span></li>`
-          )
-          .join("")}</ul>`
-      : "";
+    const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);
     if (resEl) {
       resEl.hidden = false;
       resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`;

@@ -422,6 +422,7 @@ type parsedWord struct {
 	hasUnquotedGlob   bool       // true if an unquoted glob metacharacter (*, ?, [, ]) appeared
 	tilde             bool       // true if the word starts with an unquoted ~ that bash replaces with HOME
 	fixedStart        bool       // true if it starts with \{, \[ or \?, so that whatever it becomes starts with that character
+	shown             string     // a word that is not fixed text as it was written, but with $(...) for the commands in it
 	parts             []TmplAtom // exact literal+wildcard atom sequence for template matching
 }
 
@@ -1156,6 +1157,7 @@ func concatAssignWord(varName string, val parsedWord) parsedWord {
 		text:     prefix + val.text,
 		dynamic:  val.dynamic,
 		unquoted: val.unquoted,
+		shown:    prefix + val.shown,
 		parts:    coalesceTmplAtoms(atoms),
 	}
 }
@@ -1218,7 +1220,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		return parsedWord{}
 	}
 	defer p.leaveNode()
-	var textB strings.Builder
+	var textB, shownB strings.Builder
 	var atoms []TmplAtom
 	dynamic := false
 	unquotedDyn := false
@@ -1276,6 +1278,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		}
 		switch pt := part.(type) {
 		case *syntax.Lit:
+			shownB.WriteString(pt.Value)
 			if idx == 0 && strings.HasPrefix(pt.Value, "~") {
 				if isUserTargetedTilde(pt.Value) {
 					p.failOpaque(say("uses a user-targeted tilde expansion (~user)"))
@@ -1340,18 +1343,21 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				return parsedWord{}
 			}
 			appendLit(pt.Value)
+			shownB.WriteString("'" + pt.Value + "'")
 
 		case *syntax.DblQuoted:
 			if pt.Dollar {
 				p.failOpaque(say("uses locale quoting ($\"...\")"))
 				return parsedWord{}
 			}
+			shownB.WriteByte('"')
 			for _, sub := range pt.Parts {
 				if p.opaque {
 					return parsedWord{}
 				}
 				switch s := sub.(type) {
 				case *syntax.Lit:
+					shownB.WriteString(s.Value)
 					appendLit(unescapeDblQuotedLit(s.Value))
 				case *syntax.ParamExp:
 					if pos != wordPosArg && pos != wordPosHdoc {
@@ -1366,6 +1372,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 						hasMultiWordParam = true
 					}
 					appendWildcard(formatParamExpPlaceholder(s), false)
+					shownB.WriteString(shownParam(s))
 				case *syntax.CmdSubst:
 					if pos != wordPosArg && pos != wordPosHdoc {
 						p.failOpaque(dynamicPosReason(pos, say("command substitution")))
@@ -1376,6 +1383,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 						return parsedWord{}
 					}
 					appendWildcard("$(...)", false)
+					shownB.WriteString("$(...)")
 				case *syntax.ArithmExp:
 					p.failOpaque(say("uses shell arithmetic expansion $(( ... ))"))
 					return parsedWord{}
@@ -1387,6 +1395,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 					return parsedWord{}
 				}
 			}
+			shownB.WriteByte('"')
 
 		case *syntax.ParamExp:
 			if pos != wordPosArg && pos != wordPosHdoc {
@@ -1401,6 +1410,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				hasMultiWordParam = true
 			}
 			appendWildcard(formatParamExpPlaceholder(pt), pos != wordPosHdoc)
+			shownB.WriteString(shownParam(pt))
 
 		case *syntax.CmdSubst:
 			if pos != wordPosArg && pos != wordPosHdoc {
@@ -1412,6 +1422,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 				return parsedWord{}
 			}
 			appendWildcard("$(...)", pos != wordPosHdoc)
+			shownB.WriteString("$(...)")
 
 		case *syntax.ArithmExp:
 			p.failOpaque(say("uses shell arithmetic expansion $(( ... ))"))
@@ -1438,6 +1449,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 			unquoted:          true,
 			hasUnquotedExp:    hasUnquotedExp,
 			hasBrace:          true,
+			shown:             shownB.String(),
 			hasMultiWordParam: hasMultiWordParam,
 			hasUnquotedGlob:   hasUnquotedGlob,
 			fixedStart:        fixedStart,
@@ -1455,6 +1467,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 		hasUnquotedGlob:   hasUnquotedGlob,
 		tilde:             tilde && pos != wordPosHdoc,
 		fixedStart:        fixedStart,
+		shown:             shownB.String(),
 		parts:             coalesceTmplAtoms(atoms),
 	}
 }
@@ -1531,6 +1544,15 @@ func formatParamExpPlaceholder(pe *syntax.ParamExp) string {
 		return "$" + pe.Param.Value
 	}
 	return "$VAR"
+}
+
+// shownParam keeps the braces: "${X}s" is not "$Xs".
+func shownParam(pe *syntax.ParamExp) string {
+	name := formatParamExpPlaceholder(pe)
+	if pe.Short {
+		return name
+	}
+	return "${" + name[1:] + "}"
 }
 
 func (p *astExtractor) evalCmdSubst(cs *syntax.CmdSubst) {
@@ -1693,6 +1715,24 @@ func coalesceTmplAtoms(in []TmplAtom) []TmplAtom {
 	return out
 }
 
+// quotedWords writes a command with its quotes, so that `rm "a b"` and `rm a b` look
+// different. It has the words of argv and nothing else: no assignments, no redirections,
+// and $(...) for the text of a command substitution.
+func quotedWords(words []parsedWord) string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		switch {
+		case w.dynamic:
+			out[i] = w.shown
+		case i == 0:
+			out[i] = quoteCommandName(w.text, w.tilde)
+		default:
+			out[i] = quoteRuleWord(w.text, w.tilde)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsedWord, home string) SimpleCommand {
 	argv := make([]string, len(words))
 	tilde := make([]bool, len(words))
@@ -1721,6 +1761,7 @@ func buildSimpleCommand(words []parsedWord, hasDynamicHdoc bool, redirs []parsed
 		Argv:           argv,
 		Tilde:          tilde,
 		Raw:            raw,
+		Quoted:         quotedWords(words),
 		Basename:       base,
 		Program:        prog,
 		HasDynamicArgs: hasDyn,

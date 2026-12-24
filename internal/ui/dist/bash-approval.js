@@ -130,6 +130,20 @@ export function reasonHTML(parts, text, esc = defaultEsc) {
   return parts.map((p) => (p && p.command ? box(p.text) : visibleHTML(p && p.text, esc))).join("");
 }
 
+// renderTestedCommandsHTML lists the commands that the "Test a Command" box found in a
+// text. One alone is shown as typed; of several, the words as the gate read them, with
+// their quotes (command.quoted).
+export function renderTestedCommandsHTML(evaluations, typed, esc = defaultEsc) {
+  if (!Array.isArray(evaluations) || !evaluations.length) return "";
+  const text = ({ command }) => (evaluations.length === 1 && typed) || (command && command.quoted) || "";
+  return `<ul class="pod-ba-test-evals">${evaluations
+    .map(
+      (ev) =>
+        `<li><code class="mono approval-text reason-word" dir="ltr">${visibleHTML(text(ev), esc)}</code> → <strong>${esc(ev.action)}</strong> <span class="muted">(${reasonHTML(ev.reason_parts, ev.reason, esc)})</span></li>`
+    )
+    .join("")}</ul>`;
+}
+
 const HIDDEN_CHARS_WARNING = "⚠ Contains hidden characters. They are shown as codes like \\u202E.";
 
 // Rules that earlier starter presets had. The tar, rsync and ssh ones only make

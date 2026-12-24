@@ -27,6 +27,7 @@ import {
   writerRuleNote,
   noEffectRuleNote,
   reasonHTML,
+  renderTestedCommandsHTML,
   hasHiddenChars,
   visibleText,
   MAX_BASH_APPROVAL_RULES,
@@ -261,6 +262,23 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   assert.equal(formatWakeSourceBadge({ human_started: true, sender: "alice", origin: "matrix" }), "user (alice via Matrix)");
 });
 
+test("the test box shows several commands with their quotes", () => {
+  const ev = (raw, quoted, action = "allow") => ({ command: { raw, quoted }, action, reason: "", reason_parts: [{ text: "Why " }, { text: "x", command: true }] });
+  const several = renderTestedCommandsHTML([ev("rm a b", "rm 'a b'", "ask"), ev("echo <i>", "echo '<i>'"), ev("echo \u202e", "echo \u202e")], "rm 'a b'; echo '<i>'");
+  assert.match(several, />rm 'a b'<\/code> → <strong>ask<\/strong>/);
+  assert.match(several, />echo '&lt;i&gt;'<\/code>/);
+  assert.match(several, /<span class="hidden-char">\\u202E<\/span>/);
+  assert.doesNotMatch(several, />rm a b</);
+  // Each command stands in a box, so that it cannot pass for a verdict.
+  assert.equal(several.match(/<li><code class="mono approval-text reason-word" dir="ltr">/g).length, 3);
+  assert.match(several, /Why <code[^>]*>x<\/code>/);
+  // One command stands there as it was typed.
+  assert.match(renderTestedCommandsHTML([ev("rm a b", "rm 'a b'")], 'X=1 rm "a b"'), />X=1 rm "a b"<\/code>/);
+  assert.equal(renderTestedCommandsHTML([], "x"), "");
+  assert.equal(renderTestedCommandsHTML(undefined, "x"), "");
+  assert.match(extractAppFunction(appJS, "testPodBashApprovalCommand"), /renderTestedCommandsHTML\(dec\.evaluations, cmd, esc\)/);
+});
+
 test("app.js computeInterviewStepMap handles bash_approval_prompt with tool_call_id alongside secret_prompt (B1 regression)", () => {
   const fnSrc = extractAppFunction(appJS, "computeInterviewStepMap");
   const sandbox = {
@@ -492,11 +510,6 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
   // The rules test box uses the same function.
   const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
   assert.match(app, /reasonHTML\(dec\.reason_parts, dec\.reason, esc\)/);
-  assert.match(app, /reasonHTML\(ev\.reason_parts, ev\.reason, esc\)/);
-  // The command itself stands in the same box, so that it cannot pass for a verdict.
-  assert.match(app, /<li><code class="mono approval-text reason-word" dir="ltr">\$\{visibleHTML\(typed \|\| /);
-  // One command is shown as it was typed: its text in the answer has no quotes.
-  assert.match(app, /const typed = dec\.evaluations && dec\.evaluations\.length === 1 \? cmd : "";/);
 });
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
