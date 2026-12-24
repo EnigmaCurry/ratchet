@@ -333,10 +333,30 @@ func (d *workDirs) add(p string) {
 	case !relative:
 		d.addPlace(to)
 	default:
-		for _, k := range slices.Clone(d.known) {
-			d.addPlace(path.Join(k, to))
+		for i, k := range slices.Clone(d.known) {
+			if i == 0 || !isWritten(k) {
+				d.addPlace(path.Join(k, to))
+			}
 		}
 	}
+}
+
+// addBelow is for a relative path.
+func (d *workDirs) addBelow(p string) {
+	for i, k := range slices.Clone(d.known) {
+		if i == 0 || !isWritten(k) {
+			d.add(path.Join(k, p))
+		} else {
+			d.addPlace(path.Join(k, p))
+		}
+	}
+}
+
+// isWritten is for a folder in the list that goes through a link of the kernel. All but the
+// first, the folder of the call, have what they lead to in the list as well.
+func isWritten(p string) bool {
+	_, _, ok := throughProc(p)
+	return ok
 }
 
 func (d *workDirs) addPlace(p string) {
@@ -529,9 +549,7 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 			if to, relative, ok := p.fixedPath(w); ok && !relative {
 				p.dirs.add(path.Clean(to))
 			} else if ok {
-				for _, d := range slices.Clone(p.dirs.known) {
-					p.dirs.add(path.Join(d, to))
-				}
+				p.dirs.addBelow(to)
 			}
 		}
 		p.dirs.unknown = true
@@ -541,9 +559,7 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 		p.dirs.add(path.Clean(target))
 		return
 	}
-	for _, d := range append([]string(nil), p.dirs.known...) {
-		p.dirs.add(path.Join(d, target))
-	}
+	p.dirs.addBelow(target)
 	if p.dirs.unknown && p.decidesProgramsText(target) {
 		p.dirs.add(path.Clean(unknownStart + target))
 	}
