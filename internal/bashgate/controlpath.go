@@ -230,6 +230,14 @@ func (p *astExtractor) isSettingsPath(full string) bool {
 
 // decidesPrograms is the question asked of every written path.
 func (p *astExtractor) decidesPrograms(full string) bool {
+	if to, relative, ok := throughProc(full); ok && !relative { // cd /proc; > self/root/a
+		full = to
+	} else if ok {
+		return slices.ContainsFunc(p.dirs.known, func(d string) bool {
+			at := path.Join(d, to)
+			return p.isSettingsPath(at) || p.isProgramPlace(at)
+		})
+	}
 	return p.isSettingsPath(full) || p.isProgramPlace(full)
 }
 
@@ -312,6 +320,20 @@ type workDirs struct {
 const maxWorkDirs = 64
 
 func (d *workDirs) add(p string) {
+	to, relative, ok := throughProc(p)
+	switch {
+	case !ok:
+		d.addPlace(p)
+	case !relative:
+		d.addPlace(to)
+	default:
+		for _, k := range slices.Clone(d.known) {
+			d.addPlace(path.Join(k, to))
+		}
+	}
+}
+
+func (d *workDirs) addPlace(p string) {
 	for _, k := range d.known {
 		if k == p {
 			return
@@ -344,7 +366,11 @@ func (p *astExtractor) fixedPath(w parsedWord) (full string, relative, ok bool) 
 	if !ok || !fixedText(rest) {
 		return "", false, false
 	}
-	return base + atomText(rest), relative, true
+	full = base + atomText(rest)
+	if to, inFolder, ok := throughProc(full); ok && !relative { // > /proc/self/cwd/a
+		return to, inFolder, true
+	}
+	return full, relative, true
 }
 
 // pathStart splits a word into a known start and the rest.
