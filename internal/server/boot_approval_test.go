@@ -779,3 +779,38 @@ func TestBootApprovalLockedPod(t *testing.T) {
 		t.Fatalf("locked Pod: %s", body)
 	}
 }
+
+// clearNoted is a store that notes when it has cleared a Pod's start-up files.
+type clearNoted struct {
+	*failingClearStore
+	at time.Time
+}
+
+func (s *clearNoted) ClearPodBootFiles(ctx context.Context, podID string) error {
+	err := s.failingClearStore.ClearPodBootFiles(ctx, podID)
+	s.at = time.Now()
+	return err
+}
+
+// bootDeadline is a sandbox that notes how long it may read start-up files.
+type bootDeadline struct {
+	*bootFakeSandbox
+	until time.Time
+}
+
+func (f *bootDeadline) ReadBootFiles(ctx context.Context, pod model.Pod) ([]model.BootFile, string, error) {
+	f.until, _ = ctx.Deadline()
+	return f.bootFakeSandbox.ReadBootFiles(ctx, pod)
+}
+
+// TestBootReadTimeStartsAfterTheStore: a busy store takes nothing from the time that the
+// sandbox has to read the start-up files.
+func TestBootReadTimeStartsAfterTheStore(t *testing.T) {
+	b := newBootAPI(t)
+	st, sb := &clearNoted{failingClearStore: b.fst}, &bootDeadline{bootFakeSandbox: b.sb}
+	b.serveWith(st, sb)
+	b.do("owner", http.MethodPut, "/api/pods/p1", `{"bash_approval_policy":{"mode":"all"}}`, 200)
+	if st.at.IsZero() || sb.until.Before(st.at.Add(server.BootAskReadTimeout)) {
+		t.Errorf("cleared at %v, the sandbox had until %v", st.at, sb.until)
+	}
+}

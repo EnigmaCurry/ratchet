@@ -239,12 +239,16 @@ func (s *Server) bootFilesOnPolicyChange(ctx context.Context, pod model.Pod, pre
 	var asked []string
 	defer func() { s.publishBootApprovalCount(ctx, pod.ID, asked...) }()
 	sb, ok := s.deps.Sandbox.(bootSandbox)
+	if ok && !gatesBoot(next) {
+		kctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
+		sb.KeepBootUnrun(kctx, pod)
+		cancel()
+	}
+	err := st.ClearPodBootFiles(ctx, pod.ID)
+	// From here on: the store can have been busy for longer.
 	rctx, cancel := context.WithTimeout(ctx, bootAskReadTimeout)
 	defer cancel()
-	if ok && !gatesBoot(next) {
-		sb.KeepBootUnrun(rctx, pod)
-	}
-	if err := st.ClearPodBootFiles(ctx, pod.ID); err != nil {
+	if err != nil {
 		log.Printf("ratchet [WARN] pod %s: drop approved startup files: %v", pod.Slug, err)
 		if ok {
 			sb.NoteBootDecision(rctx, pod, heldState(next)) // cards' approvals end all the same
