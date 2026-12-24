@@ -1238,7 +1238,7 @@ func podMemoryBytes(memMB int64) int64 {
 	if memMB <= 0 {
 		return 0
 	}
-	return memMB * 1024 * 1024
+	return min(memMB, model.MaxMemoryLimitMB) * 1024 * 1024 // never 0, which is no limit
 }
 
 // globalSkillsBind returns the bind spec for the operator's global skills

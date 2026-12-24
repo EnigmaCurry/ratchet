@@ -125,3 +125,26 @@ func TestPodCarriesTheCapsOfItsQuota(t *testing.T) {
 	b.sb.quotaCPUs, b.sb.quotaMemMB = 1.5, 768
 	all(1.5, 768.0)
 }
+
+// TestUserQuotaOutOfRange: a quota that no Pod could use up, and that overflows as a number
+// of bytes, is refused; 0 is none.
+func TestUserQuotaOutOfRange(t *testing.T) {
+	b := newBootAPI(t)
+	if _, err := b.st.EnsureUser(context.Background(), "u-admin", "admin", model.UserRoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	for quota, status := range map[string]int{
+		`"max_total_cpus":8193`:                                http.StatusBadRequest,
+		`"max_total_cpus":1e300`:                               http.StatusBadRequest,
+		`"max_total_memory_mb":67108865`:                       http.StatusBadRequest,
+		`"max_total_memory_mb":9223372036854775807`:            http.StatusBadRequest,
+		`"max_total_cpus":8192,"max_total_memory_mb":67108864`: http.StatusOK,
+		`"max_total_cpus":0,"max_total_memory_mb":0`:           http.StatusOK,
+	} {
+		b.do("admin", http.MethodPut, "/api/admin/users/"+b.pod.OwnerUserID, "{"+quota+"}", status)
+		if status == http.StatusOK {
+			status = http.StatusCreated
+		}
+		b.do("admin", http.MethodPost, "/api/admin/invites", "{"+quota+"}", status)
+	}
+}

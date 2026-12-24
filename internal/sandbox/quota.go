@@ -657,7 +657,7 @@ func (q UserQuota) remainingCPUs(used quotaUse, most float64) (float64, error) {
 	if used.noCPUCap != "" {
 		return 0, uncappedPodError("CPU", used.noCPUCap)
 	}
-	left := cpuSteps(min(q.MaxTotalCPUs-used.cpus, most))
+	left := cpuSteps(min(q.MaxTotalCPUs-used.cpus, most, model.MaxCPULimit))
 	if left < leastCPUSteps {
 		return 0, fmt.Errorf("%w: nothing is left of the aggregate CPU quota for a Pod without a CPU limit (%.2f of %.2f cores in use)",
 			model.ErrUserQuotaExceeded, used.cpus, q.MaxTotalCPUs)
@@ -675,7 +675,7 @@ func (q UserQuota) remainingMemoryMB(used quotaUse) (int64, error) {
 		return 0, fmt.Errorf("%w: too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
 			model.ErrUserQuotaExceeded, used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB)
 	}
-	return left, nil
+	return min(left, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
 }
 
 // capChange is what a change of a running Pod's settings does to one of its caps.

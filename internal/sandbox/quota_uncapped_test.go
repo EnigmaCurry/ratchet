@@ -1,9 +1,14 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -497,4 +502,76 @@ func TestOperatorMaximumBoundsTheCap(t *testing.T) {
 		b.has("the first", one, 1.5, 512)
 		b.refused("the second", two, "aggregate CPU quota exceeded")
 	})
+}
+
+// TestNoCapIsLostOnTheWayToTheEngine: whatever the quota, each container made for its user
+// has a CPU and a memory limit in the request, and those it is counted with.
+func TestNoCapIsLostOnTheWayToTheEngine(t *testing.T) {
+	ctx := context.Background()
+	for _, quota := range []UserQuota{
+		{MaxTotalCPUs: 0.01, MaxTotalMemoryMB: minQuotaMemoryMB},
+		{MaxTotalCPUs: 2, MaxTotalMemoryMB: 1024},
+		{MaxTotalCPUs: 1e9, MaxTotalMemoryMB: model.MaxMemoryLimitMB + 1},
+		{MaxTotalCPUs: 1e300, MaxTotalMemoryMB: 1 << 42},
+		{MaxTotalCPUs: math.Inf(1), MaxTotalMemoryMB: 1 << 43},
+		{MaxTotalCPUs: math.MaxFloat64, MaxTotalMemoryMB: 1 << 44},
+		{MaxTotalCPUs: math.MaxFloat64, MaxTotalMemoryMB: math.MaxInt64},
+	} {
+		for _, maxMemMB := range []int64{0, 512, math.MaxInt64} {
+			b := newLimitsBench(t)
+			b.m, b.f = newTestManager(t, "", func(cfg *config.Config) { cfg.MaxPodMemoryMB = maxMemMB })
+			b.quota = quota
+			b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
+			made := 0
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				var limits struct{ Memory, MemorySwap, NanoCpus int64 }
+				create := r.URL.Path == "/containers/create" && strings.HasPrefix(r.URL.Query().Get("name"), "ratchet-pod-")
+				if create {
+					made++
+					body := struct{ HostConfig any }{&limits}
+					_ = json.Unmarshal(raw, &body)
+				} else if strings.HasSuffix(r.URL.Path, "/update") {
+					_ = json.Unmarshal(raw, &limits)
+				}
+				if (create && (limits.Memory <= 0 || limits.NanoCpus <= 0)) || limits.Memory < 0 || limits.NanoCpus < 0 || limits.MemorySwap < limits.Memory {
+					t.Errorf("quota %v, maximum %d: the engine is sent %+v by %s", quota, maxMemMB, limits, r.URL.Path)
+				}
+				b.f.ServeHTTP(w, r)
+			}))
+			dc, err := NewDockerClient(front.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.m.docker = dc
+			counted := func(what string) {
+				t.Helper()
+				b.f.mu.Lock()
+				c := *b.f.containers[PodContainerName(b.a)]
+				b.f.mu.Unlock()
+				if u, _ := b.counted(b.a); u.cpus <= 0 || u.memoryMB <= 0 || podNanoCPUs(u.cpus) != c.nanoCPUs || podMemoryBytes(u.memoryMB) != c.memory {
+					t.Errorf("quota %v, maximum %d, %s: counted %+v, has %d nano CPUs, %d bytes", quota, maxMemMB, what, u.podCaps, c.nanoCPUs, c.memory)
+				}
+			}
+			pod := withLimits(b.a, 0, 0)
+			b.start(pod)
+			counted("started")
+			if _, err := b.change(pod, 0.01, 64); err != nil {
+				t.Error(err)
+			}
+			if _, err := b.change(withLimits(pod, 0.01, 64), 0, 0); err != nil {
+				t.Error(err)
+			}
+			counted("limits cleared")
+			if err := b.m.ApplyPodLimits(ctx, pod); err != nil {
+				t.Error(err)
+			}
+			counted("applied again")
+			if made != 1 {
+				t.Errorf("made %d containers", made)
+			}
+			front.Close()
+		}
+	}
 }

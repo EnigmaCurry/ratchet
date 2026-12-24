@@ -361,6 +361,12 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		target.MaxTotalMemoryMB = *req.MaxTotalMemoryMB
 	}
+	if req.MaxTotalCPUs != nil || req.MaxTotalMemoryMB != nil {
+		if err := model.CheckUserQuota(target.MaxTotalCPUs, target.MaxTotalMemoryMB); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	// Guard: never demote or disable the last active admin.
 	if wasActiveAdmin && !target.IsAdmin() {
@@ -455,6 +461,10 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+	}
+	if err := model.CheckUserQuota(req.MaxTotalCPUs, req.MaxTotalMemoryMB); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {

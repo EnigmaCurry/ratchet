@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // Config holds daemon-level settings loaded from environment variables.
@@ -415,8 +418,8 @@ func envInt64(key string, def int64) int64 {
 	if v == "" {
 		return def
 	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n < 0 {
+	n, err := strconv.ParseInt(v, 10, 64) // if out of range, n is the largest there is
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || n < 0 {
 		return def
 	}
 	return n
@@ -427,8 +430,8 @@ func envFloat(key string, def float64) float64 {
 	if v == "" {
 		return def
 	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || f < 0 {
+	f, err := strconv.ParseFloat(v, 64) // if out of range, f is infinite
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || f < 0 {
 		return def
 	}
 	return f
@@ -612,6 +615,9 @@ func (c Config) SecureCookies() bool {
 func (c Config) Validate() error {
 	if c.InstanceID != "" && !ValidInstanceID(c.InstanceID) {
 		return fmt.Errorf("config: invalid RATCHET_INSTANCE_ID %q (1-64 characters of a-z, A-Z, 0-9, '.', '_' or '-', starting with a letter or digit)", c.InstanceID)
+	}
+	if err := model.CheckUserQuota(c.DefaultUserMaxCPUs, c.DefaultUserMaxMemoryMB); err != nil {
+		return fmt.Errorf("config: RATCHET_DEFAULT_USER_MAX_CPUS=%g, RATCHET_DEFAULT_USER_MAX_MEMORY_MB=%d: %w", c.DefaultUserMaxCPUs, c.DefaultUserMaxMemoryMB, err)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
 	case "", "proxy", "fido", "dev":

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -96,7 +97,7 @@ func (r RuntimeInfo) MemorySwapFor(memBytes int64) int64 {
 	if memBytes <= 0 || !r.SwapLimit {
 		return 0
 	}
-	return memBytes * 2
+	return min(memBytes, math.MaxInt64/2) * 2
 }
 
 // CPUUpdateFor returns the CPU portion of a live resource update imposing
