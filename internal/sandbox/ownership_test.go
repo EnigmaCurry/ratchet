@@ -71,6 +71,26 @@ func TestOwnershipScriptWritesNothing(t *testing.T) {
 	}
 }
 
+// TestOwnershipScriptOnlyChangesOwners: the commands of the root step, by their
+// text. Unlike TestOwnershipScriptsAsRoot it needs nothing of the host. It is
+// strict: a new command in the step has to be looked at here.
+func TestOwnershipScriptOnlyChangesOwners(t *testing.T) {
+	const stat = `$(stat -c '%u:%g' `
+	for _, line := range strings.Split(strings.TrimSpace(ownershipScript), "\n") {
+		line = strings.TrimSpace(line)
+		switch line {
+		case "set -eu", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "export PATH", "fi",
+			"mkdir -p /workspace", // the mount point itself
+			"chown -hR --from=0:0 1000:1000 /workspace",
+			"chown -h 1000:1000 /workspace",
+			"chown -h 1000:1000 /workspace/.ratchet 2>/dev/null || true",
+			`if [ "` + stat + `/workspace 2>/dev/null || true)" != "1000:1000" ] || [ "` + stat + ownershipMarker + ` 2>/dev/null || true)" != "1000:1000" ]; then`:
+		default:
+			t.Errorf("root runs %q", line)
+		}
+	}
+}
+
 // TestOwnershipMarker: the sandbox user leaves the marker once, and a
 // workspace it cannot be written to does not fail the boot.
 func TestOwnershipMarker(t *testing.T) {
