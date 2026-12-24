@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
-
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -469,6 +469,75 @@ func TestSSHMoreInValueAsksMore(t *testing.T) {
 	for _, cmd := range wrappers {
 		if !asked(`ssh -p "$PORT"`, cmd, nil) {
 			t.Errorf("%q runs", cmd)
+		}
+	}
+}
+
+// TestSSHSpellingsOfFolders runs values with $PWD, $HOME and ~ in many spellings in the
+// shells that are here, in a folder for each, with a program in the place of ssh that
+// prints the file it is given. A command that writes this file must ask.
+func TestSSHSpellingsOfFolders(t *testing.T) {
+	t.Parallel()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	var values []string
+	for _, start := range []string{`$PWD`, `${PWD}`, `"$PWD"`, `"${PWD}"`, `.`, `$HOME`, `${HOME}`, `"$HOME"`, `~`, `'~'`, `$PWD/$HOME`, `$PWD/.`} {
+		for _, slashes := range []string{"/", "//", "///", "/./", "//./", "/.//", "/sub/../", "/~/", "//~/", "/~//"} {
+			for _, name := range []string{"a", `"b c"`} {
+				v := "ssh -F " + start + slashes + name
+				values = append(values, v, nested(v, 1))
+				if !strings.ContainsAny(start+name, `"'~`) {
+					values = append(values, `ssh -F "`+start+slashes+name+`"`, nested(`ssh -i "`+start+slashes+name+`"`, 2), `ssh -o "IdentityFile=`+start+slashes+name+`"`)
+				}
+			}
+		}
+	}
+	dir := t.TempDir()
+	var in strings.Builder
+	fmt.Fprintf(&in, "ulimit -v 1500000; cd \"$1\" || exit 1; mkdir bin w; printf '#!%s\\nfor w; do case $w in -o) ;; IdentityFile=*) printf %%%%s \"${w#*=}\" >&9;; -*) ;; *) printf %%%%s \"$w\" >&9;; esac; done\\n' > bin/ssh; chmod +x bin/ssh; exec 9>&1 >/dev/null 2>&1 </dev/null; export HOME=/home/x PATH=\"$PWD/bin:/usr/bin:/bin\"; cd w\n", bash)
+	for _, v := range values {
+		for _, shell := range []string{"sh", "bash"} {
+			fmt.Fprintf(&in, "%s -c '%s'; printf '\\3' >&9\n", shell, strings.ReplaceAll(v, "'", `'\''`))
+		}
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	cmd := exec.CommandContext(ctx, bash, "-c", ". /dev/stdin", "x", dir)
+	cmd.Stdin = strings.NewReader(in.String())
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Log(err)
+	}
+	results := strings.Split(string(raw), "\x03")
+	if len(results) != 2*len(values)+1 {
+		t.Fatalf("%d results for %d values", len(results), len(values))
+	}
+	for i, file := range results[:2*len(values)] {
+		v := values[i/2]
+		if file == "" {
+			t.Fatalf("no file from %q", v)
+		}
+		names := []string{file}
+		if inside, ok := strings.CutPrefix(file, dir+"/w/"); ok { // the folder that git runs in
+			names = []string{inside, "./" + inside, "/workspace/" + inside, path.Clean("./" + strings.TrimLeft(inside, "/"))}
+		}
+		for _, name := range names {
+			if strings.HasPrefix(name, "/") && strings.HasPrefix(file, dir) && !strings.HasPrefix(name, "/workspace/") {
+				name = "." + name
+			}
+			write := "echo x > '" + name + "'"
+			if d := judgeAllowed(t, write, map[string]string{sshVariable: v, "HOME": "/home/x"}, nil); d.Action != ActionAsk {
+				t.Errorf("%q opens %q, and %q runs", v, file, write)
+			}
+		}
+	}
+	t.Logf("%d values", len(values))
+	// The files of other variables are found the same way.
+	for name, v := range map[string]string{"BASH_ENV": "$PWD//a", "PIP_CONFIG_FILE": "${PWD}//a", "KUBECONFIG": "/b:$PWD//a"} {
+		if d := judgeAllowed(t, "echo x > a", map[string]string{name: v}, nil); d.Action != ActionAsk {
+			t.Errorf("a can be written with %s=%s", name, v)
 		}
 	}
 }

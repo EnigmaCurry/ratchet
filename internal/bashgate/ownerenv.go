@@ -60,6 +60,8 @@ type ownerPlace struct {
 	path string // clean
 }
 
+var folderStart = regexp.MustCompile(`\$(?:PWD|\{PWD\})/+`)
+
 func (g *gatePaths) addOwnerSettings(env podEnvs) {
 	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home, "${PWD}/", "", "$PWD/", "") // bash expands BASH_ENV
 	g.addSSHCommand(env.pod[sshVariable])
@@ -75,17 +77,19 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			}
 			written := value
 			value = home.Replace(value)
-			places := []string{value}
+			// $PWD//a and $PWD/$HOME/a are not below /, as what is left without $PWD/ would be.
+			below := func(s string) string { return home.Replace(folderStart.ReplaceAllString(s, "./")) }
+			places := []string{value, below(written)}
 			switch kind {
 			case envFiles, envModules:
-				places = strings.Split(value, ":")
+				places = append(strings.Split(value, ":"), strings.Split(below(written), ":")...)
 			case envCommand:
-				places = pathsInCommand(value)
+				places = append(pathsInCommand(value), pathsInCommand(below(written))...)
 				if name == "GIT_SSH_COMMAND" {
 					// A \$HOME is only one for the command in quotes, so not before they are read.
 					for _, p := range append(namesInSSH(written), namesInSSH(value)...) {
 						q := home.Replace(p)
-						places = append(places, q)
+						places = append(places, q, below(p))
 						if !strings.HasPrefix(q, "/") {
 							places = append(places, "./"+q) // -F "~/$HOME/a" and "$PWD/~/a" name a folder ~
 						}
