@@ -220,10 +220,10 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 		b.start(b.a)
 		busy(b)
 		fail(b, http.MethodPost, "/update")
-		if stored, err := b.change(b.a, 2, 256); err != nil || !stored {
+		if stored, err := b.change(b.a, 2, 256); err == nil || stored {
 			t.Fatalf("%v, stored %v", err, stored)
 		}
-		b.counts("the engine failed", b.a, 2, 512) // it can have done either
+		b.has("the engine failed", b.a, 1, 512)
 		if u, _ := b.counted(b.a); u.containerID != containerOf(b.m, b.a) {
 			t.Errorf("counted for container %q, want %q", u.containerID, containerOf(b.m, b.a))
 		}
@@ -244,13 +244,12 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 		b := newLimitsBench(t)
 		b.start(b.a, b.b)
 		fail(b, http.MethodGet, "/json")
-		if stored, err := b.change(b.a, 1.5, 512); !errors.Is(err, model.ErrUserQuotaExceeded) || stored {
-			t.Errorf("raised: %v, stored %v", err, stored)
+		for _, cpus := range []float64{1.5, 0.5} {
+			if stored, err := b.change(b.a, cpus, 512); err == nil || stored {
+				t.Errorf("%v CPUs: %v, stored %v", cpus, err, stored)
+			}
 		}
-		if stored, err := b.change(b.a, 0.5, 512); err != nil || !stored {
-			t.Errorf("lowered: %v, stored %v", err, stored)
-		}
-		b.counts("lowered, not applied", b.a, 1, 512)
+		b.has("not changed", b.a, 1, 512)
 	})
 	t.Run("the running Pods cannot be counted", func(t *testing.T) {
 		b := newLimitsBench(t)

@@ -1395,9 +1395,9 @@ type SandboxManager interface {
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
 	ListPodBinaries(ctx context.Context, pod Pod, wake bool) (PodBinariesResponse, error)
 	ApplyPodLimits(ctx context.Context, pod Pod) error
-	// ChangePodLimits stores a Pod's new CPU and memory limits with save and applies
-	// them, unless the Pod runs and they would take its owner over their quota: then
-	// nothing is stored, and the error is an ErrUserQuotaExceeded.
+	// ChangePodLimits applies a Pod's new CPU and memory limits, if it runs, and stores
+	// them with save. On an error nothing is stored: an ErrUserQuotaExceeded if they would
+	// take the owner of a running Pod over their quota, or that the engine failed.
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error

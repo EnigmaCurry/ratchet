@@ -4927,63 +4927,124 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 // owner's quota then caps it: see reserveLimits). Limits that would take the owner
 // over their quota are not applied (model.ErrUserQuotaExceeded).
 func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
-	ctx, cancel := context.WithTimeout(ctx, reapRemoveTimeout)
-	defer cancel()
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	return m.applyPodLimitsLocked(ctx, ps, pod, nil)
+	ctx, cancel := limitsTime(ctx)
+	defer cancel()
+	return m.applyPodLimitsLocked(ctx, ps, pod)
 }
 
-// ChangePodLimits stores new limits with save, which returns the Pod as stored, and
-// applies them. pod is the Pod as it is, with the new limits. If it runs,
-// and they would take its owner over their quota, save is not called and the error is a
-// model.ErrUserQuotaExceeded; those of a stopped Pod are checked when it starts. No
-// start of the Pod comes between the check and the change. Once they are stored, a
-// failure to apply them is only logged: the container then goes on with, and counts
-// with, those it has.
+// limitsTime bounds a change of limits, removals included, once the Pod is locked for it:
+// the start that it waited for can have taken longer.
+func limitsTime(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, reapRemoveTimeout)
+	ctx, done := withRemovalTime(ctx)
+	return ctx, func() { done(); cancel() }
+}
+
+// ChangePodLimits applies new limits to the Pod's container, if it runs, and then stores
+// them with save, which returns the Pod as stored. pod is the Pod as it is, with the new
+// limits. On an error nothing is stored, and the container goes on with what it had: if the
+// limits would take the Pod's owner over their quota (a model.ErrUserQuotaExceeded), or the
+// engine does not apply them. If save fails, the container gets its old limits back. Those
+// of a stopped Pod are stored as they are and checked when it starts. No start of the Pod
+// comes between the check and the end of the change.
 func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
 	ps := m.getPodState(podKey(pod))
-	lctx, cancel := context.WithTimeout(ctx, reapRemoveTimeout)
-	defer cancel()
-	lctx, unlock := ps.lock(lctx)
+	lctx, unlock := ps.lock(ctx)
 	defer unlock()
-	undo := func() {}
-	var reserved *podCaps
+	lctx, cancel := limitsTime(lctx)
+	defer cancel()
 	insp, err := m.inspectPodContainer(lctx, pod)
-	switch {
-	case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running):
-	case err != nil:
-		// It can run, with the limits it was last seen with.
-		m.runningMu.Lock()
-		u := m.runningPods[podKey(pod)]
-		m.runningMu.Unlock()
-		_, undo, err = m.reserveLimits(lctx, pod, u.podCaps)
-	default:
-		var caps podCaps
-		caps, undo, err = m.reserveLimits(lctx, pod, containerCaps(insp))
-		reserved = &caps
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running) {
+		updated, err := save(ctx)
+		if err != nil {
+			return updated, err
+		}
+		if err := m.applyPodLimitsLocked(lctx, ps, updated); err != nil {
+			log.Printf("ratchet [WARN] Pod %q: look at its container after a change of limits: %v", podKey(pod), err)
+		}
+		return updated, nil
 	}
-	if undo == nil {
+	if err != nil {
+		return model.Pod{}, limitsNotChanged(err)
+	}
+
+	caps, before, err := m.reserveLimits(lctx, pod, containerCaps(insp))
+	if err != nil {
 		return model.Pod{}, err
 	}
+	ps.containerID = insp.ID
+	has, runs, err := m.updateCapsLocked(lctx, ps, pod, insp, caps)
+	if err != nil {
+		m.recountLocked(lctx, before, insp.ID, err)
+		return model.Pod{}, limitsNotChanged(err)
+	}
+	// Its place in the quota is still the larger of old and new, so it can go back.
 	updated, err := save(ctx)
 	if err != nil {
-		undo()
+		if runs {
+			m.restoreCapsLocked(lctx, ps, before, insp)
+		}
 		return updated, err
 	}
+	ps.pod = updated
 	if m.limits(updated) != m.limits(pod) {
-		reserved = nil
+		return updated, m.applyPodLimitsLocked(lctx, ps, updated)
 	}
-	if err := m.applyPodLimitsLocked(lctx, ps, updated, reserved); err != nil {
-		log.Printf("ratchet [WARN] Pod %q: its new limits are stored but not applied: %v", podKey(pod), err)
+	if runs {
+		m.recordRunningPod(updated, insp.ID, has)
+		m.fireVMStatus(m.buildRunningStatusLocked(lctx, ps, updated, insp.ID, insp.Config.Image, true))
 	}
 	return updated, nil
 }
 
-// applyPodLimitsLocked is ApplyPodLimits. reserved are the caps that reserveLimits allowed
-// for the container, or nil if it was not asked yet. Caller must hold ps.mu.
-func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState, pod model.Pod, reserved *podCaps) error {
+// limitsNotChanged is the answer to a change of limits that the engine did not apply. The
+// engine's error is not wrapped: that it does not know a container says nothing of the Pod.
+func limitsNotChanged(err error) error {
+	return fmt.Errorf("the container engine did not apply the new limits, so they were not saved: try again, or stop the Pod first (%v)", err)
+}
+
+// restoreCapsLocked gives the container of insp the caps back that it had then, after pod's
+// new limits were not stored. Caller must hold ps.mu.
+func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queryTimeout)
+	defer cancel()
+	now, err := m.docker.InspectContainer(ctx, insp.ID)
+	if err == nil {
+		if upd, any := m.capsUpdate(ctx, now, containerCaps(insp)); any {
+			err = m.sendCapsUpdate(ctx, pod, insp.ID, upd)
+		}
+	}
+	if err != nil {
+		log.Printf("ratchet [WARN] Pod %q: put its old limits back: %v", podKey(pod), err)
+	}
+	m.recountLocked(ctx, pod, insp.ID, err)
+	m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true))
+}
+
+// recountLocked enters pod with the caps its container has after a change of them, which
+// ended with err. While that leaves open what the engine did, or will do, its place in the
+// quota stays as reserved. Caller must hold ps.mu.
+func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, cid string, err error) {
+	var answered *DockerError
+	if err == nil || errors.As(err, &answered) {
+		if insp, ierr := m.docker.InspectContainer(ctx, cid); ierr == nil && insp.State.Running {
+			m.recordRunningContainer(pod, insp)
+			return
+		}
+	}
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if u, ok := m.runningPods[podKey(pod)]; ok {
+		u.pod = pod
+		m.runningPods[podKey(pod)] = u
+	}
+}
+
+// applyPodLimitsLocked is ApplyPodLimits. Caller must hold ps.mu.
+func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState, pod model.Pod) error {
 	ps.pod = pod
 
 	insp, err := m.inspectPodContainer(ctx, pod)
@@ -5004,36 +5065,36 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 	}
 	ps.containerID = insp.ID
 
-	has := containerCaps(insp)
-	if reserved == nil {
-		caps, _, err := m.reserveLimits(ctx, pod, has)
-		if err != nil {
-			return err
-		}
-		reserved = &caps
+	caps, _, err := m.reserveLimits(ctx, pod, containerCaps(insp))
+	if err != nil {
+		return err
 	}
-	wantMem := podMemoryBytes(reserved.memoryMB)
-	wantNano := podNanoCPUs(reserved.cpus)
-	curMem := insp.HostConfig.Memory
-	curNano := insp.HostConfig.NanoCPUs
-
-	if wantMem == curMem && wantNano == curNano {
-		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false)
-		m.fireVMStatus(st)
-		return nil
+	has, runs, err := m.updateCapsLocked(ctx, ps, pod, insp, caps)
+	if err != nil {
+		m.recountLocked(ctx, pod, insp.ID, err)
+		return err
 	}
+	if runs {
+		m.recordRunningPod(pod, insp.ID, has)
+		m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, has != containerCaps(insp)))
+	}
+	return nil
+}
 
+// updateCapsLocked gives pod's running container the caps that reserveLimits allowed, and
+// returns those it then has. An idle one that cannot get them while it runs is removed, so
+// that it starts with them: runs is false then. Caller must hold ps.mu.
+func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect, caps podCaps) (has podCaps, runs bool, err error) {
+	has = containerCaps(insp)
+	if caps == has {
+		return has, true, nil
+	}
 	userProcs := 0
 	if top, terr := m.docker.ContainerTop(ctx, insp.ID); terr == nil {
 		userProcs = countUserProcs(top)
 	}
 	idle := ps.activeTurns == 0 && userProcs == 0
-
-	// Docker's `/containers/{id}/update` ignores 0 values (cannot remove an
-	// existing cgroup cap back to unlimited). If a cap was cleared to 0 while
-	// the container is idle, reap it now so the next boot starts uncapped.
-	clearedCap := (wantMem == 0 && curMem > 0) || (wantNano == 0 && curNano > 0)
-	if clearedCap && idle {
+	remove := func() error {
 		if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
 			return err
 		}
@@ -5044,50 +5105,55 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 		return nil
 	}
 
-	rt := m.RuntimeInfo(ctx)
-	upd := ContainerResourcesUpdate{}
-	if wantMem > 0 && wantMem != curMem {
-		upd.Memory = wantMem
-		upd.MemorySwap = rt.MemorySwapFor(wantMem)
+	// Docker's `/containers/{id}/update` ignores 0 values (cannot remove an
+	// existing cgroup cap back to unlimited). If a cap was cleared to 0 while
+	// the container is idle, reap it now so the next boot starts uncapped.
+	clearedCap := (caps.memoryMB == 0 && has.memoryMB > 0) || (caps.cpus == 0 && has.cpus > 0)
+	if clearedCap && idle {
+		return podCaps{}, false, remove()
 	}
-	var cpuUpd ContainerResourcesUpdate
-	if wantNano > 0 && wantNano != curNano {
-		cpuUpd = rt.CPUUpdateFor(wantNano)
-		upd.NanoCPUs = cpuUpd.NanoCPUs
-		upd.CPUPeriod = cpuUpd.CPUPeriod
-		upd.CPUQuota = cpuUpd.CPUQuota
-	}
-	if upd.Memory > 0 || upd.NanoCPUs > 0 || upd.CPUPeriod > 0 || upd.CPUQuota > 0 {
-		if uerr := m.docker.UpdateContainerResources(ctx, insp.ID, upd); uerr != nil {
+	if upd, any := m.capsUpdate(ctx, insp, caps); any {
+		if err := m.sendCapsUpdate(ctx, pod, insp.ID, upd); err != nil {
 			if idle {
-				if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
-					return err
-				}
-				m.removePodFirewallLocked(ctx, ps, pod)
-				ps.idleSince = nil
-				resetStatsLocked(ps)
-				m.fireVMStatus(m.reapedStatus(pod))
-				return nil
+				return podCaps{}, false, remove()
 			}
-			return uerr
-		}
-		// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
-		// too, so a bot cannot use the FUSE server to get around its own.
-		if pod.Encrypted && (cpuUpd.NanoCPUs > 0 || cpuUpd.CPUQuota > 0) {
-			_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), cpuUpd)
+			return has, true, err
 		}
 	}
 	// It has the new limits now, except that a cleared one stays until it stops.
-	if wantNano > 0 {
-		has.cpus = reserved.cpus
+	if caps.cpus > 0 {
+		has.cpus = caps.cpus
 	}
-	if wantMem > 0 {
-		has.memoryMB = reserved.memoryMB
+	if caps.memoryMB > 0 {
+		has.memoryMB = caps.memoryMB
 	}
-	m.recordRunningPod(pod, insp.ID, has)
+	return has, true, nil
+}
 
-	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
-	m.fireVMStatus(st)
+// capsUpdate returns the update that gives the container of insp these caps, and whether
+// there is anything in it.
+func (m *SandboxManager) capsUpdate(ctx context.Context, insp *ContainerInspect, caps podCaps) (upd ContainerResourcesUpdate, any bool) {
+	rt := m.RuntimeInfo(ctx)
+	if mem := podMemoryBytes(caps.memoryMB); mem > 0 && mem != insp.HostConfig.Memory {
+		upd.Memory = mem
+		upd.MemorySwap = rt.MemorySwapFor(mem)
+	}
+	if nano := podNanoCPUs(caps.cpus); nano > 0 && nano != insp.HostConfig.NanoCPUs {
+		cpus := rt.CPUUpdateFor(nano)
+		upd.NanoCPUs, upd.CPUPeriod, upd.CPUQuota = cpus.NanoCPUs, cpus.CPUPeriod, cpus.CPUQuota
+	}
+	return upd, upd != ContainerResourcesUpdate{}
+}
+
+func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid string, upd ContainerResourcesUpdate) error {
+	if err := m.docker.UpdateContainerResources(ctx, cid, upd); err != nil {
+		return err
+	}
+	// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
+	// too, so a bot cannot use the FUSE server to get around its own.
+	if pod.Encrypted && (upd.NanoCPUs > 0 || upd.CPUQuota > 0) {
+		_ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs, CPUPeriod: upd.CPUPeriod, CPUQuota: upd.CPUQuota})
+	}
 	return nil
 }
 

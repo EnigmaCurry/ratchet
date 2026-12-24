@@ -708,11 +708,11 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 // smaller. A limit that is cleared becomes, if there is a quota, a cap of cur and what is
 // left; one that was not there before leaves the cap as it is, so it does not grow by
 // itself. Neither is above the operator's maximum. The place taken is the larger of old and new until the caller records what the
-// container then has; undo is for a change that is not made. Caller must hold the Pod's
-// ps.mu.
-func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur podCaps) (caps podCaps, undo func(), err error) {
+// container then has. before is the Pod as it was counted, for a change that is not made.
+// Caller must hold the Pod's ps.mu.
+func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur podCaps) (caps podCaps, before model.Pod, err error) {
 	if err := m.checkLimits(pod); err != nil {
-		return podCaps{}, nil, err
+		return podCaps{}, pod, err
 	}
 	owner, selfKey := quotaOwner(pod), podKey(pod)
 	want := m.limits(pod)
@@ -733,13 +733,13 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	if owner != "" {
 		if takesMore(cpus) || takesMore(mem) || (!known && (want.cpus <= 0 || want.memoryMB <= 0)) {
 			if q, err = m.quotaToCheck(ctx, owner, selfKey); err != nil {
-				return podCaps{}, nil, err
+				return podCaps{}, pod, err
 			}
 			cpus, mem, _ = changes() // the count can have found the Pod
 			engineCPUs = m.engineCPUs(ctx)
 		} else if cpus == capKeep || mem == capKeep {
 			if q, err = m.effectiveUserQuota(ctx, owner); err != nil {
-				return podCaps{}, nil, err
+				return podCaps{}, pod, err
 			}
 		}
 	}
@@ -770,22 +770,14 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	most := m.effectiveCaps(pod)
 	caps = podCaps{cpus: capAt(caps.cpus, most.cpus), memoryMB: capAt(caps.memoryMB, most.memoryMB)}
 	if err != nil {
-		return podCaps{}, nil, fmt.Errorf("%w; this Pod is running, so its limits were not raised: stop another Pod, or lower its limits, first", err)
+		return podCaps{}, pod, fmt.Errorf("%w; this Pod is running, so its limits were not raised: stop another Pod, or lower its limits, first", err)
 	}
-	old, had := m.runningPods[selfKey]
-	place := podCaps{cpus: largerCap(cur.cpus, caps.cpus), memoryMB: largerCap(cur.memoryMB, caps.memoryMB)}
-	m.setRunningPodLocked(pod, false, place)
-	return caps, func() {
-		m.runningMu.Lock()
-		defer m.runningMu.Unlock()
-		if u, ok := m.runningPods[selfKey]; ok {
-			u.podCaps = cur
-			if had {
-				u.pod = old.pod
-			}
-			m.runningPods[selfKey] = u
-		}
-	}, nil
+	before = pod
+	if u, ok := m.runningPods[selfKey]; ok {
+		before = u.pod
+	}
+	m.setRunningPodLocked(pod, false, podCaps{cpus: largerCap(cur.cpus, caps.cpus), memoryMB: largerCap(cur.memoryMB, caps.memoryMB)})
+	return caps, before, nil
 }
 
 // largerCap is the larger of two caps, of which 0, no cap, is the largest.

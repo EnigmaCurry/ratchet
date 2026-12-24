@@ -1,0 +1,120 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// TestLimitsChangedDuringALongStart: a change that waits for a start for longer than it may
+// take itself is applied, and only then answered.
+func TestLimitsChangedDuringALongStart(t *testing.T) {
+	shortWaits(t)
+	for name, l := range map[string]struct {
+		cpus, wantCPUs float64
+		memMB, wantMem int64
+	}{
+		"lowered": {0.5, 0.5, 256, 256},
+		"raised":  {2, 2, 1024, 1024},
+		"cleared": {0, 2, 0, 1024},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newLimitsBench(t)
+			making, goOn := make(chan struct{}), make(chan struct{})
+			b.f.createHook = func(name string) int {
+				if name == PodContainerName(b.a) {
+					close(making)
+					<-goOn
+				}
+				return 0
+			}
+			started, changed := make(chan error, 1), make(chan error, 1)
+			go func() { started <- b.m.EnsurePodResources(context.Background(), b.a) }()
+			<-making
+			go func() {
+				_, err := b.change(b.a, l.cpus, l.memMB)
+				changed <- err
+			}()
+			select {
+			case err := <-changed:
+				t.Errorf("answered during the start: %v", err)
+			case <-time.After(reapRemoveTimeout + 100*time.Millisecond): // the time that must not count
+			}
+			close(goOn)
+			if err := <-started; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-changed; err != nil {
+				t.Error(err)
+			}
+			b.has("after the start", withLimits(b.a, l.cpus, l.memMB), l.wantCPUs, l.wantMem)
+		})
+	}
+}
+
+// TestLimitsAreStoredOnlyIfApplied: and applied only if they can be stored.
+func TestLimitsAreStoredOnlyIfApplied(t *testing.T) {
+	ctx := context.Background()
+	broken := errors.New("the disk is full")
+	t.Run("not stored", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		for _, l := range []podCaps{{2, 1024}, {0.5, 256}, {0, 0}, {2, 256}} {
+			next := withLimits(b.a, l.cpus, l.memoryMB)
+			if _, err := b.m.ChangePodLimits(ctx, next, func(context.Context) (model.Pod, error) {
+				// What it gives up is not free yet.
+				if err := b.m.EnsurePodResources(ctx, withLimits(b.b, 1.5, 512)); !errors.Is(err, model.ErrUserQuotaExceeded) {
+					t.Errorf("%v: another Pod took its place: %v", l, err)
+				}
+				return model.Pod{}, broken
+			}); !errors.Is(err, broken) {
+				t.Error(err)
+			}
+			b.has("put back", b.a, 1, 512)
+			if u, _ := b.counted(b.a); u.pod.CPULimit != 1 || containerOf(b.m, b.a) == "" {
+				t.Errorf("%v: counted as %+v", l, u.pod)
+			}
+		}
+		b.start(b.b)
+	})
+	t.Run("the client leaves", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		client, leave := context.WithCancel(ctx)
+		if _, err := b.m.ChangePodLimits(client, withLimits(b.a, 2, 1024), func(ctx context.Context) (model.Pod, error) {
+			leave()
+			return model.Pod{}, ctx.Err()
+		}); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+		b.has("put back", b.a, 1, 512)
+	})
+	t.Run("the engine hangs", func(t *testing.T) {
+		shortWaits(t)
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		hangingEngine(t, b.m, b.f, func(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/update") }).Store(true)
+		if stored, err := b.change(b.a, 2, 512); err == nil || stored {
+			t.Errorf("%v, stored %v", err, stored)
+		}
+		b.counts("it can still do it", b.a, 2, 512)
+		b.start(b.a)
+		b.counts("used again", b.a, 1, 512)
+	})
+	t.Run("others than asked for", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		stored := withLimits(b.a, 0.5, 256)
+		if _, err := b.m.ChangePodLimits(ctx, withLimits(b.a, 1.5, 768), func(context.Context) (model.Pod, error) { return stored, nil }); err != nil {
+			t.Error(err)
+		}
+		b.has("as stored", stored, 0.5, 256)
+	})
+}
