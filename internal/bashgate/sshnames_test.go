@@ -271,7 +271,7 @@ func TestSSHVariables(t *testing.T) {
 			}
 		}
 	}
-	for _, cmd := range []string{"wrap -setenv=PORT=1 git fetch", "wrap --set-env=PORT=1 git fetch", "wrap -EPORT=1 git fetch", "wrap -E PORT=1 git fetch", "wrap -xePORT=1 git fetch", "wrap --env=A=1,PORT=1 git fetch", "wrap A=1,PORT=1", "cmake -D PORT:STRING=1 .", "cmake -DPORT:STRING=1 .", "wrap PORT=1=2", "wrap A=PORT=1"} {
+	for _, cmd := range []string{"wrap -setenv=PORT=1 git fetch", "wrap --set-env=PORT=1 git fetch", "wrap -EPORT=1 git fetch", "wrap -E PORT=1 git fetch", "wrap -xePORT=1 git fetch", "wrap --env=A=1,PORT=1 git fetch", "wrap A=1,PORT=1", "cmake -D PORT:STRING=1 .", "cmake -DPORT:STRING=1 .", "wrap PORT=1=2", "wrap A=PORT=1", "x ' PORT=1'", "x +PORT=1", "x -PORT=1", "x '\tPORT=1'", "x --env=' PORT=1'", "x 'A=1, PORT=1'", "just --s PORT 1 a", "just --se PORT 1 a", "just --set PORT 1 a", "just --set=PORT 1 a", "just --s=PORT 1 a", "just a --set PORT 1"} {
 		if d := judgeAllowed(t, cmd, map[string]string{sshVariable: `ssh -p "$PORT"`}, nil); d.Action != ActionAsk {
 			t.Errorf("%q runs", cmd)
 		}
@@ -309,7 +309,7 @@ func TestSSHVariables(t *testing.T) {
 			t.Errorf("%q runs", cmd)
 		}
 	}
-	for _, cmd := range []string{"PORTS=1 git fetch", "echo $PORT", "echo PORT=1", "grep PORT= a", "make PORTS=1", "make A=\"$X\"", "for x in 1 2; do git fetch; done", "A=1 make B=2", "make a", "cd sub && git fetch", "git config --get PORT"} {
+	for _, cmd := range []string{"PORTS=1 git fetch", "echo $PORT", "echo PORT=1", "grep PORT= a", "make PORTS=1", "make A=\"$X\"", "for x in 1 2; do git fetch; done", "A=1 make B=2", "make a", "cd sub && git fetch", "git config --get PORT", "just --show PORT", "just -s PORT", "just -- PORT"} {
 		if d := judge(cmd, env, nil); d.Action != judge(cmd, nil, nil).Action {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
 		}

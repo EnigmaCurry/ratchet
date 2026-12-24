@@ -125,10 +125,11 @@ var (
 
 // variablesInWord finds every NAME of NAME=VALUE at the start of a word, behind a = or a
 // comma (--env=A=1,NAME=1) and behind an option's letters (-DNAME=1, -xeNAME=1, where the
-// letters could be part of the name). cmake writes NAME:TYPE=VALUE.
+// letters could be part of the name). cmake writes NAME:TYPE=VALUE. A program can also take
+// spaces or a + in front, or the dash itself.
 func variablesInWord(w string) (names []string) {
 	add := func(s string) {
-		if m := variableName.FindStringSubmatch(s); m != nil {
+		if m := variableName.FindStringSubmatch(strings.TrimLeft(s, " \t\n+")); m != nil {
 			names = append(names, m[1])
 		}
 	}
@@ -142,7 +143,7 @@ func variablesInWord(w string) (names []string) {
 		case first && strings.HasPrefix(piece, "--"):
 			add(piece[2:])
 		case first && optionStart.MatchString(piece):
-			for i := 2; i < len(piece); i++ {
+			for i := 1; i < len(piece); i++ {
 				add(piece[i:])
 			}
 		default:
@@ -210,8 +211,10 @@ func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
 		}
 		if makes && !isFixedWord(w) && !cannotBeOption(w) {
 			p.failOpaque(say("runs %s with a word that is not fixed (%s) and could set a variable that "+sshVariable+" in the Env of the Pod or the bot reads", progText(prog), word(w.text)))
-		} else if prog == "just" && words[i].text == "--set" { // just --set PORT 1
+		} else if set, _, _ := strings.Cut(words[i].text, "="); prog == "just" && len(set) > 2 && strings.HasPrefix("--set", set) { // just --set PORT 1, --s PORT 1
 			p.checkSteersSSH(w.text)
+		} else if set, name, _ := strings.Cut(w.text, "="); prog == "just" && len(set) > 2 && strings.HasPrefix("--set", set) { // --set=PORT 1
+			p.checkSteersSSH(name)
 		}
 	}
 }
