@@ -114,6 +114,7 @@ type gatePaths struct {
 	anyFile     bool     // the owner's Env names a file that cannot be told, so every write asks
 	sshReads    []string // variables that an owner's GIT_SSH_COMMAND reads
 	sshReadsAny bool
+	sshReadsOld bool // OLDPWD, which cd sets
 	vars        map[string]string
 }
 

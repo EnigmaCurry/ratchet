@@ -187,7 +187,8 @@ func (p *astExtractor) inspectCommand(words []parsedWord, hasPipeOrStdin, hasDyn
 	// 3. Allowed builtins with Safe Subset (f) guards.
 	switch prog {
 	case "cd":
-		if p.checkSteersSSH("OLDPWD"); p.opaque {
+		if p.paths().sshReadsOld {
+			p.failOpaque(say(setsReadVariable, word("OLDPWD")))
 			return
 		}
 		p.noteCd(words)

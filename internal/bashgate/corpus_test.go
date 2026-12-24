@@ -40,3 +40,28 @@ func TestCommandCorpus(t *testing.T) {
 	}
 	t.Logf("%d run, %d ask", run, ask)
 }
+
+// TestCorpusWithHomeInSSHCommand: a GIT_SSH_COMMAND that is fixed text, or has only $HOME,
+// $PWD and ~, changes nothing for any of these commands, and there is no note.
+func TestCorpusWithHomeInSSHCommand(t *testing.T) {
+	for _, v := range []string{"ssh -i /k/id", "ssh -i ~/.ssh/id", "ssh -i $HOME/.ssh/id", `ssh -F "${HOME}/c" -o "UserKnownHostsFile=$HOME/kh $PWD/kh"`, "ssh -F $PWD/keys/cfg", "sh -c 'ssh -i $HOME/.ssh/id \"$@\"'"} {
+		env := map[string]string{sshVariable: v, "HOME": "/workspace/home"}
+		if note := SSHWriteNote(env); note != "" {
+			t.Errorf("%q: %s", v, note)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(commandCorpus), "\n") {
+			_, cmd, ok := strings.Cut(line, "\t")
+			if !ok || strings.HasPrefix(line, "#") {
+				continue
+			}
+			for _, judge := range []func(map[string]string) Decision{
+				func(env map[string]string) Decision { return judgeIn(t, cmd, "", env, nil) },
+				func(env map[string]string) Decision { return judgeAllowed(t, cmd, env, nil) },
+			} {
+				if with, without := judge(env), judge(map[string]string{"HOME": "/workspace/home"}); with.Action != without.Action || with.Reason != without.Reason {
+					t.Errorf("%q with %q: %s %s, without: %s %s", cmd, v, with.Action, with.Reason, without.Action, without.Reason)
+				}
+			}
+		}
+	}
+}

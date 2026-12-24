@@ -253,7 +253,7 @@ var steeringCommands = []string{
 	"PORT=1 git fetch", "PORT=1; git fetch", "export PORT=1", "PORT=$X git fetch", "PORT+=1 git fetch", "PORT= git fetch", "PORT=(1 2)", "PORT[0]=1", "declare PORT=1", "typeset PORT=1", "local PORT=1", "readonly PORT=1", "export PORT", `export "PORT=1"`, `export $X`, "declare -x PORT",
 	"env PORT=1 git fetch", "env -u PORT git fetch", "env -i git fetch", "unset PORT", "read PORT < a", "read -r A PORT", "printf -v PORT 1", "mapfile PORT < a", "readarray -t PORT < a", "getopts a PORT", "for PORT in 1 2; do git fetch; done", "select PORT in 1 2; do git fetch; done",
 	"let PORT=1", "((PORT=1))", "echo $((PORT=1))", "echo ${PORT:=1}", "echo ${PORT=1}", ". ./f", "source f", "eval PORT=1", "bash -c 'PORT=1 git fetch'", "sh -c \"PORT=1 git fetch\"", "PORT=1 bash -c 'git fetch'", "bash <<E\nPORT=1 git fetch\nE", "echo 'PORT=1 git fetch' | sh",
-	"make PORT=1", "make -j2 PORT=1", "make PORT:=1", "make PORT+=1", "make $X", "make -j$X", "just PORT=1 a", "nice make PORT=1", "timeout 5 make PORT=1", "xargs make PORT=1", "systemd-run -E PORT=1 git fetch", "systemd-run --setenv=PORT=1 git fetch", "sudo PORT=1 git fetch", "find . -exec make PORT=1 \\;",
+	"make PORT=1", "make -j2 PORT=1", "make PORT:=1", "make PORT+=1", "make $X", "make -j$X", "just PORT=1 a", "nice make PORT=1", "timeout 5 make PORT=1", "xargs make PORT=1", "systemd-run -E PORT=1 git fetch", "systemd-run --setenv=PORT=1 git fetch", "systemd-run -setenv=PORT=1 git fetch", "just --set PORT 1 a", "sudo PORT=1 git fetch", "find . -exec make PORT=1 \\;",
 	"(PORT=1; git fetch)", "{ PORT=1; git fetch; }", "f() { PORT=1; }", "if true; then PORT=1; fi", "echo $(PORT=1 git fetch)", "true && PORT=1 git fetch", "while PORT=1 git fetch; do :; done", "coproc PORT { cat; }", "exec {PORT}> a", "time PORT=1 git fetch", "! PORT=1 git fetch", "P\\\nORT=1 git fetch", "A=1 PORT=2 git fetch",
 }
 
@@ -265,7 +265,10 @@ func TestSSHVariables(t *testing.T) {
 	}
 	judge := func(cmd string, pod, bot map[string]string) Decision { return judgeAllowed(t, cmd, pod, bot) }
 	for _, v := range []string{"ssh -p $PORT", `ssh -p "$PORT"`, "ssh -p ${PORT:-22}", `ssh -o "Port=${PORT}"`, "PORT2=1 ssh -p \\\n$PORT", "sh -c 'ssh -p \"$PORT\"'", nested(`ssh -p "$PORT"`, 6), nested(`ssh -p "$PORT"`, 10), "ssh -p ${!X}", "ssh -p $((PORT))", "ssh -p $[PORT]", "ssh -p ${A:PORT:1}",
-		"ssh -p $(printenv PORT)", `eval 'ssh -p "$''PORT"'`, nested(`eval 'ssh -p "$''PORT"'`, 9), `sh -c "ssh -p '$'PORT"`, `bash -c $'ssh -p "\\x24PORT"'`, `ssh -o 'IdentityFile=${PORT}'`, "[[ PORT -eq 1 ]] && ssh", "A=$PORT ssh"} {
+		"ssh -p $(printenv PORT)", `eval 'ssh -p "$''PORT"'`, nested(`eval 'ssh -p "$''PORT"'`, 9), `sh -c "ssh -p '$'PORT"`, `bash -c $'ssh -p "\\x24PORT"'`, `ssh -o 'IdentityFile=${PORT}'`, "[[ PORT -eq 1 ]] && ssh", "A=$PORT ssh",
+		// another program that reads the environment
+		`ssh -p "$(perl -e 'print $ENV{PORT}')"`, `ssh -p "$(awk 'BEGIN{print ENVIRON["PORT"]}')"`, `ssh -p "$(python3 -c 'import os; print(os.environ["PORT"])')"`, `ssh -p "$(node -p process.env.PORT)"`, `ssh -p "$(jq -n 'env.PORT')"`, `ssh -p "$(env | sed -n s/^P...=//p)"`,
+		"ssh -p \"`./port`\"", `ssh -p "$(./port)"`, `sh -c "$(printf 'ssh -p \044PO''RT')"`, nested(`ssh -p "$(./port)"`, 3), `sh -c 'ssh -p "$''(./port)"'`, `perl -e 'exec "ssh", "-p", $ENV{PORT}, @ARGV'`, `python3 -c 'import os; os.execlp("ssh", "ssh", "-p", os.getenv("PORT"))'`} {
 		env := map[string]string{sshVariable: v}
 		for _, cmd := range steeringCommands {
 			for _, d := range []Decision{judge(cmd, env, nil), judge(cmd, nil, env)} {
@@ -280,13 +283,43 @@ func TestSSHVariables(t *testing.T) {
 	}
 	// Others are not touched.
 	env := map[string]string{sshVariable: `ssh -p "$PORT" -i ~/k`}
-	for _, cmd := range []string{"PORTS=1 git fetch", "echo $PORT", "echo PORT=1", "grep PORT= a", "for x in 1 2; do git fetch; done", "A=1 make B=2", "make a", "cd sub && git fetch", "git config --get PORT"} {
+	for _, cmd := range []string{"PORTS=1 git fetch", "echo $PORT", "echo PORT=1", "grep PORT= a", "make PORTS=1", "for x in 1 2; do git fetch; done", "A=1 make B=2", "make a", "cd sub && git fetch", "git config --get PORT"} {
 		if d := judge(cmd, env, nil); d.Action != judge(cmd, nil, nil).Action {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
 		}
 	}
 	if note, want := SSHWriteNote(env), "In Rules mode, a command that sets PORT asks, because GIT_SSH_COMMAND reads it."; note != want {
 		t.Errorf("the note is %q", note)
+	}
+	// A name in two parts, deeper than the gate reads.
+	split := `eval "ssh -p \$PO""RT"`
+	for range 9 {
+		split = "sh -c '" + strings.ReplaceAll(split, "'", `'\\''`) + "'"
+	}
+	if d := judge("PORT=1 git fetch", map[string]string{sshVariable: split}, nil); d.Action != ActionAsk {
+		t.Error("PORT=1 runs with a name in two parts, deep in quotes")
+	}
+	// With $(...) any variable counts, but not every word with a = in it.
+	env = map[string]string{sshVariable: `ssh -p "$(./port)"`}
+	for _, cmd := range []string{"ls --color=never", "go test -run=X ./...", "cmake -DA=1 .", "npm test A=1", "cd a && git status", "make -j4", "git log --format=%h", "docker ps --filter name=a"} {
+		if with, without := judge(cmd, env, nil), judge(cmd, nil, nil); with.Reason != without.Reason {
+			t.Errorf("%q asks: %s", cmd, with.Reason)
+		}
+	}
+	for v, want := range map[string]string{
+		`ssh -p "$(./port)"`:                       "To change that, write what it gives into the value.",
+		"ssh -p `./port`":                          "runs a command in $(…) or backquotes",
+		`ssh -o ProxyCommand="ssh -l $USER j"`:     "double quotes do not help",
+		`sh -c "ssh -p \"$PORT\""`:                 "double quotes do not help",
+		`ssh -p $PORT`:                             "put double quotes around other variables",
+		`ssh -p "$OLDPWD"`:                         "a command that sets OLDPWD, as every cd does, asks",
+		`ssh -p "$(env | tail -1)"`:                "a command that sets any variable, as every cd does, asks",
+		`ssh -F "$HOME/cfg" -l "$USER" -p "$PORT"`: "In Rules mode, a command that sets PORT or USER asks, because",
+		`ssh -o "SetEnv=A=$PATH"`:                  "a command that sets PATH asks",
+	} {
+		if note := SSHWriteNote(map[string]string{sshVariable: v}); !strings.Contains(note, want) || strings.Contains(note, "HOME asks") || strings.Contains(note, "make and scripts are not") {
+			t.Errorf("%q: %s", v, note)
+		}
 	}
 	// HOME, PWD and OLDPWD: setting them asks in every Pod. A cd changes what $PWD/cfg is,
 	// and a relative name counts in every folder.
@@ -331,7 +364,7 @@ func TestSSHVariablesInShells(t *testing.T) {
 	var runs []run
 	for range n {
 		read := func() string {
-			return pick("$PORT", "${PORT}", `"$PORT"`, `"${PORT}"`, "${PORT:-7}", `"${PORT#2}"`, "$((PORT))", "$(echo $PORT)", "`echo $PORT`", "$USR", `"$USR"`, `a"$USR"b`, "22", "$HOME", "'$PORT'", `\$PORT`)
+			return pick("$PORT", "${PORT}", `"$PORT"`, `"${PORT}"`, "${PORT:-7}", `"${PORT#2}"`, "$((PORT))", "$(echo $PORT)", "`echo $PORT`", `"$(perl -e 'print $ENV{PORT}')"`, `"$(awk 'BEGIN{print ENVIRON["USR"]}')"`, `"$(env | sed -n s/^P..T=//p)"`, "$USR", `"$USR"`, `a"$USR"b`, "22", "$HOME", "'$PORT'", `\$PORT`)
 		}
 		v := pick("", "", "exec ", "A=$PORT ", "PORT=22; ", `P="$PORT"; `) + "ssh -p " + read() + pick("", " -l "+read(), ` -o "User=$USR"`, " -o Port="+read())
 		for range r.Intn(3) {
@@ -388,5 +421,50 @@ func TestSSHVariablesInShells(t *testing.T) {
 	t.Logf("%d commands, %d of them changed the words of ssh", len(runs), changed)
 	if changed < n/10 {
 		t.Errorf("only %d commands changed something", changed)
+	}
+}
+
+// TestSSHNoteAndGateAgree: there is a note for a value exactly when the gate judges some
+// command in another way because of it.
+func TestSSHNoteAndGateAgree(t *testing.T) {
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	parts := []string{"ssh ", "ssh ", "-F ", "-i ", "-p ", "-l ", "-o ", "IdentityFile=", "ProxyCommand=", "cfg", "22", "'", "\"", "\"", "\\", "\\\n", "$HOME/", "$HOME", "~/", "$PWD/", "$PWD", "$OLDPWD", "\"$OLDPWD\"", "$PORT", "\"$PORT\"", "\"$PORT\"", "${P:-2}", "\"${!P}\"", "%h", "*", " ", " ", " ", "sh -c ", ";", "$'", "HOME=/x ", "A=", "$(", ")", "`", "\"$PATH\"", "\"$SSH_AUTH_SOCK\"", "$1", "\"$@\"", "\"$_\"", "env ", "ENV", "/k"}
+	values := append(append([]string{"ssh -p \"$OLDPWD\"", "ssh -p \"$HOME\"", "ssh -p \"$PATH\"", nested("ssh -v", 9), nested("ssh -p \"$PORT\"", 9)}, untoldSSHValues...), toldSSHValues...)
+	n := 6000
+	if testing.Short() || raceDetector {
+		n = 1500
+	}
+	for range n {
+		v := "ssh "
+		for range 1 + r.Intn(8) {
+			v += parts[r.Intn(len(parts))]
+		}
+		values = append(values, v)
+	}
+	notes := 0
+	for _, v := range values {
+		cmds := []string{"echo x > zzz", "cd a", "ZZZ=1 git fetch", "make ZZZ=1", "HOME=/x git fetch", "make HOME=/x", "make PWD=/x"}
+		for _, name := range identifier.FindAllString(v, -1) {
+			if name != "HOME" && name != "PWD" {
+				cmds = append(cmds, name+"=1 git fetch", "make "+name+"=1")
+			}
+		}
+		note, asks := SSHWriteNote(map[string]string{sshVariable: v}), ""
+		for _, cmd := range cmds {
+			if judgeAllowed(t, cmd, map[string]string{sshVariable: v}, nil).Action != judgeAllowed(t, cmd, nil, nil).Action {
+				asks = cmd
+				break
+			}
+		}
+		if (note != "") != (asks != "") {
+			t.Errorf("%q: the note is %q, and what asks because of it is %q", v, note, asks)
+		}
+		if note != "" {
+			notes++
+		}
+	}
+	t.Logf("%d values, %d with a note", len(values), notes)
+	if notes < 100 || len(values)-notes < 100 {
+		t.Error("the values do not reach both cases")
 	}
 }
