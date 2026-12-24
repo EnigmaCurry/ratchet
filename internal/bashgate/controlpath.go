@@ -105,14 +105,16 @@ var gitHookNames = map[string]bool{
 
 // gatePaths are the folders of the Pod whose command is judged.
 type gatePaths struct {
-	home     string
-	dirs     []string // on PATH, absolute and clean
-	relative []string // PATH entries that count from the current folder, "." included
-	below    []string // PATH folders below a home folder, without it
-	settings []string // folders whose files decide what programs run
-	owner    []ownerPlace
-	anyFile  bool // the owner's Env names a file that cannot be told, so every write asks
-	vars     map[string]string
+	home        string
+	dirs        []string // on PATH, absolute and clean
+	relative    []string // PATH entries that count from the current folder, "." included
+	below       []string // PATH folders below a home folder, without it
+	settings    []string // folders whose files decide what programs run
+	owner       []ownerPlace
+	anyFile     bool     // the owner's Env names a file that cannot be told, so every write asks
+	sshReads    []string // variables that an owner's GIT_SSH_COMMAND reads
+	sshReadsAny bool
+	vars        map[string]string
 }
 
 var defaultPaths = newGatePaths(model.PodPathsFor(nil, nil))

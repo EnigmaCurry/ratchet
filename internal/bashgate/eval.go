@@ -878,6 +878,9 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 		p.failOpaque(say("loop variable %s modifies an execution-affecting environment variable", word(loop.Name.Value)))
 		return
 	}
+	if p.checkSteersSSH(loop.Name.Value); p.opaque {
+		return
+	}
 	open := false
 	for _, item := range loop.Items {
 		w := p.extractWord(item, wordPosArg)
@@ -1112,6 +1115,9 @@ func (p *astExtractor) checkAssign(a *syntax.Assign, allowNaked bool) (parsedWor
 		p.failOpaque(say("sets execution-affecting environment variable %s", word(varName)))
 		return parsedWord{}, false
 	}
+	if p.checkSteersSSH(varName); p.opaque {
+		return parsedWord{}, false
+	}
 	if a.Naked {
 		return staticWord(varName), true
 	}
@@ -1223,6 +1229,9 @@ func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr, hasPipeOrStdin, hasDyn
 		words = append(words, w)
 	}
 
+	if p.checkVariablesInWords(words); p.opaque {
+		return
+	}
 	p.shape = shape
 	p.inspectCommand(words, hasPipeOrStdin, hasDynHdoc)
 }

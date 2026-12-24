@@ -3,6 +3,7 @@ package bashgate
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -13,28 +14,141 @@ import (
 // ssh -i ~/.ssh/id_%h, ssh -F "$CONF" and ssh -F conf* name a file that depends on the
 // remote, on another variable or on what is in a folder. namesInSSH cannot return such a
 // name, so while the owner's Env has one, every write asks (the user's decision, backlog
-// #211). The settings page shows the text of SSHWriteNote.
+// #211). ssh -p $PORT is no better: with PORT='22 -oProxyCommand=./x' it has one option more,
+// so a variable without quotes counts too. And a command that sets a variable which the
+// value reads asks, quoted or not. The settings page shows the text of SSHWriteNote.
 // ---------------------------------------------------------------------------
 
 const sshVariable = "GIT_SSH_COMMAND"
 
 // sshDepth is how many commands in quotes in one another are read, sh -c 'sh -c "…"'. A
 // quote with a backslash takes twice as many of them in each, so nobody writes more.
-const sshDepth = 16
+const sshDepth = 8
 
-var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable or a token, so any file could be the one that ssh reads; its owner can write the path out there")
+const setsReadVariable = "sets %s, which " + sshVariable + " in the Env of the Pod or the bot reads, so ssh could be given other options or another file"
 
-// SSHWriteNote says why every write of a file asks in rules mode, for the settings page of
-// a Pod or a bot with this Env, or "". The gate asks exactly while there is a note.
+var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable or a token, or can be given more options by a variable without quotes, so any file could be the one that ssh reads; its owner can change that there")
+
+// sshCommand is what the gate knows of an owner's GIT_SSH_COMMAND.
+type sshCommand struct {
+	untold   string // a word that names a file which cannot be told or that can become more options, or ""
+	readsAny bool   // it can read any variable
+	reads    []string
+	// It sets HOME or PWD itself, so $HOME/a is no known file.
+	setsHome, setsPWD bool
+}
+
+func readSSHCommand(value string) *sshCommand {
+	c := &sshCommand{}
+	c.collect(value, sshDepth)
+	slices.Sort(c.reads)
+	c.reads = slices.Compact(c.reads)
+	c.untold = c.untoldIn(value, sshDepth)
+	return c
+}
+
+var (
+	sshRead     = regexp.MustCompile(`\$\{?#?([A-Za-z_][A-Za-z0-9_]*)`)
+	sshReadsAny = regexp.MustCompile(`\$\{!|\$'[^']*\\`)                                                                  // ${!X}, and $'\x24X' for the next shell
+	sshBareRead = regexp.MustCompile(`\(\(|\$\[|\$\{[^}]*(?:\[|:[^-=?+])|\[\[|\b(?:let|eval|printenv|declare|typeset)\b`) // these read a name without a $
+	sshSets     = regexp.MustCompile(`(?:^|[^$A-Za-z0-9_{])(HOME|PWD)(?:[^A-Za-z0-9_]|$)`)
+	identifier  = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+)
+
+// collect finds the names of the variables, in every shell that reads a part of s.
+func (c *sshCommand) collect(s string, depth int) {
+	for _, m := range sshRead.FindAllStringSubmatch(s, -1) {
+		c.reads = append(c.reads, m[1])
+	}
+	c.readsAny = c.readsAny || sshReadsAny.MatchString(s)
+	if sshBareRead.MatchString(s) {
+		c.reads = append(c.reads, identifier.FindAllString(s, -1)...)
+	}
+	for _, m := range sshSets.FindAllStringSubmatch(s, -1) {
+		c.setsHome, c.setsPWD = c.setsHome || m[1] == "HOME", c.setsPWD || m[1] == "PWD"
+	}
+	for _, w := range shellWords(s) {
+		if w != s && strings.ContainsAny(w, "$ \t\n") {
+			if depth <= 1 {
+				c.readsAny = true
+				return
+			}
+			c.collect(w, depth-1)
+		}
+	}
+}
+
+// addSSHCommand is for the value of the Pod and for the one of the bot.
+func (g *gatePaths) addSSHCommand(value string) {
+	if value == "" {
+		return
+	}
+	c := readSSHCommand(value)
+	g.anyFile = g.anyFile || c.untold != ""
+	g.sshReadsAny = g.sshReadsAny || c.readsAny
+	g.sshReads = append(g.sshReads, c.reads...)
+}
+
+// steersSSH reports whether an owner's GIT_SSH_COMMAND reads the variable, so that a
+// command which sets it chooses the options of ssh: PORT='22 -oProxyCommand=./x' git fetch.
+func (g *gatePaths) steersSSH(name string) bool {
+	return g.sshReadsAny || slices.Contains(g.sshReads, name)
+}
+
+func (p *astExtractor) checkSteersSSH(name string) {
+	if p.paths().steersSSH(name) {
+		p.failOpaque(say(setsReadVariable, word(name)))
+	}
+}
+
+// variableInWord finds the NAME of NAME=VALUE at the start of a word or of an option's value.
+var variableInWord = regexp.MustCompile(`^(?:-[A-Za-z]|--?[A-Za-z][A-Za-z0-9-]*=)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*[:?+!]*=`)
+
+// checkVariablesInWords: make, just, systemd-run -E and others hand NAME=VALUE among their
+// words on to what they run. What only prints or finds its words does not.
+func (p *astExtractor) checkVariablesInWords(words []parsedWord) {
+	prog := programName(words)
+	if g := p.paths(); !g.sshReadsAny && len(g.sshReads) == 0 || hasField("echo printf grep", prog) {
+		return
+	}
+	for _, w := range words[1:] {
+		if m := variableInWord.FindStringSubmatch(w.text); m != nil {
+			p.checkSteersSSH(m[1])
+		} else if hasField("make gmake just", prog) && !isFixedWord(w) && !cannotBeOption(w) {
+			p.failOpaque(say("runs %s with a word that is not fixed (%s) and could set a variable that "+sshVariable+" in the Env of the Pod or the bot reads", progText(prog), word(w.text)))
+		}
+	}
+}
+
+// SSHWriteNote says for the settings page of a Pod or a bot with this Env what asks in
+// rules mode because of its GIT_SSH_COMMAND, or "". It is made of what the gate goes by.
 func SSHWriteNote(env map[string]string) string {
-	name := untoldSSHName(env[sshVariable], sshDepth)
-	if name == "" {
+	value := env[sshVariable]
+	if value == "" {
 		return ""
 	}
-	if r := []rune(name); len(r) > 60 {
-		name = string(r[:60]) + "…"
+	c := readSSHCommand(value)
+	var note []string
+	if c.untold != "" {
+		note = append(note, fmt.Sprintf("In Rules mode, every command that the gate sees writing a file asks, because %s names a file through a wildcard, a variable or a %% token, or can be given more options by a variable without quotes (%s).", sshVariable, shorten(c.untold, 60)),
+			"The file tools (write_file, edit_file), git checkout, make and scripts are not checked and do not ask.",
+			"To change that, write the path out and put double quotes around other variables; $HOME, $PWD and ~ can stay.")
 	}
-	return fmt.Sprintf("In Rules mode, every command of the bot that writes a file asks, because %s names a file through a wildcard, a variable or a %% token (%s), so any file could be the one that ssh reads. Write the path out there to change that; $HOME, $PWD and ~ can stay.", sshVariable, name)
+	reads := slices.DeleteFunc(slices.Clone(c.reads), isExecEnvVar) // these ask in every Pod
+	switch {
+	case c.readsAny:
+		note = append(note, fmt.Sprintf("In Rules mode, a command that sets any variable asks, because %s can read it.", sshVariable))
+	case len(reads) > 0:
+		note = append(note, fmt.Sprintf("In Rules mode, a command that sets %s asks, because %s reads it.", shorten(strings.Join(reads, " or "), 100), sshVariable))
+	}
+	return strings.Join(note, " ")
+}
+
+func shorten(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 var (
@@ -48,32 +162,49 @@ var (
 	sshHostWord = regexp.MustCompile(`^(?:[][:@,]*%[hnpr])+[][:@,]*$`)
 )
 
-// untold reports whether name is a path of which a part is only known when ssh runs.
-func untold(name string) bool {
-	name = sshKnownStart.ReplaceAllString(name, "$1")
-	name = sshHome.ReplaceAllString(name, "$1")
+// untoldName reports whether name is a path of which a part is only known when ssh runs.
+func (c *sshCommand) untoldName(name string) bool {
+	if !(c.setsHome && strings.HasPrefix(name, "~") || c.setsPWD && strings.HasPrefix(name, "$")) {
+		name = sshKnownStart.ReplaceAllString(name, "$1")
+	}
+	if !c.setsHome {
+		name = sshHome.ReplaceAllString(name, "$1")
+	}
 	return strings.HasPrefix(name, "~") || strings.ContainsAny(name, "*?[$`") || sshBraces.MatchString(name) ||
 		sshToken.MatchString(strings.ReplaceAll(name, "%%", ""))
 }
 
-// untoldSSHName returns the first word of a command in the shell's language that names a
-// file in such a way, or "". What names no file (-l "$USER", -W %h:%p) does not count.
-func untoldSSHName(command string, depth int) string {
+// untoldIn returns the first word of a command in the shell's language that names a file
+// in such a way, or that can become several words, or "". What names no file (-W %h:%p),
+// also when it is a variable in double quotes (-l "$USER"), does not count.
+func (c *sshCommand) untoldIn(command string, depth int) string {
 	for _, words := range shellCommands(command, true) {
-		if name := untoldInWords(words, depth); name != "" {
-			return name
+		for _, w := range words {
+			if c.changes(w.split) {
+				return w.text
+			}
+		}
+		if w := c.untoldInWords(words, depth); w != "" {
+			return w
 		}
 	}
 	return ""
 }
 
-func untoldInWords(words []string, depth int) string {
+// changes: one of the variables is not $HOME or $PWD, or is not what it was.
+func (c *sshCommand) changes(names []string) bool {
+	return slices.ContainsFunc(names, func(name string) bool {
+		return !(name == "HOME" && !c.setsHome || name == "PWD" && !c.setsPWD)
+	})
+}
+
+func (c *sshCommand) untoldInWords(words []shellWord, depth int) string {
 	for len(words) > 0 { // A=1 exec env B=2 ssh
-		if m := sshAssignment.FindStringSubmatch(words[0]); m != nil {
-			if strings.Contains(m[1], "/") && untold(m[1]) {
-				return words[0]
+		if m := sshAssignment.FindStringSubmatch(words[0].text); m != nil {
+			if c.untoldName(m[1]) { // SSH_ASKPASS=$X, LD_PRELOAD=$X
+				return words[0].text
 			}
-		} else if !hasField("exec command env nohup", words[0]) {
+		} else if !hasField("exec command env nohup", words[0].text) {
 			break
 		}
 		words = words[1:]
@@ -81,24 +212,24 @@ func untoldInWords(words []string, depth int) string {
 	if len(words) == 0 {
 		return ""
 	}
-	prog := words[0]
-	if untold(prog) && prog != "[" && prog != "[[" {
+	prog := words[0].text
+	if c.untoldName(prog) && prog != "[" && prog != "[[" {
 		return prog
 	}
 	prog = strings.TrimPrefix(strings.TrimPrefix(prog, "/usr"), "/bin/")
 	if prog == "ssh" {
-		return untoldInSSH(words[1:], depth)
+		return c.untoldInSSH(words[1:], depth)
 	}
 	relay := hasField("nc ncat netcat connect connect-proxy corkscrew cloudflared", prog)
 	for _, w := range words[1:] {
 		switch {
-		case isAllArguments(w), relay && sshHostWord.MatchString(w):
-		case strings.ContainsFunc(w, unicode.IsSpace):
-			if name := untoldInside(w, depth); name != "" {
+		case isAllArguments(w.text), relay && sshHostWord.MatchString(w.text):
+		case strings.ContainsFunc(w.text, unicode.IsSpace):
+			if name := c.untoldInside(w, w.text, depth); name != "" {
 				return name
 			}
-		case untold(w):
-			return w
+		case c.untoldName(w.text):
+			return w.text
 		}
 	}
 	return ""
@@ -108,46 +239,49 @@ func untoldInWords(words []string, depth int) string {
 // to run there.
 func isAllArguments(w string) bool { return w == "$@" || w == "$*" || w == "${@}" || w == "${*}" }
 
-// untoldInside reads one word as a command. Too many in one another are not told.
-func untoldInside(w string, depth int) string {
-	if depth <= 1 {
-		return w
+// untoldInside reads s, one word or the end of one, as a command. Too many in one another
+// are not told, and neither is one with the text of a variable in it, quoted or not.
+func (c *sshCommand) untoldInside(w shellWord, s string, depth int) string {
+	if depth <= 1 || c.changes(w.quoted) {
+		return w.text
 	}
-	return untoldSSHName(w, depth-1)
+	return c.untoldIn(s, depth-1)
 }
 
-func untoldInSSH(args []string, depth int) string {
+func (c *sshCommand) untoldInSSH(args []shellWord, depth int) string {
 	for i := 0; i < len(args); i++ {
-		w := args[i]
+		word := args[i]
+		w := word.text
 		if !strings.HasPrefix(w, "-") || w == "-" {
-			if untold(w) && !isAllArguments(w) && !sshHostWord.MatchString(w) {
+			if c.untoldName(w) && !isAllArguments(w) && !sshHostWord.MatchString(w) {
 				return w // $OPTIONS
 			}
 			continue
 		}
 		at := strings.IndexAny(w, sshValues)
 		if at < 0 {
-			if untold(w) {
+			if c.untoldName(w) {
 				return w
 			}
 			continue
 		}
-		if untold(w[:at]) {
+		if c.untoldName(w[:at]) {
 			return w
 		}
 		option, val := w[at], w[at+1:]
 		if val == "" && i+1 < len(args) {
 			i++
-			val = args[i]
+			word = args[i]
+			val = word.text
 		} else if val == "" && (option == 'o' || strings.IndexByte(sshFiles, option) >= 0) {
 			return w // takes the host that git puts behind it
 		}
 		name := ""
 		switch {
 		case option == 'o':
-			name = untoldInSetting(val, depth)
+			name = c.untoldInSetting(word, val, depth)
 		case strings.IndexByte(sshFiles, option) >= 0, strings.Contains(val, "/"): // -L "$DIR/sock:host:22"
-			if untold(val) {
+			if c.untoldName(val) {
 				name = val
 			}
 		}
@@ -159,20 +293,20 @@ func untoldInSSH(args []string, depth int) string {
 }
 
 // untoldInSetting is for the value of -o.
-func untoldInSetting(setting string, depth int) string {
+func (c *sshCommand) untoldInSetting(w shellWord, setting string, depth int) string {
 	m := sshSettingKey.FindStringSubmatch(setting)
 	if m == nil {
-		if untold(setting) {
+		if c.untoldName(setting) {
 			return setting // $NAME=a
 		}
 		return ""
 	}
 	switch key := strings.ToLower(m[1]); {
 	case strings.Contains(key, "command"):
-		return untoldInside(m[2], depth)
+		return c.untoldInside(w, m[2], depth)
 	case strings.Contains(key, "file"), hasField(sshFileKeys, key), strings.Contains(m[2], "/"):
 		for _, w := range shellWords(m[2]) { // UserKnownHostsFile takes several
-			if untold(w) {
+			if c.untoldName(w) {
 				return setting
 			}
 		}
