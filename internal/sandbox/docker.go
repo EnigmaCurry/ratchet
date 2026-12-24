@@ -259,6 +259,8 @@ type DockerClient struct {
 
 	lateMu sync.Mutex
 	late   map[chan struct{}]string // creates given up and not answered yet: resource name
+
+	updates chan struct{} // has an element for each open UpdateContainerResources request
 }
 
 // withInstanceLabels returns labels plus the client's instance labels (which
@@ -279,7 +281,7 @@ func (c *DockerClient) withInstanceLabels(labels map[string]string) map[string]s
 
 // NewDockerClient builds a client from a DockerHost value.
 func NewDockerClient(host string) (*DockerClient, error) {
-	c := &DockerClient{}
+	c := &DockerClient{updates: make(chan struct{}, maxOpenUpdates)}
 	tr := &http.Transport{
 		// Docker Engine speaks HTTP/1.1; disable HTTP/2 (ALPN) so hijacked
 		// upgrade requests always behave like the moby client expects.
@@ -937,9 +939,10 @@ func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
 
 // engineAnswer is what became of a request that goes on without its caller.
 type engineAnswer struct {
-	done  chan struct{} // closed when the request has ended, so the rest may be read
-	err   error
-	ended time.Time
+	cancel context.CancelFunc // ends the request, for one whose outcome matters no more
+	done   chan struct{}      // closed when the request has ended, so the rest may be read
+	err    error
+	ended  time.Time
 }
 
 // brokenSettle is for how long an engine is taken to be still at work on a request after
@@ -957,10 +960,46 @@ func (a *engineAnswer) over() bool {
 	return a.err == nil || errors.As(a.err, &answered) || time.Since(a.ended) >= brokenSettle
 }
 
+// maxOpenUpdates is how many UpdateContainerResources requests can be open together, given
+// up or not. An engine answers one in milliseconds; one that hangs on them would else
+// collect them for as long as lateCreateLimit.
+const maxOpenUpdates = 16
+
+// updateSlotWait is how long another update waits for one of those to end. A variable for
+// tests.
+var updateSlotWait = 5 * time.Second
+
+// errUpdateOpen is that a change of a container's caps was not sent because the engine has
+// yet to answer earlier ones.
+var errUpdateOpen = errors.New("the container engine has not answered an earlier change of limits yet; try again later, or stop the Pod first")
+
+// updateSlot takes the place of one more update, until release.
+func (c *DockerClient) updateSlot(ctx context.Context) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release = func() { <-c.updates }
+	select {
+	case c.updates <- struct{}{}:
+		return release, nil
+	default:
+	}
+	timer := time.NewTimer(updateSlotWait)
+	defer timer.Stop()
+	select {
+	case c.updates <- struct{}{}:
+		return release, nil
+	case <-timer.C:
+		return nil, errUpdateOpen
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // UpdateContainerResources updates CPU/memory cgroup limits on an existing container. When
 // ctx ends it returns at once, but the request goes on (for lateCreateLimit at most): the
 // engine can still carry it out, and late tells when it no longer will. late is nil if the
-// engine answered, or was not asked.
+// engine answered, or was not asked: errUpdateOpen if too many are open.
 func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) (late *engineAnswer, err error) {
 	body := map[string]any{}
 	if res.Memory > 0 {
@@ -981,15 +1020,17 @@ func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, 
 	if len(body) == 0 {
 		return nil, nil
 	}
-	if err := ctx.Err(); err != nil {
+	release, err := c.updateSlot(ctx)
+	if err != nil {
 		return nil, err
 	}
-	a := &engineAnswer{done: make(chan struct{})}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lateCreateLimit)
+	a := &engineAnswer{cancel: cancel, done: make(chan struct{})}
 	go func() {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lateCreateLimit)
 		defer cancel()
 		_, a.err = c.doJSON(rctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
 		a.ended = time.Now()
+		release()
 		close(a.done)
 	}()
 	select {

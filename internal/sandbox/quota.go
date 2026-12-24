@@ -73,9 +73,44 @@ func (u runningPodUsage) countedCaps() podCaps {
 func (m *SandboxManager) addLateUpdate(pod model.Pod, l lateUpdate) {
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
-	if u, ok := m.runningPods[podKey(pod)]; ok {
+	u, ok := m.runningPods[podKey(pod)]
+	if ok {
 		u.late = append(slices.Clip(u.late), l)
 		m.runningPods[podKey(pod)] = u
+	}
+	if !ok || m.stopping {
+		l.cancel()
+	}
+}
+
+// updateOpen reports whether the engine can still carry out a change of the caps of the
+// Pod's container that was given up. Another one is not sent then: which of the two would
+// win is open, and an engine that hangs would collect them.
+func (m *SandboxManager) updateOpen(pod model.Pod) bool {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	return slices.ContainsFunc(m.runningPods[podKey(pod)].late, func(l lateUpdate) bool { return !l.over() })
+}
+
+// forgetRunningPodLocked removes a Pod's entry, and ends the changes of its container's caps
+// that are still open: the container is gone. Caller must hold m.runningMu.
+func (m *SandboxManager) forgetRunningPodLocked(key string) {
+	for _, l := range m.runningPods[key].late {
+		l.cancel()
+	}
+	delete(m.runningPods, key)
+}
+
+// endLateUpdates ends the open changes of caps, and those given up from now on, because
+// Ratchet stops.
+func (m *SandboxManager) endLateUpdates() {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	m.stopping = true
+	for _, u := range m.runningPods {
+		for _, l := range u.late {
+			l.cancel()
+		}
 	}
 }
 
@@ -600,7 +635,7 @@ func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
 	if m.runningPods[key].seq == seq {
-		delete(m.runningPods, key)
+		m.forgetRunningPodLocked(key)
 	}
 }
 
@@ -649,7 +684,7 @@ func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids 
 // container known not to run.
 func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 	m.runningMu.Lock()
-	delete(m.runningPods, podKey(pod))
+	m.forgetRunningPodLocked(podKey(pod))
 	m.runningMu.Unlock()
 }
 

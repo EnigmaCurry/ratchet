@@ -168,15 +168,13 @@ func TestLateUpdateOfOneLimit(t *testing.T) {
 			t.Error(err)
 		}
 		reapRemoveTimeout = limit
-		if _, err := b.change(b.a, 0.5, 256); err != nil {
-			t.Error(err)
-		}
+		b.start(b.a)
 		open := withLimits(b.b, 0, 0)
 		b.start(open)
 		if to.cpus > 1 {
-			b.has("late CPUs", open, 2-to.cpus, 1024-256)
+			b.has("late CPUs", open, 2-to.cpus, 1024-512)
 		} else {
-			b.has("late memory", open, 2-0.5, 1024-to.memoryMB)
+			b.has("late memory", open, 2-1, 1024-to.memoryMB)
 		}
 		land()
 	}

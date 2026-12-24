@@ -152,6 +152,7 @@ type SandboxManager struct {
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
 	runningSeq      uint64
+	stopping        bool // endLateUpdates was called
 	podLister       func(ctx context.Context) ([]model.Pod, error)
 	counting        chan struct{} // held by the one call that counts (countRunningPods)
 	counted         atomic.Bool
@@ -5050,11 +5051,15 @@ func limitsNotChanged(err error) error {
 	if errors.As(err, &tooMany) { // to try again, or to stop the Pod, does not help
 		return &limitsRefusedError{tooMany}
 	}
+	if errors.Is(err, errUpdateOpen) { // to try again at once does not help
+		return &limitsRefusedError{errUpdateOpen}
+	}
 	return fmt.Errorf("%w (%v)", model.ErrLimitsNotApplied, err)
 }
 
-// limitsRefusedError is an ErrLimitsNotApplied that only other limits can avoid.
-type limitsRefusedError struct{ reason *hostCPUsError }
+// limitsRefusedError is an ErrLimitsNotApplied for which there is other advice than that
+// one's, which reason has.
+type limitsRefusedError struct{ reason error }
 
 func (e *limitsRefusedError) Error() string {
 	return "the new limits were not saved: " + e.reason.Error()
@@ -5085,7 +5090,7 @@ func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, po
 // quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
 func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, cid string, err error) {
 	var answered *DockerError
-	if err == nil || errors.As(err, &answered) {
+	if err == nil || errors.As(err, &answered) || errors.Is(err, errUpdateOpen) {
 		if insp, ierr := m.docker.InspectContainer(ctx, cid); ierr == nil && insp.State.Running {
 			m.recordRunningContainer(pod, insp)
 			return
@@ -5205,9 +5210,12 @@ func (m *SandboxManager) capsUpdate(ctx context.Context, insp *ContainerInspect,
 }
 
 // sendCapsUpdate sends upd, which gives the container the caps. If it is given up, the Pod
-// counts with them until it is known what the engine did (lateUpdate). Caller must hold the
-// Pod's ps.mu.
+// counts with them until it is known what the engine did (lateUpdate); as long as an
+// earlier one is open, it is not sent (errUpdateOpen). Caller must hold the Pod's ps.mu.
 func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid string, upd ContainerResourcesUpdate, caps podCaps) error {
+	if m.updateOpen(pod) {
+		return errUpdateOpen
+	}
 	late, err := m.docker.UpdateContainerResources(ctx, cid, upd)
 	if late != nil {
 		if upd.Memory <= 0 {
@@ -5224,7 +5232,10 @@ func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid 
 	// An encrypted Pod's crypt helper (gocryptfs) has the Pod's CPU limit
 	// too, so a bot cannot use the FUSE server to get around its own.
 	if pod.Encrypted && (upd.NanoCPUs > 0 || upd.CPUQuota > 0) {
-		_, _ = m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs, CPUPeriod: upd.CPUPeriod, CPUQuota: upd.CPUQuota})
+		// Given up, it changes nothing that counts, but is open like another.
+		if late, _ := m.docker.UpdateContainerResources(ctx, PodCryptHelperName(pod), ContainerResourcesUpdate{NanoCPUs: upd.NanoCPUs, CPUPeriod: upd.CPUPeriod, CPUQuota: upd.CPUQuota}); late != nil {
+			m.addLateUpdate(pod, lateUpdate{engineAnswer: late})
+		}
 	}
 	return nil
 }
@@ -6032,6 +6043,7 @@ func (m *SandboxManager) fireVMStatus(st model.PodVMStatus) {
 // StartReaper launches the background job monitor and per-pod reaper loops.
 func (m *SandboxManager) StartReaper(ctx context.Context) {
 	m.reapOnce.Do(func() {
+		context.AfterFunc(ctx, m.endLateUpdates)
 		go m.reaperLoop(ctx)
 		go m.monitorLoop(ctx)
 		go m.servicesLoop(ctx)
