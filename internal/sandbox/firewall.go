@@ -484,36 +484,61 @@ func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podSta
 	return foreign
 }
 
-// withStoredFirewallLocked returns pod with the firewall policy that is stored for it. The
-// caller's can be older: a turn has the Pod from its start, and of two changes of the policy
-// the later one can be applied first. If it cannot be read, it is the one read last or, if
-// none was, the caller's. Caller must hold ps.mu.
-func (m *SandboxManager) withStoredFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) model.Pod {
+// readFirewallLocked reads the firewall policy that is stored for pod, and remembers it as the
+// one read last. known is false if there is no SetPodLookup. Caller must hold ps.mu.
+func (m *SandboxManager) readFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) (policy *model.PodEgressPolicy, known bool, err error) {
 	m.quotaMu.RLock()
 	lookup := m.podLookup
 	m.quotaMu.RUnlock()
 	if lookup == nil {
-		return pod
+		return nil, false, nil
 	}
 	stored, err := lookup(ctx, pod.ID)
-	if err == nil {
-		ps.firewall = &stored.EgressPolicy
-	} else if ps.firewall != nil {
-		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, so the one read last is used: %v", podKey(pod), err)
-	} else {
-		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, now or before, so one is used that can be older than it: %v", podKey(pod), err)
+	if err != nil {
+		return nil, false, err
 	}
-	if ps.firewall != nil {
+	ps.firewall = &stored.EgressPolicy
+	return stored.EgressPolicy, true, nil
+}
+
+// withStoredFirewallLocked returns pod with the firewall policy that is stored for it, for a
+// use of its container. The caller's can be older: a turn has the Pod from its start. If it
+// cannot be read, it is the one read last or, if that has a less strict mode or none was, the
+// caller's. Caller must hold ps.mu.
+func (m *SandboxManager) withStoredFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) model.Pod {
+	stored, known, err := m.readFirewallLocked(ctx, ps, pod)
+	switch {
+	case known:
+		pod.EgressPolicy = stored
+	case err == nil:
+	case ps.firewall != nil && egressStrictness(pod.EgressPolicy) <= egressStrictness(*ps.firewall):
+		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, so the one read last is used: %v", podKey(pod), err)
 		pod.EgressPolicy = *ps.firewall
+	case ps.firewall != nil:
+		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, so one is used that can be older than it, but is stricter than the one read last: %v", podKey(pod), err)
+	default:
+		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, now or before, so one is used that can be older than it: %v", podKey(pod), err)
 	}
 	return pod
 }
 
-// ApplyPodFirewall applies pod's egress policy, as it is stored, to a running Pod atomically in
+// egressStrictness orders policies by their mode: standard, strict, offline.
+func egressStrictness(p *model.PodEgressPolicy) int {
+	policy, err := model.NormalizeAndValidateEgressPolicy(p)
+	if err != nil {
+		return 3 // nothing starts with it
+	}
+	return slices.Index([]string{model.EgressModeStandard, model.EgressModeStrict, model.EgressModeOffline}, policy.Mode)
+}
+
+// ApplyPodFirewall applies pod.EgressPolicy to a running Pod atomically in
 // place when the Pod stays within {standard, strict}, or signals needsReset=true
 // when a running Pod crosses the offline (Internal: true) network boundary so
 // the server can close active tunnels and call ResetPodVM. When the Pod is
 // sleeping/reaped, it updates cached Pod state and returns (false, false, nil).
+//
+// The policy must be the stored one. If another one is, it is that request's to apply, and
+// this returns ErrFirewallChanged; if that cannot be told, the store's error.
 func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (liveReloaded bool, needsReset bool, err error) {
 	if podKey(pod) == "" {
 		return false, false, errors.New("sandbox: pod id/slug required")
@@ -527,10 +552,16 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	pod = m.withStoredFirewallLocked(ctx, ps, pod)
 	policy, err := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy)
 	if err != nil {
 		return false, false, err
+	}
+	stored, known, err := m.readFirewallLocked(ctx, ps, pod)
+	if err != nil {
+		return false, false, fmt.Errorf("read the Pod's stored firewall policy: %w", err)
+	}
+	if known && !model.EqualEgressPolicy(stored, &policy) {
+		return false, false, model.ErrFirewallChanged
 	}
 	prevPod := ps.pod
 	ps.pod = pod

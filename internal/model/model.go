@@ -22,6 +22,10 @@ const DefaultAutoLockSeconds = 12 * 3600
 // workspace volume while its key is not unlocked in the Control Plane keyring.
 var ErrPodLocked = errors.New("pod workspace is locked")
 
+// ErrFirewallChanged is returned when a firewall policy is not applied because another one was
+// stored for the Pod since.
+var ErrFirewallChanged = errors.New("the firewall policy was changed by another request")
+
 // ErrEncryptedPodsUnavailable is returned (wrapped, with the reason) when an
 // encrypted Pod cannot be created, unlocked or booted on this container
 // host: SELinux is enabled there (the crypt helper's FUSE mount is untested
