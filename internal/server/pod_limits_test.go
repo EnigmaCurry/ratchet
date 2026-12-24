@@ -216,7 +216,16 @@ func TestQuotaChangeReachesOpenPages(t *testing.T) {
 	_, others, stop2 := b.hub.SubscribeClient("u-outsider")
 	defer stop2()
 	put := func(body string) {
-		b.do("admin", http.MethodPut, "/api/admin/users/u-owner", body, http.StatusOK)
+		req, done := context.WithCancel(ctx) // as net/http does after the answer
+		defer done()
+		r := httptest.NewRequestWithContext(req, http.MethodPut, "/api/admin/users/u-owner", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Forwarded-User", "u-admin")
+		rec := httptest.NewRecorder()
+		b.srv.ServeHTTP(rec, r)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body)
+		}
 	}
 	// until reads the events up to the one that says the last change is through.
 	until := func(events <-chan model.SSEEvent, last func(model.SSEEvent) bool) (seen []string) {

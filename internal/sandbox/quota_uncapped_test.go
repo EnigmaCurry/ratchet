@@ -528,6 +528,9 @@ func TestOperatorMaximumBoundsTheCap(t *testing.T) {
 // has a CPU and a memory limit in the request, and those it is counted with.
 func TestNoCapIsLostOnTheWayToTheEngine(t *testing.T) {
 	ctx := context.Background()
+	if got := podMemoryBytes(math.MaxInt64); got != model.MaxMemoryLimitMB<<20 { // an operator's maximum
+		t.Errorf("the highest limit is %d bytes", got)
+	}
 	for _, quota := range []UserQuota{
 		{MaxTotalCPUs: 0.01, MaxTotalMemoryMB: minQuotaMemoryMB},
 		{MaxTotalCPUs: 2, MaxTotalMemoryMB: 1024},
@@ -570,7 +573,7 @@ func TestNoCapIsLostOnTheWayToTheEngine(t *testing.T) {
 				b.f.mu.Lock()
 				c := *b.f.containers[PodContainerName(b.a)]
 				b.f.mu.Unlock()
-				if u, _ := b.counted(b.a); u.cpus <= 0 || u.memoryMB <= 0 || podNanoCPUs(u.cpus) != c.nanoCPUs || podMemoryBytes(u.memoryMB) != c.memory {
+				if u, _ := b.counted(b.a); u.cpus <= 0 || u.memoryMB <= 0 || podNanoCPUs(u.cpus) != c.nanoCPUs || u.memoryMB != c.memory>>20 {
 					t.Errorf("quota %v, maximum %d, %s: counted %+v, has %d nano CPUs, %d bytes", quota, maxMemMB, what, u.podCaps, c.nanoCPUs, c.memory)
 				}
 			}

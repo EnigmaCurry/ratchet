@@ -1234,7 +1234,10 @@ func (f *fakeSandbox) ReadRawFileIfActive(context.Context, model.Pod, string) (s
 func (f *fakeSandbox) ListPodSkillFilesIfActive(context.Context, model.Pod, string) ([]model.SkillFileEntry, bool, error) {
 	return nil, false, nil
 }
-func (f *fakeSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return model.PodVMStatus{}, err
+	}
 	f.mu.Lock()
 	serr := f.statusErr
 	st := model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped", QuotaCPUCap: f.quotaCPUs, QuotaMemoryCapMB: f.quotaMemMB}

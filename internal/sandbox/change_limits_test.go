@@ -108,6 +108,26 @@ func TestLimitsAreStoredOnlyIfApplied(t *testing.T) {
 		b.start(b.a)
 		b.counts("used again", b.a, 1, 512)
 	})
+	t.Run("the connection breaks", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		lost := hangingEngine(t, b.m, b.f, func(r *http.Request) bool {
+			if strings.HasSuffix(r.URL.Path, "/update") {
+				panic(http.ErrAbortHandler)
+			}
+			return false
+		})
+		lost.Store(true)
+		if stored, err := b.change(b.a, 2, 512); err == nil || stored {
+			t.Errorf("%v, stored %v", err, stored)
+		}
+		b.counts("it can still do it", b.a, 2, 512)
+		b.refused("beside it", b.b, "CPU quota exceeded")
+		lost.Store(false)
+		b.start(b.a)
+		b.counts("used again", b.a, 1, 512)
+	})
 	t.Run("others than asked for", func(t *testing.T) {
 		b := newLimitsBench(t)
 		b.start(b.a)

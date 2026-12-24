@@ -55,6 +55,11 @@ func TestRunAuthInviteAndUsers(t *testing.T) {
 	t.Setenv("RATCHET_DB_PATH", dbPath)
 	t.Setenv("RATCHET_PUBLIC_URL", "https://ratchet.example.com")
 
+	for _, quota := range [][]string{{"--max-cpus", "8193"}, {"--max-memory-mb", "67108865"}} {
+		if rc := runAuth(append([]string{"invite", "--username", "eve"}, quota...)); rc == 0 {
+			t.Errorf("a quota out of range is accepted: %v", quota)
+		}
+	}
 	if rc := runAuth([]string{
 		"invite",
 		"--username", "bob",

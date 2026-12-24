@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -66,5 +67,27 @@ func TestQuotaRefusalSaysWhatToDo(t *testing.T) {
 				t.Errorf("the error itself names it: %v", err)
 			}
 		})
+	}
+}
+
+// TestQuotaRefusalNamesTheLargest: stopping that one helps most.
+func TestQuotaRefusalNamesTheLargest(t *testing.T) {
+	b := newLimitsBench(t)
+	b.quota = UserQuota{MaxTotalCPUs: 1, MaxTotalMemoryMB: 1024}
+	for i := range 10 {
+		pod := testPodOf(fmt.Sprintf("p%d", i), "u")
+		cpus, memMB := 0.01, int64(10)
+		switch i {
+		case 4:
+			cpus = 0.9
+		case 5:
+			memMB = 900
+		}
+		b.start(withLimits(pod, cpus, memMB))
+	}
+	for want, pod := range map[string]model.Pod{`stop Pod "p4"`: withLimits(b.a, 1, 1), `stop Pod "p5"`: withLimits(b.a, 0.01, 1000)} {
+		if err := b.m.EnsurePodResources(context.Background(), pod); err == nil || !strings.Contains(model.QuotaErrorText(err, "u"), want) {
+			t.Errorf("%v, want %s", err, want)
+		}
 	}
 }
