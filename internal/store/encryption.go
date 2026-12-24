@@ -120,6 +120,13 @@ func (s *SQLiteStore) encodeEnvForUpdate(podID string, encrypted bool, scope str
 	return existingRaw, nil
 }
 
+// replacePodColumn stores value in the column of the Pod if it still has the value was: one
+// that someone else has stored since stays.
+func (s *SQLiteStore) replacePodColumn(ctx context.Context, podID, column, was, value string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE pods SET `+column+` = ? WHERE id = ? AND `+column+` = ?`, value, podID, was)
+	return err
+}
+
 // migrateEnvConfigs seals legacy plaintext pods.env_json and bots.env_json for
 // an unlocked encrypted Pod. It drains and closes every cursor before opening a
 // transaction on the single shared connection.
@@ -137,7 +144,7 @@ func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek [
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE pods SET env_json = ? WHERE id = ? AND env_json = ?`, sealed, podID, raw); err != nil {
+		if err := s.replacePodColumn(ctx, podID, "env_json", raw, sealed); err != nil {
 			return err
 		}
 	}

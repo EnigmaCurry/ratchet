@@ -222,3 +222,99 @@ func TestEditPodsAtTheSameTime(t *testing.T) {
 		t.Errorf("%d, %v; want %d", pod.IdleReapSeconds, err, 1+4*each)
 	}
 }
+
+// nthDone is a context that calls then when it is asked for its channel for the nth time,
+// which the database does before each step.
+type nthDone struct {
+	context.Context
+	mu   sync.Mutex
+	n    int
+	then func()
+}
+
+func (c *nthDone) Done() <-chan struct{} {
+	c.mu.Lock()
+	c.n--
+	now := c.n == 0
+	c.mu.Unlock()
+	if now {
+		c.then()
+	}
+	return c.Context.Done()
+}
+
+// TestUnlockKeepsWhatIsStoredMeanwhile: the unlock of a Pod seals plaintext of old versions,
+// but whenever another value is stored while it does so, that stays.
+func TestUnlockKeepsWhatIsStoredMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	path, dek := filepath.Join(t.TempDir(), "r.db"), make([]byte, 32)
+	kr := &staticKeyring{keys: map[string][]byte{}}
+	kr.unlock("p", dek)
+	var stores [2]*SQLiteStore // the second stores: the first has one connection
+	for i := range stores {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		st.SetKeyring(kr)
+		stores[i] = st
+	}
+	st := stores[0]
+	if _, err := st.CreatePod(ctx, model.Pod{ID: "p", Slug: "p", OwnerUserID: "u", Encrypted: true}); err != nil {
+		t.Fatal(err)
+	}
+	policy := &model.PodBashApprovalPolicy{Mode: "all"}
+	for _, tc := range []struct {
+		column, plain string
+		seal          func(context.Context, string, []byte) error
+		change        model.PodChange
+		value         func(pod model.Pod) string
+		old, new      string
+	}{
+		{"env_json", `{"A":"old"}`, st.migrateEnvConfigs, model.PodChange{Env: &map[string]string{"A": "new"}},
+			func(pod model.Pod) string { return pod.Env["A"] }, "old", "new"},
+		{"bash_approval_policy", `{"mode":"rules"}`, st.migrateBashApprovalPolicy, model.PodChange{BashApprovalPolicy: &policy},
+			func(pod model.Pod) string { return pod.BashApprovalPolicy.Mode }, "rules", "all"},
+	} {
+		// stored returns the value after an unlock, with another stored at its nth step.
+		stored := func(nth int) (value string, meanwhile bool) {
+			t.Helper()
+			if _, err := st.db.Exec(`UPDATE pods SET `+tc.column+` = ? WHERE id = 'p'`, tc.plain); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.seal(&nthDone{Context: ctx, n: nth, then: func() {
+				meanwhile = true
+				if _, _, err := stores[1].EditPod(ctx, "p", func(model.Pod) (model.PodChange, error) { return tc.change, nil }); err != nil {
+					t.Error(err)
+				}
+			}}, "p", dek); err != nil {
+				t.Fatal(err)
+			}
+			if raw := podRow(t, st, "p")[tc.column]; !strings.HasPrefix(raw, "enc:") {
+				t.Errorf("%s: not sealed: %s", tc.column, raw)
+			}
+			pod, err := st.GetPod(ctx, "p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tc.value(pod), meanwhile
+		}
+		if got, _ := stored(0); got != tc.old {
+			t.Errorf("%s: %q after an unlock, want %q", tc.column, got, tc.old)
+		}
+		steps := 0
+		for {
+			got, meanwhile := stored(steps + 1)
+			if !meanwhile {
+				break
+			}
+			if steps++; got != tc.new {
+				t.Errorf("%s: another value stored at step %d of the unlock: now %q, want %q", tc.column, steps, got, tc.new)
+			}
+		}
+		if steps < 2 {
+			t.Errorf("%s: only %d steps", tc.column, steps)
+		}
+	}
+}
