@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -362,10 +363,194 @@ func (f *firewallHook) ApplyPodFirewall(ctx context.Context, pod model.Pod) (boo
 	return true, false, f.hook(ctx, pod)
 }
 
+// firewallPaths are the two requests that change the firewall, with their body for a mode.
+var firewallPaths = map[string]string{"/api/pods/p1/firewall": `{"mode":"%s"}`, "/api/pods/p1": `{"egress_policy":{"mode":"%s"}}`}
+
 func (b *bootAPI) firewallIs(what, mode string) {
 	b.t.Helper()
 	if got := b.stored("p1").EgressPolicy; got == nil && mode != "" || got != nil && got.Mode != mode {
 		b.t.Errorf("%s: stored %+v, want %q", what, got, mode)
+	}
+}
+
+// TestFailedFirewallsGoBack: requests that store a policy and then fail to apply it, or not,
+// in every order. The Pod ends with the policy that was applied last, and if none was with
+// the one from before them all; only what the requests themselves stored is taken back.
+func TestFailedFirewallsGoBack(t *testing.T) {
+	type step struct {
+		who int
+		ok  bool
+	}
+	for path, body := range firewallPaths {
+		for _, tc := range []struct {
+			modes []string // stored in this order
+			ends  []step
+			want  string
+		}{
+			{[]string{"offline"}, []step{{0, false}}, "strict"},
+			{[]string{"offline"}, []step{{0, true}}, "offline"},
+			{[]string{"offline", "offline"}, []step{{1, true}, {0, false}}, "offline"},
+			{[]string{"offline", "offline"}, []step{{0, true}, {1, false}}, "offline"},
+			{[]string{"offline", "offline"}, []step{{0, false}, {1, true}}, "offline"},
+			{[]string{"offline", "offline"}, []step{{0, false}, {1, false}}, "strict"},
+			{[]string{"offline", "offline"}, []step{{1, false}, {0, false}}, "strict"},
+			{[]string{"standard", "offline"}, []step{{0, false}, {1, false}}, "strict"},
+			{[]string{"standard", "offline"}, []step{{1, false}, {0, false}}, "strict"},
+			{[]string{"standard", "offline"}, []step{{1, true}, {0, false}}, "offline"},
+			{[]string{"offline", "standard"}, []step{{0, true}, {1, false}}, "offline"},
+			{[]string{"standard", "offline", "standard"}, []step{{1, false}, {0, false}, {2, false}}, "strict"},
+			{[]string{"standard", "offline", "standard"}, []step{{1, true}, {0, false}, {2, false}}, "offline"},
+			{[]string{"standard", "offline", "standard"}, []step{{2, false}, {1, true}, {0, false}}, "offline"},
+		} {
+			if len(tc.modes) > 1 && tc.modes[0] == tc.modes[1] && path == "/api/pods/p1" {
+				continue // there the second changes nothing
+			}
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			sb := &firewallHook{bootFakeSandbox: b.sb}
+			b.serveWith(b.fst, sb)
+			arrived := make(chan chan error)
+			sb.hook = func(context.Context, model.Pod) error {
+				answer := make(chan error)
+				arrived <- answer
+				return <-answer
+			}
+			var engine []chan error
+			var answers []chan *httptest.ResponseRecorder
+			for _, mode := range tc.modes {
+				answer := make(chan *httptest.ResponseRecorder, 1)
+				go func() { answer <- b.request("owner", "PUT", path, strings.NewReader(fmt.Sprintf(body, mode))) }()
+				engine, answers = append(engine, <-arrived), append(answers, answer)
+			}
+			what := fmt.Sprintf("%s %v %v", path, tc.modes, tc.ends)
+			last := len(tc.modes) - 1
+			for _, end := range tc.ends {
+				if end.ok {
+					engine[end.who] <- nil
+				} else {
+					engine[end.who] <- errors.New("no engine")
+				}
+				rec := <-answers[end.who]
+				if want := map[bool]int{true: 200, false: 500}[end.ok]; rec.Code != want {
+					t.Errorf("%s: %d answered %d %s", what, end.who, rec.Code, rec.Body)
+				}
+				// The one stored last says that it was taken back by saying nothing else.
+				if says := strings.Contains(rec.Body.String(), "changed by another request"); end.who == last && says || end.who < last && end == tc.ends[0] && says == end.ok {
+					t.Errorf("%s: %d answered %s", what, end.who, rec.Body)
+				}
+			}
+			b.firewallIs(what, tc.want)
+			// Nothing of them is left over: a new one that fails goes back to that.
+			sb.hook = func(context.Context, model.Pod) error { return errors.New("no engine") }
+			b.do("owner", "PUT", path, fmt.Sprintf(body, map[string]string{"strict": "offline", "offline": "standard"}[tc.want]), 500)
+			b.firewallIs(what+", and another", tc.want)
+		}
+	}
+}
+
+// TestFailedFirewallGoesBackToTheOneBefore: that is what was stored when the request was
+// saved, not when it came, and also when its client has left. If the store does not take it
+// back, the answer says so.
+func TestFailedFirewallGoesBackToTheOneBefore(t *testing.T) {
+	for path, body := range firewallPaths {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+		st, sb := &beforeWrites{b.fst, func() {}}, &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(st, sb)
+		sb.hook = func(_ context.Context, pod model.Pod) error {
+			if pod.EgressPolicy.Mode == model.EgressModeOffline {
+				return nil
+			}
+			return errors.New("no engine")
+		}
+		rec := b.request("owner", "PUT", path, &bodyAfter{strings.NewReader(fmt.Sprintf(body, "strict")), func() {
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 200)
+		}})
+		if rec.Code != 500 {
+			t.Errorf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		b.firewallIs(path+": stored after it came", "offline")
+
+		ctx, leave := context.WithCancel(context.Background())
+		sb.hook = func(ctx context.Context, _ model.Pod) error {
+			leave()
+			return ctx.Err()
+		}
+		if code := b.put(ctx, path, fmt.Sprintf(body, "strict")); code == 200 {
+			t.Errorf("%s: %d although its client left", path, code)
+		}
+		b.firewallIs(path+": the client left", "offline")
+
+		sb.hook = func(context.Context, model.Pod) error {
+			b.fst.failEdit.Store(true)
+			return errors.New("no engine")
+		}
+		if raw := b.do("owner", "PUT", path, fmt.Sprintf(body, "strict"), 500); !strings.Contains(string(raw), "could not be taken back") {
+			t.Errorf("%s: %s", path, raw)
+		}
+		b.fst.failEdit.Store(false)
+		b.firewallIs(path+": the store failed", "strict")
+		sb.hook = func(context.Context, model.Pod) error { return errors.New("no engine") }
+		b.do("owner", "PUT", path, fmt.Sprintf(body, "standard"), 500)
+		b.firewallIs(path+": the next one", "strict")
+	}
+}
+
+// TestFailedFirewallThatStaysForgotten: a policy that failed is nothing to go back to, also if
+// the store could not take it back when its request ended.
+func TestFailedFirewallThatStaysForgotten(t *testing.T) {
+	for path, body := range firewallPaths {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		in, gate := make(chan struct{}), make(chan struct{})
+		sb.hook = func(_ context.Context, pod model.Pod) error {
+			if pod.EgressPolicy.Mode == model.EgressModeStandard {
+				close(in)
+				<-gate
+				return errors.New("no engine")
+			}
+			b.fst.failEdit.Store(true)
+			close(gate)
+			return errors.New("no engine")
+		}
+		first := make(chan int)
+		go func() {
+			first <- b.request("owner", "PUT", path, strings.NewReader(fmt.Sprintf(body, "standard"))).Code
+		}()
+		<-in
+		ended := sb.hook
+		sb.hook = func(ctx context.Context, pod model.Pod) error {
+			err := ended(ctx, pod)
+			if code := <-first; code != 500 {
+				t.Errorf("%s: the first answered %d", path, code)
+			}
+			b.fst.failEdit.Store(false)
+			return err
+		}
+		b.do("owner", "PUT", path, fmt.Sprintf(body, "offline"), 500)
+		b.firewallIs(path, "strict")
+	}
+}
+
+// TestFirewallThatWasOvertaken: a request whose policy is not the stored one any more when it
+// is applied is no success, and takes nothing back.
+func TestFirewallThatWasOvertaken(t *testing.T) {
+	for path, body := range firewallPaths {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		sb.hook = func(_ context.Context, pod model.Pod) error {
+			if pod.EgressPolicy.Mode == model.EgressModeStandard {
+				b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 200)
+				return model.ErrFirewallChanged // as the sandbox manager says then
+			}
+			return nil
+		}
+		b.do("owner", "PUT", path, fmt.Sprintf(body, "standard"), http.StatusConflict)
+		b.firewallIs(path, "offline")
 	}
 }
 
@@ -393,38 +578,4 @@ func TestUnchangedFirewallIsNotApplied(t *testing.T) {
 		t.Errorf("applied %v, reset %v", applied, b.sb.resetPods)
 	}
 	b.firewallIs("at the end", "offline")
-}
-
-// TestFailedFirewallKeepsANewerOne: a policy that cannot be applied goes back to the one
-// before, unless another was stored since.
-func TestFailedFirewallKeepsANewerOne(t *testing.T) {
-	for _, path := range []string{"/api/pods/p1/firewall", "/api/pods/p1"} {
-		for _, newer := range []bool{false, true} {
-			b := newBootAPI(t)
-			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
-			st := &beforeWrites{b.fst, func() {}}
-			b.serveWith(st, b.sb)
-			b.sb.firewallErr = fmt.Errorf("no engine")
-			writes := 0
-			st.hook = func() {
-				if writes++; writes == 2 && newer { // it goes back
-					offline := &model.PodEgressPolicy{Mode: model.EgressModeOffline}
-					if _, _, err := b.st.EditPod(context.Background(), "p1", func(model.Pod) (model.PodChange, error) {
-						return model.PodChange{EgressPolicy: &offline}, nil
-					}); err != nil {
-						t.Error(err)
-					}
-				}
-			}
-			body := `{"mode":"standard"}`
-			if path == "/api/pods/p1" {
-				body = `{"egress_policy":` + body + `}`
-			}
-			b.do("owner", "PUT", path, body, 500)
-			want := map[bool]string{false: "strict", true: "offline"}[newer]
-			if got := b.stored("p1").EgressPolicy; got == nil || got.Mode != want {
-				t.Errorf("%s, newer %v: %+v, want %s", path, newer, got, want)
-			}
-		}
-	}
 }

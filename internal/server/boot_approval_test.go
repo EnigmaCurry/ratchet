@@ -96,10 +96,18 @@ func (f *bootFakeSandbox) takeNotes() string {
 	return out
 }
 
-// failingClearStore is the real store, whose ClearPodBootFiles can fail.
+// failingClearStore is the real store, whose ClearPodBootFiles and EditPod can fail.
 type failingClearStore struct {
 	*store.SQLiteStore
-	fail atomic.Bool
+	fail     atomic.Bool
+	failEdit atomic.Bool // EditPod does
+}
+
+func (s *failingClearStore) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	if s.failEdit.Load() {
+		return before, after, errors.New("disk is full")
+	}
+	return s.SQLiteStore.EditPod(ctx, id, edit)
 }
 
 func (s *failingClearStore) ClearPodBootFiles(ctx context.Context, podID string) error {

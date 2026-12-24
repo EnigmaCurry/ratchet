@@ -103,6 +103,8 @@ type Server struct {
 	podImports  sync.Map // Pod ID -> *byte, one per import, while an archive is imported into it
 	importRuns  importRuns
 
+	firewallWrites firewallWrites
+
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
@@ -1638,13 +1640,20 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	setIfGiven(&policy, change.BashApprovalPolicy)
 
 	var before model.Pod // as it was when this was saved
+	var firewall *firewallWrite
 	save := func(ctx context.Context) (updated model.Pod, err error) {
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
 			}
+			if change.EgressPolicy != nil {
+				firewall = s.firewallWrites.add(cur.ID, cur.EgressPolicy)
+			}
 			return change, nil
 		})
+		if err != nil && firewall != nil {
+			s.firewallWrites.failed(existing.ID, firewall)
+		}
 		return updated, err
 	}
 	limitsFailed := false // at the engine, not in the store
@@ -1666,6 +1675,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return pod, err
 		}
 	}
+	defer func() { // what is stored and not taken back below stays
+		if firewall != nil {
+			s.firewallWrites.applied(existing.ID, firewall)
+		}
+	}()
 	var updated model.Pod
 	if body.BashApprovalPolicy != nil {
 		updated, err = s.changePodPolicyLocked(r.Context(), existing.ID, policy, save)
@@ -1723,10 +1737,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if change.EgressPolicy != nil {
-			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
-				s.restorePodEgressPolicy(r.Context(), existing.ID, *change.EgressPolicy, before.EgressPolicy)
-				writeError(w, conflictStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
+		} else if firewall != nil {
+			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
+				writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}
