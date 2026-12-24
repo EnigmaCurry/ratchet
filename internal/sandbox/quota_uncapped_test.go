@@ -622,7 +622,7 @@ func TestOperatorLimitsOutOfRange(t *testing.T) {
 				t.Errorf("%s_*=%s: %v", key, value, err)
 				continue
 			}
-			b.has(key+"_*="+value, pod, model.MaxCPULimit, model.MaxMemoryLimitMB)
+			b.has(key+"_*="+value, pod, localHost.cpus, localHost.memoryMB)
 		}
 	}
 }
@@ -635,11 +635,13 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		quota, max       int64
-		infoKind         string // "": the engine does not say, and Ratchet's own host counts
+		infoKind         string // "": the engine does not say, and Ratchet's own host counts; "negative": nor is that a size
 		wantOne, wantTwo int64  // 0: refused
 	}{
 		{"64 TiB", model.MaxMemoryLimitMB, 0, "docker", host, host},
 		{"64 TiB, no info", model.MaxMemoryLimitMB, 0, "", host, host},
+		{"64 TiB, negative info", model.MaxMemoryLimitMB, 0, "negative", host, host},
+		{"below the host's, negative info", 1024, 0, "negative", 1024, 0},
 		{"stored out of range", math.MaxInt64, 0, "docker", host, host},
 		{"the host's and more", host + 1024, 0, "docker", host, 1024},
 		{"the host's and too little", host + minQuotaMemoryMB - 1, 0, "docker", host, 0},
@@ -655,7 +657,10 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 			b.quota = UserQuota{MaxTotalMemoryMB: tc.quota}
 			b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
 			b.f.infoKind, b.f.memTotal = tc.infoKind, host<<20+4096
-			if tc.infoKind == "" {
+			if tc.infoKind == "negative" {
+				b.f.infoKind, b.f.memTotal = "docker", -(2*host)<<20
+			}
+			if tc.infoKind != "docker" {
 				local := localHost
 				t.Cleanup(func() { localHost = local })
 				localHost.memoryMB = host
@@ -669,8 +674,12 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 				b.start(two)
 				b.has("the second", two, 1, tc.wantTwo)
 			}
-			if st, err := b.m.PodStatus(ctx, one); err != nil || (tc.max != tc.wantOne && st.QuotaMemoryCapMB != tc.wantOne) || st.MemoryLimitMB != tc.wantOne {
-				t.Errorf("status %+v, %v; want a cap of %d MiB", st, err, tc.wantOne)
+			byQuota := tc.wantOne
+			if tc.max > 0 {
+				byQuota = 0 // here it is the maximum, at most the host's
+			}
+			if st, err := b.m.PodStatus(ctx, one); err != nil || st.QuotaMemoryCapMB != byQuota || st.MemoryLimitMB != tc.wantOne {
+				t.Errorf("status %+v, %v; want a cap of %d MiB, %d for the quota", st, err, tc.wantOne, byQuota)
 			}
 			// A restart counts what the container has.
 			b.m = b.restartedManager()

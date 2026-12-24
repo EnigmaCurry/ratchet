@@ -35,13 +35,13 @@ func (s *Server) registerMatrixRoutes(authed *http.ServeMux) {
 	}))
 }
 
-func (s *Server) writeMatrixError(w http.ResponseWriter, err error) {
+func (s *Server) writeMatrixError(w http.ResponseWriter, r *http.Request, err error) {
 	var ue *matrix.UserError
 	if errors.As(err, &ue) {
 		writeError(w, ue.Status, ue.Message)
 		return
 	}
-	s.writeStoreError(w, err)
+	s.writeOperationError(w, r, "matrix", err)
 }
 
 // withMatrixPod authorizes a Pod's owner, runs action if there is one, and
@@ -58,13 +58,13 @@ func (s *Server) withMatrixPod(action func(r *http.Request, pod model.Pod) error
 		}
 		if action != nil {
 			if err := action(r, pod); err != nil {
-				s.writeMatrixError(w, err)
+				s.writeMatrixError(w, r, err)
 				return
 			}
 		}
 		st, err := s.deps.Matrix.PodStatus(r.Context(), pod)
 		if err != nil {
-			s.writeMatrixError(w, err)
+			s.writeMatrixError(w, r, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, st)
@@ -74,7 +74,7 @@ func (s *Server) withMatrixPod(action func(r *http.Request, pod model.Pod) error
 func (s *Server) writeAccountMatrix(w http.ResponseWriter, r *http.Request, userID string) {
 	st, err := s.deps.Matrix.AccountStatus(r.Context(), userID)
 	if err != nil {
-		s.writeMatrixError(w, err)
+		s.writeMatrixError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -100,7 +100,7 @@ func (s *Server) handleStartMatrixLink(w http.ResponseWriter, r *http.Request) {
 	}
 	mxid, err := s.deps.Matrix.ParseMXID(req.MXID)
 	if err != nil {
-		s.writeMatrixError(w, err)
+		s.writeMatrixError(w, r, err)
 		return
 	}
 	// Limited per user and per canonical target MXID, so nobody can be flooded
@@ -110,7 +110,7 @@ func (s *Server) handleStartMatrixLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Matrix.StartLink(r.Context(), u.ID, mxid); err != nil {
-		s.writeMatrixError(w, err)
+		s.writeMatrixError(w, r, err)
 		return
 	}
 	s.writeAccountMatrix(w, r, u.ID)
@@ -129,7 +129,7 @@ func (s *Server) handleVerifyMatrixLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.deps.Matrix.VerifyLink(r.Context(), u.ID, req.Code); err != nil {
-		s.writeMatrixError(w, err)
+		s.writeMatrixError(w, r, err)
 		return
 	}
 	s.writeAccountMatrix(w, r, u.ID)
@@ -141,7 +141,7 @@ func (s *Server) handleUnlinkMatrix(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.Matrix.Unlink(r.Context(), u.ID); err != nil {
-		s.writeMatrixError(w, err)
+		s.writeMatrixError(w, r, err)
 		return
 	}
 	s.writeAccountMatrix(w, r, u.ID)

@@ -197,7 +197,7 @@ func TestInspectRuntimeAndPodmanHostConfig(t *testing.T) {
 	}
 
 	// Verify UpdateContainerResources omits MemorySwap when SwapLimit=false.
-	if err := mgr.docker.UpdateContainerResources(ctx, "cid-podman-1", ContainerResourcesUpdate{
+	if _, err := mgr.docker.UpdateContainerResources(ctx, "cid-podman-1", ContainerResourcesUpdate{
 		Memory:     1024 << 20,
 		MemorySwap: rt.MemorySwapFor(1024 << 20),
 	}); err != nil {
@@ -293,7 +293,7 @@ func TestUpdateContainerResourcesSerializesPodmanCPUQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.docker.UpdateContainerResources(context.Background(), "cid-1", ContainerResourcesUpdate{
+	if _, err := m.docker.UpdateContainerResources(context.Background(), "cid-1", ContainerResourcesUpdate{
 		CPUPeriod: 100_000,
 		CPUQuota:  250_000,
 	}); err != nil {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,258 @@ type runningPodUsage struct {
 	containerName string
 	containerID   string
 	podCaps
+	// unsettled is set while podCaps are only those reserved for a change that failed.
+	unsettled bool
+	// late are the changes of the container's caps that were given up.
+	late []lateUpdate
+	// had are the caps that the container had before one of those, or before the change that
+	// left it unsettled: it can still get, or has got, others (putBackLocked).
+	had *podCaps
+	// waits is set while the container is still to get caps back, at a later occasion, and
+	// warned once the log says so.
+	waits, warned bool
+}
+
+// lateUpdate is a change of a container's caps that was given up although the engine can
+// still carry it out: an inspection that shows the old ones proves nothing until the engine
+// is done with it. A cap of 0 is not changed.
+type lateUpdate struct {
+	*engineAnswer
+	caps podCaps
+}
+
+// countedCaps are the caps with which u counts against the quota: the largest that its
+// container has or can get by itself.
+func (u runningPodUsage) countedCaps() podCaps {
+	c := u.podCaps
+	for _, l := range u.late {
+		if l.caps.cpus > 0 {
+			c.cpus = largerCap(c.cpus, l.caps.cpus)
+		}
+		if l.caps.memoryMB > 0 {
+			c.memoryMB = largerCap(c.memoryMB, l.caps.memoryMB)
+		}
+	}
+	return c
+}
+
+func (m *SandboxManager) addLateUpdate(pod model.Pod, l lateUpdate) {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	u, ok := m.runningPods[podKey(pod)]
+	if ok {
+		u.late = append(slices.Clip(u.late), l)
+		m.runningPods[podKey(pod)] = u
+	}
+	if !ok || m.stopping {
+		l.cancel()
+	}
+}
+
+// updateOpen reports whether the engine can still carry out a change of the caps of the
+// Pod's container that was given up. Another one is not sent then: which of the two would
+// win is open, and an engine that hangs would collect them.
+func (m *SandboxManager) updateOpen(pod model.Pod) bool {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	return slices.ContainsFunc(m.runningPods[podKey(pod)].late, func(l lateUpdate) bool { return !l.over() })
+}
+
+// forgetRunningPodLocked removes a Pod's entry, and ends the changes of its container's caps
+// that are still open: the container is gone. Caller must hold m.runningMu.
+func (m *SandboxManager) forgetRunningPodLocked(key string) {
+	for _, l := range m.runningPods[key].late {
+		l.cancel()
+	}
+	delete(m.runningPods, key)
+}
+
+// endLateUpdates ends the open changes of caps, and those given up from now on, because
+// Ratchet stops.
+func (m *SandboxManager) endLateUpdates() {
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	m.stopping = true
+	for _, u := range m.runningPods {
+		for _, l := range u.late {
+			l.cancel()
+		}
+	}
+}
+
+// setHadLocked notes the caps that the Pod's container had before a change that is still
+// open. An earlier one counts: had can be what that made of the container. Caller must hold
+// m.runningMu.
+func (m *SandboxManager) setHadLocked(key string, had podCaps) {
+	if u, ok := m.runningPods[key]; ok && u.had == nil && (u.unsettled || len(u.late) > 0) {
+		u.had = &had
+		m.runningPods[key] = u
+	}
+}
+
+// openUpdates are those of late that the engine can still carry out.
+func openUpdates(late []lateUpdate) []lateUpdate {
+	return slices.DeleteFunc(slices.Clone(late), func(l lateUpdate) bool { return l.over() })
+}
+
+// settleCapsLocked enters the Pod with the caps that its container has, if a change of them
+// failed and the engine is now done with it. If the container has got the new ones, it gets
+// those back that it should have (putBackLocked). Caller must hold the Pod's ps.mu.
+func (m *SandboxManager) settleCapsLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	key := podKey(pod)
+	m.runningMu.Lock()
+	u := m.runningPods[key]
+	m.runningMu.Unlock()
+	// First which are over, then the inspection: it shows what those did.
+	pending := openUpdates(u.late)
+	if u.containerID == "" || (!u.unsettled && !u.waits && len(pending) == len(u.late)) {
+		return
+	}
+	insp, err := m.docker.InspectContainer(ctx, u.containerID)
+	if err != nil || !insp.State.Running {
+		return // the start, the reaper or the quota check sees to one that is gone
+	}
+	if len(pending) == 0 && u.had != nil && m.putBackLocked(ctx, ps, pod, insp, *u.had) {
+		return
+	}
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	if now, ok := m.runningPods[key]; ok && now.seq == u.seq {
+		now.podCaps, now.unsettled, now.late = containerCaps(insp), false, pending
+		if len(pending) == 0 {
+			now.waits, now.warned = false, false
+		}
+		m.runningPods[key] = now
+	}
+}
+
+// putBackLocked is for a container that has got other caps than it had, by a change that was
+// given up and not stored. Where they differ from had, it gets the limit that is stored now
+// or, if the Pod has none, what it had, as by a change of the Pod's limits. A cap that is to
+// go altogether needs a new container: an idle one is removed for that, a busy one keeps it
+// until it is idle. It reports false if there is nothing to do. If the outcome is open, or
+// something else is in the way for now, it is tried again at the next occasion; not if the
+// container cannot have the caps, for it is over the quota meanwhile or the engine refuses.
+// Caller must hold ps.mu.
+func (m *SandboxManager) putBackLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect, had podCaps) bool {
+	has := containerCaps(insp)
+	if has == had {
+		return false // the engine did not make the change, whatever is stored
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, noSlotWaitKey{}, true), reapProbeTimeout)
+	defer cancel()
+	entry := func(change func(u *runningPodUsage)) {
+		m.runningMu.Lock()
+		defer m.runningMu.Unlock()
+		if u, ok := m.runningPods[podKey(pod)]; ok {
+			change(&u)
+			m.runningPods[podKey(pod)] = u
+		}
+	}
+	warn := func(err error) {
+		log.Printf("ratchet [WARN] Pod %q: put its limits back after a change that the engine carried out too late: %v", podKey(pod), err)
+	}
+	later := func(err error) bool {
+		entry(func(u *runningPodUsage) {
+			if !u.warned {
+				warn(err)
+			}
+			u.pod, u.had, u.waits, u.warned = pod, &had, true, true
+		})
+		return true
+	}
+
+	stored, known, err := m.storedLimits(ctx, pod)
+	if err != nil {
+		return later(err)
+	}
+	if known {
+		pod.CPULimit, pod.MemoryLimitMB = stored.CPULimit, stored.MemoryLimitMB
+	}
+	target := had
+	if limits := m.limits(pod); known {
+		target = podCaps{cpus: putBackTo(has.cpus, had.cpus, limits.cpus), memoryMB: putBackTo(has.memoryMB, had.memoryMB, limits.memoryMB)}
+	}
+	uncapCPUs, uncapMemory := target.cpus <= 0 && has.cpus > 0, target.memoryMB <= 0 && has.memoryMB > 0
+	uncap := uncapCPUs || uncapMemory
+	if uncap && m.idleLocked(ctx, ps, insp.ID) {
+		if err := m.removeIdleLocked(ctx, ps, pod, insp.ID); err != nil {
+			return later(err)
+		}
+		return true
+	}
+	if uncapCPUs {
+		target.cpus = has.cpus
+	}
+	if uncapMemory {
+		target.memoryMB = has.memoryMB
+	}
+	// settled enters the container as it is now: only a cap that is to go is left to do.
+	settled := func(has podCaps) bool {
+		entry(func(u *runningPodUsage) {
+			rest := has
+			if uncapCPUs {
+				rest.cpus = 0
+			}
+			if uncapMemory {
+				rest.memoryMB = 0
+			}
+			u.pod, u.podCaps, u.unsettled, u.late, u.had, u.waits = pod, has, false, openUpdates(u.late), &rest, uncap
+			if uncap && !u.warned {
+				warn(errors.New("it had none, which only a new container can have, so it keeps the late ones until it is idle"))
+			}
+			u.warned = uncap
+		})
+		return true
+	}
+	if target == has {
+		return settled(has)
+	}
+
+	want := pod
+	want.CPULimit, want.MemoryLimitMB = target.cpus, target.memoryMB
+	caps, _, err := m.reserveLimits(ctx, want, has)
+	if err != nil {
+		var tooMany *hostCPUsError
+		if !errors.Is(err, model.ErrUserQuotaExceeded) && !errors.As(err, &tooMany) {
+			return later(err)
+		}
+		warn(err)
+		return settled(has)
+	}
+	now, runs, err := m.updateCapsLocked(ctx, ps, pod, insp, caps)
+	switch {
+	case err == nil && !runs:
+		return true // it starts with the right ones
+	case errors.Is(err, errUpdateOpen):
+		return later(err)
+	case err != nil:
+		warn(err)
+		m.recountLocked(ctx, pod, insp, err)
+		open := false
+		entry(func(u *runningPodUsage) {
+			now = u.podCaps
+			if open = u.unsettled; open {
+				u.had = &had
+			}
+		})
+		if !open {
+			settled(now)
+		}
+	default:
+		settled(now)
+	}
+	m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true))
+	return true
+}
+
+// putBackTo is the cap that a container gets back which has has and had had, if limit is
+// stored. 0 is none.
+func putBackTo[T int64 | float64](has, had, limit T) T {
+	if has == had || limit <= 0 {
+		return had
+	}
+	return limit
 }
 
 // podCaps is the CPUs, in whole steps (cpuSteps), and the memory that a container may
@@ -71,18 +324,78 @@ func localMemoryMB(path string) int64 {
 	return model.MaxMemoryLimitMB
 }
 
-// engineHost is what the engine's host has: the most that a Pod without a limit is given
-// of a quota. Docker refuses more CPUs. More memory would be of no use to the Pod, and
-// would count as taken: a large quota would be used up by one Pod.
+// engineHost is what the engine's host has: the most that a Pod gets of a quota, or of the
+// operator's numbers, without a limit of its own. Docker refuses more CPUs. More memory
+// would be of no use to the Pod, and would count as taken: a large quota would be used up
+// by one Pod.
 func (m *SandboxManager) engineHost(ctx context.Context) podCaps {
-	host, info := localHost, m.RuntimeInfo(ctx)
-	if info.CPUs > 0 {
-		host.cpus = float64(info.CPUs)
+	m.RuntimeInfo(ctx)
+	host := m.knownHost()
+	m.warnAboveHost("CPUS", "CPUs", m.cfg.MaxPodCPUs, m.cfg.DefaultPodCPUs, host.cpus)
+	m.warnAboveHost("MEMORY_MB", "MiB of memory", float64(m.cfg.MaxPodMemoryMB), float64(m.cfg.DefaultPodMemoryMB), float64(host.memoryMB))
+	return host
+}
+
+// warnAboveHost logs once that the operator's maximum or default for a Pod is above what
+// the engine's host has, and again only if that turns out to be another number.
+func (m *SandboxManager) warnAboveHost(suffix, unit string, maximum, def, host float64) {
+	for _, v := range []struct {
+		name  string
+		value float64
+	}{{"RATCHET_POD_MAX_", maximum}, {"RATCHET_POD_DEFAULT_", def}} {
+		if v.value <= host {
+			continue
+		}
+		if _, warned := m.hostWarned.LoadOrStore(fmt.Sprint(v.name, suffix, host), true); !warned {
+			log.Printf("ratchet [WARN] %s%s=%s is above the %s %s of the container host and counts as that; write 0 to set none",
+				v.name, suffix, strconv.FormatFloat(v.value, 'f', -1, 64), strconv.FormatFloat(host, 'f', -1, 64), unit)
+		}
 	}
-	if mb := info.MemoryBytes >> 20; mb > 0 {
-		host.memoryMB = mb
+}
+
+// knownHost is engineHost without asking the engine: what it said last, and what Ratchet's
+// own host has only for what it never said. So a probe that fails lowers no cap.
+func (m *SandboxManager) knownHost() podCaps {
+	m.rtMu.Lock()
+	defer m.rtMu.Unlock()
+	host := m.rtHost
+	if host.cpus <= 0 {
+		host.cpus = localHost.cpus
+	}
+	if host.memoryMB <= 0 {
+		host.memoryMB = localHost.memoryMB
 	}
 	return host
+}
+
+// checkHostCPUs returns a *hostCPUsError if the engine will refuse pod's container with these
+// CPUs, as Docker does with more than its host has; Podman takes any number. What the engine
+// said before can be old, so it is asked again. If it does not say what it is, or has, the
+// container is left to it.
+func (m *SandboxManager) checkHostCPUs(ctx context.Context, pod model.Pod, cpus float64) error {
+	m.rtMu.Lock()
+	host := m.rtHost.cpus
+	m.rtMu.Unlock()
+	if host <= 0 || cpus <= host {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, runtimeProbeTimeout)
+	defer cancel()
+	if kind, err := m.docker.ProbeRuntimeKind(ctx); err != nil || kind != "docker" {
+		return nil
+	}
+	info, err := m.docker.InspectRuntime(ctx)
+	if err != nil || info.CPUs <= 0 {
+		return nil
+	}
+	host = float64(info.CPUs)
+	m.rtMu.Lock()
+	m.rtHost.cpus = host
+	m.rtMu.Unlock()
+	if cpus <= host {
+		return nil
+	}
+	return &hostCPUsError{cpus: max(cpus, pod.CPULimit), host: strconv.Itoa(info.CPUs)}
 }
 
 // limits are the limits of pod's own, or the operator's default for a Pod: what a quota
@@ -242,6 +555,32 @@ func (m *SandboxManager) SetPodLister(fn func(ctx context.Context) ([]model.Pod,
 	m.counting = make(chan struct{}, 1)
 }
 
+// SetPodLookup registers a callback that returns a Pod as it is stored. What a caller of
+// the manager knows of a Pod can be older: a turn has it from its start.
+func (m *SandboxManager) SetPodLookup(fn func(ctx context.Context, podID string) (model.Pod, error)) {
+	m.quotaMu.Lock()
+	defer m.quotaMu.Unlock()
+	m.podLookup = fn
+}
+
+// storedLimits returns pod with the limits that are stored for it. ok is false if there is
+// no SetPodLookup. New limits are stored under ps.mu (ChangePodLimits), so for its holder
+// they stay the same.
+func (m *SandboxManager) storedLimits(ctx context.Context, pod model.Pod) (_ model.Pod, ok bool, err error) {
+	m.quotaMu.RLock()
+	fn := m.podLookup
+	m.quotaMu.RUnlock()
+	if fn == nil {
+		return pod, false, nil
+	}
+	stored, err := fn(ctx, pod.ID)
+	if err != nil {
+		return pod, false, fmt.Errorf("read the Pod's stored limits: %w", err)
+	}
+	pod.CPULimit, pod.MemoryLimitMB = stored.CPULimit, stored.MemoryLimitMB
+	return pod, true, nil
+}
+
 // countTimeout bounds one attempt of CountRunningPods.
 const countTimeout = 30 * time.Second
 
@@ -359,13 +698,17 @@ func (m *SandboxManager) adoptRunningPods(ctx context.Context, wg *sync.WaitGrou
 }
 
 // adoptLocked makes ps know the container of a Pod that counts against the
-// quota but was not used, or looked at, since this process started. Caller must hold
-// ps.mu.
+// quota but was not used, or looked at, since this process started, and settles the caps
+// of one that is known. Caller must hold ps.mu.
 func (m *SandboxManager) adoptLocked(ctx context.Context, ps *podState) {
 	m.runningMu.Lock()
 	u, ok := m.runningPods[ps.key]
 	m.runningMu.Unlock()
-	if !ok || ps.containerID != "" {
+	if !ok {
+		return
+	}
+	if ps.containerID != "" {
+		m.settleCapsLocked(ctx, ps, u.pod)
 		return
 	}
 	insp, err := m.inspectPodContainer(ctx, u.pod)
@@ -429,6 +772,28 @@ func (m *SandboxManager) recordRunningPod(pod model.Pod, cid string, caps podCap
 	m.setRunningIDLocked(podKey(pod), cid)
 }
 
+// recordChangedPod is recordRunningPod after a change of pod's limits: what the container
+// has now is what it goes back to, not what it had before. A cap that is still to go stays
+// so, unless the Pod has a limit now.
+func (m *SandboxManager) recordChangedPod(pod model.Pod, cid string, caps podCaps) {
+	m.recordRunningPod(pod, cid, caps)
+	m.runningMu.Lock()
+	defer m.runningMu.Unlock()
+	u := m.runningPods[podKey(pod)]
+	if u.had == nil {
+		return
+	}
+	had, limits := caps, m.limits(pod)
+	if u.waits && u.had.cpus <= 0 && limits.cpus <= 0 {
+		had.cpus = 0
+	}
+	if u.waits && u.had.memoryMB <= 0 && limits.memoryMB <= 0 {
+		had.memoryMB = 0
+	}
+	u.had, u.waits = &had, had != caps
+	m.runningPods[podKey(pod)] = u
+}
+
 // setRunningIDLocked notes which container an entry is for, if there is one. Caller must
 // hold m.runningMu.
 func (m *SandboxManager) setRunningIDLocked(key, cid string) {
@@ -450,21 +815,29 @@ func containerCaps(insp *ContainerInspect) podCaps {
 	return c
 }
 
-// setRunningPodLocked replaces pod's entry, except the container's id, and returns its
-// seq. Caller must hold m.runningMu.
+// setRunningPodLocked replaces pod's entry, except what is known of its container (the id
+// and the late updates), and returns its seq. Caller must hold m.runningMu.
 func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps podCaps) uint64 {
 	if m.runningPods == nil {
 		m.runningPods = map[string]runningPodUsage{}
 	}
 	m.runningSeq++
+	old := m.runningPods[podKey(pod)]
+	if len(old.late) == 0 && !old.waits {
+		old.had, old.warned = nil, false
+	}
 	m.runningPods[podKey(pod)] = runningPodUsage{
 		seq:           m.runningSeq,
 		booting:       booting,
 		pod:           pod,
 		ownerUserID:   quotaOwner(pod),
 		containerName: PodContainerName(pod),
-		containerID:   m.runningPods[podKey(pod)].containerID,
+		containerID:   old.containerID,
 		podCaps:       caps,
+		late:          old.late,
+		had:           old.had,
+		waits:         old.waits,
+		warned:        old.warned,
 	}
 	return m.runningSeq
 }
@@ -475,7 +848,7 @@ func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
 	if m.runningPods[key].seq == seq {
-		delete(m.runningPods, key)
+		m.forgetRunningPodLocked(key)
 	}
 }
 
@@ -524,7 +897,7 @@ func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids 
 // container known not to run.
 func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 	m.runningMu.Lock()
-	delete(m.runningPods, podKey(pod))
+	m.forgetRunningPodLocked(podKey(pod))
 	m.runningMu.Unlock()
 }
 
@@ -537,10 +910,14 @@ func (m *SandboxManager) clearRunningPod(pod model.Pod) {
 // that did not happen. runningMu is held only to look at the entries, never while waiting
 // for the engine or another lock.
 func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (caps podCaps, release func(), err error) {
+	host := m.engineHost(ctx)
 	if err := m.checkLimits(pod); err != nil {
 		return podCaps{}, nil, err
 	}
 	caps = m.limits(pod)
+	if err := m.checkHostCPUs(ctx, pod, caps.cpus); err != nil {
+		return podCaps{}, nil, err
+	}
 	most := m.effectiveCaps(pod)
 	owner := quotaOwner(pod)
 	if owner == "" {
@@ -551,7 +928,6 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 	if err != nil {
 		return podCaps{}, nil, err
 	}
-	host := m.engineHost(ctx)
 
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
@@ -637,6 +1013,7 @@ func (m *SandboxManager) usedByOthersLocked(owner, selfKey string) quotaUse {
 		if k == selfKey || u.ownerUserID != owner {
 			continue
 		}
+		u.podCaps = u.countedCaps()
 		sum.pods++
 		sum.cpus += u.cpus
 		sum.memoryMB += min(u.memoryMB, math.MaxInt64-sum.memoryMB)
@@ -716,7 +1093,8 @@ func (q UserQuota) remainingCPUs(used quotaUse, most float64) (float64, error) {
 	return left / 1e5, nil
 }
 
-// remainingMemoryMB is remainingCPUs for the memory.
+// remainingMemoryMB is remainingCPUs for the memory. The host, too, must have the least
+// that a Pod needs.
 func (q UserQuota) remainingMemoryMB(used quotaUse, most int64) (int64, error) {
 	if used.memory.noCap != "" {
 		return 0, used.memory.uncappedError(used.owner, "memory")
@@ -725,6 +1103,11 @@ func (q UserQuota) remainingMemoryMB(used quotaUse, most int64) (int64, error) {
 	if left < minQuotaMemoryMB {
 		return 0, used.memory.fullError(used.owner, fmt.Sprintf("too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
 			used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB), "set a memory limit, or have an admin raise the quota")
+	}
+	if most < minQuotaMemoryMB {
+		return 0, &model.UserQuotaError{OwnerUserID: used.owner,
+			Reason: fmt.Sprintf("the container host has too little memory for a Pod without a memory limit (%d MiB, it needs %d)", most, minQuotaMemoryMB),
+			Advice: "set a memory limit"}
 	}
 	return min(left, most, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
 }
@@ -763,15 +1146,22 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 // whole quota: two such containers would else keep each other from getting one. A limit that
 // is cleared becomes, if there is a quota, a cap of cur and what is
 // left; one that was not there before leaves the cap as it is, so it does not grow by
-// itself. Neither is above the operator's maximum. The place taken is the larger of old and new until the caller records what the
-// container then has. before is the Pod as it was counted, for a change that is not made.
+// itself. Neither is above the operator's maximum. The place taken is the larger of old and
+// new until the caller records what the container then has. before is the Pod as it was
+// counted or, if it was not, with what its container has, for a change that is not made.
 // Caller must hold the Pod's ps.mu.
 func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur podCaps) (caps podCaps, before model.Pod, err error) {
+	host := m.engineHost(ctx)
 	if err := m.checkLimits(pod); err != nil {
 		return podCaps{}, pod, err
 	}
 	owner, selfKey := quotaOwner(pod), podKey(pod)
 	want := m.limits(pod)
+	if want.cpus != cur.cpus {
+		if err := m.checkHostCPUs(ctx, pod, want.cpus); err != nil {
+			return podCaps{}, pod, err
+		}
+	}
 	changes := func() (cpus, mem capChange, known bool) {
 		m.runningMu.Lock()
 		defer m.runningMu.Unlock()
@@ -784,7 +1174,6 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	}
 	cpus, mem, known := changes()
 	var q UserQuota
-	var host podCaps
 	takesMore := func(c capChange) bool { return c == capRaise || c == capRemain }
 	if owner != "" {
 		if takesMore(cpus) || takesMore(mem) || (!known && (want.cpus <= 0 || want.memoryMB <= 0)) {
@@ -792,7 +1181,6 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 				return podCaps{}, pod, err
 			}
 			cpus, mem, _ = changes() // the count can have found the Pod
-			host = m.engineHost(ctx)
 		} else if cpus != capSet || mem != capSet {
 			if q, err = m.effectiveUserQuota(ctx, owner); err != nil {
 				return podCaps{}, pod, err
@@ -837,6 +1225,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 		return podCaps{}, pod, err
 	}
 	before = pod
+	before.CPULimit, before.MemoryLimitMB = cur.cpus, cur.memoryMB
 	if u, ok := m.runningPods[selfKey]; ok {
 		before = u.pod
 	}

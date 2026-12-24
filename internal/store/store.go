@@ -6,9 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +19,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // ErrNotFound is returned when a requested entity does not exist. It wraps
@@ -428,6 +430,16 @@ func validateSlugOrName(v, what string) error {
 func IsForeignKeyViolation(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
 }
+
+// IsStoreError reports whether err is surely the store's: SQLite's own, or one with the
+// text of the store or of database/sql, also within another. The store passes some errors
+// on as they come (a context's, a file's); those are not told from others.
+func IsStoreError(err error) bool {
+	var refused *sqlite.Error
+	return errors.As(err, &refused) || (err != nil && storeErrorText.MatchString(err.Error()))
+}
+
+var storeErrorText = regexp.MustCompile(`(^|: )(store|sql): `)
 
 func isUniqueViolation(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")

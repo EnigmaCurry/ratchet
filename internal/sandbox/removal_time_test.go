@@ -18,15 +18,19 @@ import (
 func hangingEngine(t *testing.T, m *SandboxManager, f *fakeDocker, hangs func(r *http.Request) bool) (hang *atomic.Bool) {
 	t.Helper()
 	hang = &atomic.Bool{}
+	over := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hang.Load() && hangs(r) {
 			_, _ = io.Copy(io.Discard, r.Body) // to its end, or a lost client goes unnoticed
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-over: // an update goes on without its caller
+			}
 			return
 		}
 		f.ServeHTTP(w, r)
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(over); srv.Close() })
 	dc, err := NewDockerClient(srv.URL)
 	if err != nil {
 		t.Fatal(err)

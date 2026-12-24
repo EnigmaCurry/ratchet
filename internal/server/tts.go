@@ -523,7 +523,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	} else {
 		summary, err := s.summarizeMessageForSpeech(r.Context(), pod, effBot, style, msg)
 		if err != nil {
-			s.writeStoreError(w, err)
+			s.writeOperationError(w, r, "tts", err)
 			return
 		}
 		chunks = []string{summary}

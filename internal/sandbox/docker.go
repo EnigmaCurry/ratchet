@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,6 +62,36 @@ func (e *DockerError) Is(target error) bool {
 		return e.Status == http.StatusConflict
 	}
 	return false
+}
+
+// hostCPUsError is that the engine makes no container with more CPUs than its host has, in
+// words for the Pod's user. refused is its answer, if it was asked.
+type hostCPUsError struct {
+	cpus    float64
+	host    string
+	refused error
+}
+
+func (e *hostCPUsError) Error() string {
+	return fmt.Sprintf("the Pod's limit of %v CPUs is more than the %s of the container host; set a lower one in the Pod's settings", e.cpus, e.host)
+}
+
+func (e *hostCPUsError) Unwrap() error { return e.refused }
+
+// hostCPUs is in Docker's answer to a container with more CPUs than there are. Podman
+// takes any number.
+var hostCPUs = regexp.MustCompile(`(?i)range of cpus is from .* only (\d+) cpus? available`)
+
+// asHostCPUsError returns err, the engine's answer to a container of a Pod with this limit,
+// as a *hostCPUsError if it is one. That is only for what checkHostCPUs could not tell before.
+func asHostCPUsError(err error, cpus float64) error {
+	var refused *DockerError
+	if errors.As(err, &refused) {
+		if host := hostCPUs.FindStringSubmatch(refused.Message); host != nil {
+			return &hostCPUsError{cpus: cpus, host: host[1], refused: refused}
+		}
+	}
+	return err
 }
 
 // ExecConfig configures an exec instance created against a container.
@@ -228,6 +259,8 @@ type DockerClient struct {
 
 	lateMu sync.Mutex
 	late   map[chan struct{}]string // creates given up and not answered yet: resource name
+
+	updates chan struct{} // has an element for each open UpdateContainerResources request
 }
 
 // withInstanceLabels returns labels plus the client's instance labels (which
@@ -248,7 +281,7 @@ func (c *DockerClient) withInstanceLabels(labels map[string]string) map[string]s
 
 // NewDockerClient builds a client from a DockerHost value.
 func NewDockerClient(host string) (*DockerClient, error) {
-	c := &DockerClient{}
+	c := &DockerClient{updates: make(chan struct{}, maxOpenUpdates)}
 	tr := &http.Transport{
 		// Docker Engine speaks HTTP/1.1; disable HTTP/2 (ALPN) so hijacked
 		// upgrade requests always behave like the moby client expects.
@@ -904,8 +937,77 @@ func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
 	})
 }
 
-// UpdateContainerResources updates CPU/memory cgroup limits on an existing container.
-func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) error {
+// engineAnswer is what became of a request that goes on without its caller.
+type engineAnswer struct {
+	cancel context.CancelFunc // ends the request, for one whose outcome matters no more
+	done   chan struct{}      // closed when the request has ended, so the rest may be read
+	err    error
+	ended  time.Time
+}
+
+// brokenSettle is for how long an engine is taken to be still at work on a request after
+// the connection broke, which leaves its answer unknown. A variable for tests.
+var brokenSettle = 30 * time.Second
+
+// over reports whether the engine does nothing more for the request.
+func (a *engineAnswer) over() bool {
+	select {
+	case <-a.done:
+	default:
+		return false
+	}
+	var answered *DockerError
+	return a.err == nil || errors.As(a.err, &answered) || time.Since(a.ended) >= brokenSettle
+}
+
+// maxOpenUpdates is how many UpdateContainerResources requests can be open together, given
+// up or not. An engine answers one in milliseconds; one that hangs on them would else
+// collect them for as long as lateCreateLimit.
+const maxOpenUpdates = 16
+
+// updateSlotWait is how long another update waits for one of those to end. A variable for
+// tests.
+var updateSlotWait = 5 * time.Second
+
+// errUpdateOpen is that a change of a container's caps was not sent because the engine has
+// yet to answer earlier ones.
+var errUpdateOpen = errors.New("the container engine has not answered an earlier change of limits yet; try again later, or stop the Pod first")
+
+// noSlotWaitKey is set in a context whose update is not to wait for one of the open ones to
+// end.
+type noSlotWaitKey struct{}
+
+// updateSlot takes the place of one more update, until release.
+func (c *DockerClient) updateSlot(ctx context.Context) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release = func() { <-c.updates }
+	select {
+	case c.updates <- struct{}{}:
+		return release, nil
+	default:
+	}
+	if ctx.Value(noSlotWaitKey{}) != nil {
+		return nil, errUpdateOpen
+	}
+	timer := time.NewTimer(updateSlotWait)
+	defer timer.Stop()
+	select {
+	case c.updates <- struct{}{}:
+		return release, nil
+	case <-timer.C:
+		return nil, errUpdateOpen
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// UpdateContainerResources updates CPU/memory cgroup limits on an existing container. When
+// ctx ends it returns at once, but the request goes on (for lateCreateLimit at most): the
+// engine can still carry it out, and late tells when it no longer will. late is nil if the
+// engine answered, or was not asked: errUpdateOpen if too many are open.
+func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) (late *engineAnswer, err error) {
 	body := map[string]any{}
 	if res.Memory > 0 {
 		body["Memory"] = res.Memory
@@ -923,10 +1025,30 @@ func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, 
 		body["CpuQuota"] = res.CPUQuota
 	}
 	if len(body) == 0 {
-		return nil
+		return nil, nil
 	}
-	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
-	return err
+	release, err := c.updateSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lateCreateLimit)
+	a := &engineAnswer{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer cancel()
+		_, a.err = c.doJSON(rctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
+		a.ended = time.Now()
+		release()
+		close(a.done)
+	}()
+	select {
+	case <-a.done:
+		if a.over() {
+			return nil, a.err
+		}
+		return a, a.err
+	case <-ctx.Done():
+		return a, ctx.Err()
+	}
 }
 
 // RemoveContainer removes a container, optionally forcing it.
