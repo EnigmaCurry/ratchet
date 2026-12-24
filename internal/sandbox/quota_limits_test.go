@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -222,6 +221,9 @@ func TestLimitsNotChangedCountAsTheyAre(t *testing.T) {
 			t.Fatalf("%v, stored %v", err, stored)
 		}
 		b.counts("the engine failed", b.a, 2, 512) // it can have done either
+		if u, _ := b.counted(b.a); u.containerID != containerOf(b.m, b.a) {
+			t.Errorf("counted for container %q, want %q", u.containerID, containerOf(b.m, b.a))
+		}
 		b.f.requestHook = nil
 		b.start(b.a)
 		b.counts("used again", b.a, 1, 512)
@@ -294,6 +296,12 @@ func TestCPULimitsAreWholeSteps(t *testing.T) {
 			t.Errorf("%v CPUs become %v, want %v", cpus, got, want)
 		}
 	}
+	// A container made by another version, or changed outside, can have parts of a step.
+	c := &ContainerInspect{}
+	c.HostConfig.NanoCPUs = 166_666_667
+	if got, _ := m.containerLimits(pods[0], c); got != 0.16666 {
+		t.Errorf("a container with 166666667 nano CPUs counts with %v, want 0.16666", got)
+	}
 	// As numbers, three tenths add up to a little more than 0.3.
 	tenth, q := 0.1, UserQuota{MaxTotalCPUs: 0.3}
 	if err := q.checkCPUs(tenth+tenth, tenth); err != nil {
@@ -355,71 +363,9 @@ func TestLimitsOutOfRangeAreRefused(t *testing.T) {
 	x, y := withLimits(testPod("x"), 0, 1), withLimits(testPod("y"), 0, 1)
 	x.OwnerUserID, y.OwnerUserID = "u", "u"
 	b.start(x, y)
-	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64))
-	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64))
+	b.m.recordRunningPod(withLimits(x, 0, math.MaxInt64), "")
+	b.m.recordRunningPod(withLimits(y, 0, math.MaxInt64), "")
 	if err := b.m.EnsurePodResources(ctx, b.a); !errors.Is(err, model.ErrUserQuotaExceeded) {
 		t.Errorf("beside them: %v, want ErrUserQuotaExceeded", err)
-	}
-}
-
-// TestRenamedPodLeavesNoContainer: the container has the Pod's slug in its name. The old
-// one goes when that changes, also if this process has not looked at it since it started,
-// and if it cannot be removed it stays counted, and goes later.
-func TestRenamedPodLeavesNoContainer(t *testing.T) {
-	ctx := context.Background()
-	for _, tracked := range []bool{true, false} {
-		for _, fails := range []bool{false, true} {
-			b := newLimitsBench(t)
-			b.a = withLimits(b.a, 2, 512)
-			b.start(b.a)
-			if !tracked {
-				m, err := NewManager(b.m.cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
-				m.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{b.a, b.b}, nil })
-				if err := m.CountRunningPods(ctx); err != nil {
-					t.Fatal(err)
-				}
-				b.m = m
-			}
-			if fails {
-				b.f.requestHook = func(method, _ string) int {
-					if method == http.MethodDelete {
-						return http.StatusInternalServerError
-					}
-					return 0
-				}
-			}
-			renamed := b.a
-			renamed.Slug = "renamed"
-			if _, err := b.m.ChangePodLimits(ctx, b.a, func(context.Context) (model.Pod, error) { return renamed, nil }); err != nil {
-				t.Fatal(err)
-			}
-			if b.f.runs(b.a) != fails {
-				t.Errorf("tracked %v, removal fails %v: the old container runs %v", tracked, fails, b.f.runs(b.a))
-			}
-			if err := b.m.EnsurePodResources(ctx, b.b); errors.Is(err, model.ErrUserQuotaExceeded) != fails {
-				t.Errorf("tracked %v, removal fails %v: another start: %v", tracked, fails, err)
-			}
-			if fails {
-				if containerOf(b.m, b.a) == "" {
-					t.Errorf("tracked %v: the old container is forgotten", tracked)
-				}
-				b.f.requestHook = nil
-				idleFor(b.m.getPodState(podKey(b.a)), 24*time.Hour)
-				b.m.reapPass(ctx)
-				if b.f.runs(b.a) {
-					t.Errorf("tracked %v: the reaper left the old container", tracked)
-				}
-				continue
-			}
-			for name := range b.f.containers {
-				if name == PodContainerName(b.a) || name == PodFirewallContainerName(b.a) {
-					t.Errorf("tracked %v: %s is left", tracked, name)
-				}
-			}
-		}
 	}
 }

@@ -34,6 +34,10 @@ var ErrEncryptedPodsUnavailable = errors.New("encrypted pods are unavailable on 
 // approves the image or the owner resets it to the server default.
 var ErrPodImageNotApproved = errors.New("custom sandbox image awaiting admin approval")
 
+// ErrPodSlugFixed refuses another slug for a Pod that exists. Its container, network and
+// workspace volume are named after the slug: with another one the Pod would lose them.
+var ErrPodSlugFixed = errors.New("the slug of a Pod cannot be changed: its workspace is stored under it; change the display name instead")
+
 // ErrPodDeleted is returned by the sandbox for a Pod that is being or has been
 // deleted: nothing is created for it again.
 var ErrPodDeleted = errors.New("pod is being deleted")
@@ -1386,8 +1390,8 @@ type SandboxManager interface {
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
 	ListPodBinaries(ctx context.Context, pod Pod, wake bool) (PodBinariesResponse, error)
 	ApplyPodLimits(ctx context.Context, pod Pod) error
-	// ChangePodLimits stores a Pod's new CPU and memory limits, or its new slug, with
-	// save and applies them, unless the Pod runs and they would take its owner over their quota: then
+	// ChangePodLimits stores a Pod's new CPU and memory limits with save and applies
+	// them, unless the Pod runs and they would take its owner over their quota: then
 	// nothing is stored, and the error is an ErrUserQuotaExceeded.
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)

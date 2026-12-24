@@ -274,6 +274,12 @@ func TestStartGivenUpKeepsItsPlace(t *testing.T) {
 		a, b := testPod("a"), testPod("b")
 		a.OwnerUserID, b.OwnerUserID = "u", "u"
 		a.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline} // no firewall container starts first
+		f.requestHook = func(method, path string) int {
+			if method == http.MethodDelete || (!runs && strings.HasSuffix(path, "/start")) {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
 		ctx, gone := context.WithCancel(context.Background())
 		answer := make(chan struct{})
 		finished := slowEngine(t, m, f, "/start", func(context.Context) { gone(); <-answer })
@@ -290,18 +296,9 @@ func TestStartGivenUpKeepsItsPlace(t *testing.T) {
 		if err := m.EnsurePodResources(context.Background(), b); !errors.Is(err, model.ErrUserQuotaExceeded) {
 			t.Errorf("another start while the engine is at the first: %v, want ErrUserQuotaExceeded", err)
 		}
-		refuse := func(method, path string) int {
-			if method == http.MethodDelete || (!runs && strings.HasSuffix(path, "/start")) {
-				return http.StatusInternalServerError
-			}
-			return 0
-		}
-		f.mu.Lock()
-		f.requestHook = refuse
-		f.mu.Unlock()
 		m.reapPod(context.Background(), ps)
 		if err := m.EnsurePodResources(context.Background(), b); !errors.Is(err, model.ErrUserQuotaExceeded) {
-			t.Errorf("another start after the reaper could not remove the first: %v, want ErrUserQuotaExceeded", err)
+			t.Errorf("another start after the reaper could not remove the first either: %v, want ErrUserQuotaExceeded", err)
 		}
 		release()
 		<-finished

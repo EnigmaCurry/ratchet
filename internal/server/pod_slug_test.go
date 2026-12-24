@@ -2,9 +2,13 @@ package server_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 func TestPodSlugCharsetEnforcedOnCreate(t *testing.T) {
@@ -53,58 +57,46 @@ func TestPodSlugCharsetEnforcedOnCreate(t *testing.T) {
 	}
 }
 
-func TestPodSlugRenameRefusedButLegacyKept(t *testing.T) {
+// TestPodSlugCannotBeChanged: another slug would cost the Pod its workspace. Nothing of a
+// request that asks for one is saved, and the sandbox hears nothing of it.
+func TestPodSlugCannotBeChanged(t *testing.T) {
 	f := newSandboxImageFixture(t)
 	ctx := context.Background()
-
-	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "renameme"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	pod := decodePod(t, rec)
-	path := "/api/pods/" + pod.ID
-
-	for _, slug := range []string{"Bad", "-bad", "bad.dot", "bad\nline", strings.Repeat("c", 64)} {
-		rec = f.do(f.alice.ID, http.MethodPut, path, map[string]any{"slug": slug})
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "pod slug") {
-			t.Fatalf("rename to %q: status=%d body=%s", slug, rec.Code, rec.Body.String())
+	// The store takes slugs from before the rule for new ones. They stay too.
+	for i, slug := range []string{"infra", "-legacy_", strings.Repeat("d", 70)} {
+		pod, err := f.st.CreatePod(ctx, model.Pod{ID: fmt.Sprint("p", i), OwnerUserID: f.alice.ID, CreatedBy: f.alice.ID, Slug: slug, DisplayName: "Before"})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := f.pod(pod.ID).Slug; got != "renameme" {
-			t.Fatalf("refused rename changed slug to %q", got)
+		path := "/api/pods/" + pod.ID
+		for _, other := range []string{"renamed", " renamed ", "INFRA", "bad.dot", slug + "x"} {
+			for _, body := range []map[string]any{
+				{"slug": other, "display_name": "After"},
+				{"slug": other, "display_name": "After", "cpu_limit": 2, "bash_approval_policy": map[string]any{"mode": "all"}},
+			} {
+				rec := f.do(f.alice.ID, http.MethodPut, path, body)
+				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "slug of a Pod cannot be changed") {
+					t.Errorf("%q to %q: %d %s", slug, other, rec.Code, rec.Body)
+				}
+			}
+			moved := f.pod(pod.ID)
+			moved.Slug = other
+			if _, err := f.st.UpdatePod(ctx, moved); !errors.Is(err, model.ErrPodSlugFixed) {
+				t.Errorf("store, %q to %q: %v", slug, other, err)
+			}
 		}
-	}
-	rec = f.do(f.alice.ID, http.MethodPut, path, map[string]any{"slug": " renamed_ok "})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("valid rename: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if got := f.pod(pod.ID).Slug; got != "renamed_ok" {
-		t.Fatalf("renamed slug = %q", got)
-	}
-
-	// A Pod stored before the rule (a slug the store accepts but the new
-	// charset refuses) keeps working: updates that leave the slug alone or
-	// repeat it succeed, and it can be renamed to a valid slug.
-	for _, legacySlug := range []string{"-legacy_", strings.Repeat("d", 70)} {
-		legacy := f.pod(pod.ID)
-		legacy.Slug = legacySlug
-		if _, err := f.st.UpdatePod(ctx, legacy); err != nil {
-			t.Fatalf("seed legacy slug %q: %v", legacySlug, err)
+		if got := f.pod(pod.ID); got.Slug != slug || got.DisplayName != "Before" || got.CPULimit != 0 || got.BashApprovalPolicy != nil {
+			t.Errorf("%q: stored %+v", slug, got)
 		}
-		rec = f.do(f.alice.ID, http.MethodPut, path, map[string]any{"display_name": "Kept"})
-		if rec.Code != http.StatusOK || f.pod(pod.ID).Slug != legacySlug {
-			t.Fatalf("update without slug on legacy %q: status=%d slug=%q body=%s", legacySlug, rec.Code, f.pod(pod.ID).Slug, rec.Body.String())
+		if n := len(f.sb.appliedPods) + len(f.sb.changedPods) + len(f.sb.resetPods); n != 0 {
+			t.Errorf("%q: the sandbox was asked %d times", slug, n)
 		}
-		rec = f.do(f.alice.ID, http.MethodPut, path, map[string]any{"slug": legacySlug, "display_name": "Kept again"})
-		if rec.Code != http.StatusOK || f.pod(pod.ID).Slug != legacySlug {
-			t.Fatalf("update repeating legacy slug %q: status=%d body=%s", legacySlug, rec.Code, rec.Body.String())
+		for _, body := range []map[string]any{{"display_name": "Kept"}, {"slug": slug, "display_name": "Same"}, {"slug": " " + slug + " ", "display_name": "Spaces"}, {"slug": " ", "display_name": "Blank"}} {
+			rec := f.do(f.alice.ID, http.MethodPut, path, body)
+			if got := f.pod(pod.ID); rec.Code != http.StatusOK || got.Slug != slug || got.DisplayName != body["display_name"] {
+				t.Errorf("%q, %v: %d, stored %q %q", slug, body, rec.Code, got.Slug, got.DisplayName)
+			}
 		}
-		rec = f.do(f.alice.ID, http.MethodGet, path, nil)
-		if rec.Code != http.StatusOK || decodePod(t, rec).Slug != legacySlug {
-			t.Fatalf("get legacy %q: status=%d body=%s", legacySlug, rec.Code, rec.Body.String())
-		}
-	}
-	rec = f.do(f.alice.ID, http.MethodPut, path, map[string]any{"slug": "fixed"})
-	if rec.Code != http.StatusOK || f.pod(pod.ID).Slug != "fixed" {
-		t.Fatalf("rename legacy to valid: status=%d body=%s", rec.Code, rec.Body.String())
+		f.sb.appliedPods = nil
 	}
 }

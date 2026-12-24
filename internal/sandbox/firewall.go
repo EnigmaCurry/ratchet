@@ -454,8 +454,11 @@ func (m *SandboxManager) firewallSidecarImage() string {
 
 // removePodFirewallLocked best-effort removes the Pod's ratchet-fw sidecar
 // container (by name and cached ID) and clears cached firewall state on ps.
+// Like the Pod's containers, it goes although the client left (removalContext).
 // Caller must hold ps.mu.
 func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) error {
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 	var foreign error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
 		// By name only if it is not another instance's (backlog #135),

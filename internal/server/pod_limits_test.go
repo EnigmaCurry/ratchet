@@ -46,7 +46,7 @@ func TestLimitsOverTheQuotaAreNotStored(t *testing.T) {
 }
 
 // TestSettingsReachTheSandbox: other settings go to it too, as what it knows of the Pod;
-// new limits, or a new slug, once only, together with what the container is called now.
+// new limits once only.
 func TestSettingsReachTheSandbox(t *testing.T) {
 	b := newBootAPI(t)
 	for _, tc := range []struct {
@@ -55,20 +55,15 @@ func TestSettingsReachTheSandbox(t *testing.T) {
 	}{
 		{`{"display_name":"Two","idle_reap_seconds":77}`, 0, 1},
 		{`{"display_name":"Two","cpu_limit":1}`, 1, 1},
-		{`{"display_name":"Two","slug":"other"}`, 1, 1},
 	} {
 		b.sb.changedPods, b.sb.appliedPods = nil, nil
-		before := b.pod.Slug
 		if err := json.Unmarshal(b.do("owner", http.MethodPut, "/api/pods/p1", tc.body, http.StatusOK), &b.pod); err != nil {
 			t.Fatal(err)
 		}
 		if len(b.sb.changedPods) != tc.changed || len(b.sb.appliedPods) != tc.applied {
 			t.Fatalf("%s: %d changes, applied %d times", tc.body, len(b.sb.changedPods), len(b.sb.appliedPods))
 		}
-		if tc.changed > 0 && b.sb.changedPods[0].Slug != before {
-			t.Errorf("%s: changed as %q, its container is still called %q", tc.body, b.sb.changedPods[0].Slug, before)
-		}
-		if got := b.sb.appliedPods[0]; got.IdleReapSeconds != 77 || got.Slug != b.pod.Slug || got.CPULimit != b.pod.CPULimit {
+		if got := b.sb.appliedPods[0]; got.IdleReapSeconds != 77 || got.CPULimit != b.pod.CPULimit {
 			t.Errorf("%s: applied %+v", tc.body, got)
 		}
 	}
@@ -92,11 +87,13 @@ func TestLimitsOutOfRangeAreNotStored(t *testing.T) {
 	// A backup with such limits is restored without them, and says so.
 	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK)
 	b.sb.gate = b.srv
-	rec := b.importAs(context.Background(), "", archive(`{"pod":{"cpu_percent":2,"memory_mb":9223372036854775807}}`, map[string]string{"a.txt": "a"}))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "limits of the backup are not valid") {
-		t.Errorf("%d %s", rec.Code, rec.Body)
-	}
-	if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
-		t.Errorf("stored %v CPUs, %d MiB (%v)", pod.CPULimit, pod.MemoryLimitMB, err)
+	for _, limits := range []string{`"cpu_percent":2,"memory_mb":9223372036854775807`, `"cpu_percent":1e300,"memory_mb":512`, `"cpu_percent":-1,"memory_mb":512`} {
+		rec := b.importAs(context.Background(), "", archive(`{"pod":{`+limits+`}}`, map[string]string{"a.txt": "a"}))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "limits of the backup are not valid") {
+			t.Errorf("%s: %d %s", limits, rec.Code, rec.Body)
+		}
+		if pod, err := b.st.GetPod(context.Background(), "p1"); err != nil || pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
+			t.Errorf("%s: stored %v CPUs, %d MiB (%v)", limits, pod.CPULimit, pod.MemoryLimitMB, err)
+		}
 	}
 }

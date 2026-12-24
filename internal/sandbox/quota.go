@@ -27,13 +27,15 @@ type UserQuota struct {
 
 // runningPodUsage is a Pod's entry in runningPods: what it takes of its owner's
 // quota. booting is set from the quota check of its start (reservePodQuota) until
-// its container runs. seq tells one entry of a Pod from the next.
+// its container runs. seq tells one entry of a Pod from the next. containerID is ""
+// while this process has not seen the container.
 type runningPodUsage struct {
 	seq           uint64
 	booting       bool
 	pod           model.Pod
 	ownerUserID   string
 	containerName string
+	containerID   string
 	cpus          float64
 	memoryMB      int64
 }
@@ -167,11 +169,13 @@ func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	running := map[string]bool{}
+	running := map[string]string{} // ids by name
 	for _, c := range containers {
 		for _, name := range c.Names {
 			name = strings.TrimPrefix(name, "/")
-			running[name] = m.foreignResource(kindPodContainer, name, c.Labels) == nil
+			if m.foreignResource(kindPodContainer, name, c.Labels) == nil {
+				running[name] = c.ID
+			}
 		}
 	}
 	m.runningMu.Lock()
@@ -179,8 +183,10 @@ func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
 	for _, pod := range pods {
 		// An entry already there is newer than the lists. One made from them for a
 		// Pod that stopped since is pruned like any other (pruneStoppedPods).
-		if _, known := m.runningPods[podKey(pod)]; !known && running[PodContainerName(pod)] {
+		_, known := m.runningPods[podKey(pod)]
+		if cid, runs := running[PodContainerName(pod)]; runs && !known {
 			m.setRunningPodLocked(pod, false)
+			m.setRunningIDLocked(podKey(pod), cid)
 		}
 	}
 	m.counted.Store(true)
@@ -258,22 +264,32 @@ func quotaOwner(pod model.Pod) string {
 	return strings.TrimSpace(pod.CreatedBy)
 }
 
-func (m *SandboxManager) recordRunningPod(pod model.Pod) {
-	m.recordRunningUsage(pod, m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod))
+func (m *SandboxManager) recordRunningPod(pod model.Pod, cid string) {
+	m.recordRunningUsage(pod, cid, m.effectiveCPULimit(pod), m.effectiveMemoryLimitMB(pod))
 }
 
 // recordRunningContainer is recordRunningPod for a container that was there already:
 // it counts with the limits it has, which need not be those now stored for the Pod.
 func (m *SandboxManager) recordRunningContainer(pod model.Pod, insp *ContainerInspect) {
 	cpus, memMB := m.containerLimits(pod, insp)
-	m.recordRunningUsage(pod, cpus, memMB)
+	m.recordRunningUsage(pod, insp.ID, cpus, memMB)
 }
 
-func (m *SandboxManager) recordRunningUsage(pod model.Pod, cpus float64, memMB int64) {
+func (m *SandboxManager) recordRunningUsage(pod model.Pod, cid string, cpus float64, memMB int64) {
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
 	m.setRunningPodLocked(pod, false)
 	m.setRunningUsageLocked(podKey(pod), cpus, memMB)
+	m.setRunningIDLocked(podKey(pod), cid)
+}
+
+// setRunningIDLocked notes which container an entry is for, if there is one. Caller must
+// hold m.runningMu.
+func (m *SandboxManager) setRunningIDLocked(key, cid string) {
+	if u, ok := m.runningPods[key]; ok {
+		u.containerID = cid
+		m.runningPods[key] = u
+	}
 }
 
 // setRunningUsageLocked changes the figures of an entry, if there is one. Caller must
@@ -298,8 +314,8 @@ func (m *SandboxManager) containerLimits(pod model.Pod, insp *ContainerInspect) 
 	return cpus, memMB
 }
 
-// setRunningPodLocked replaces pod's entry and returns its seq. Caller must hold
-// m.runningMu.
+// setRunningPodLocked replaces pod's entry, except the container's id, and returns its
+// seq. Caller must hold m.runningMu.
 func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool) uint64 {
 	if m.runningPods == nil {
 		m.runningPods = map[string]runningPodUsage{}
@@ -311,6 +327,7 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool) uint64
 		pod:           pod,
 		ownerUserID:   quotaOwner(pod),
 		containerName: PodContainerName(pod),
+		containerID:   m.runningPods[podKey(pod)].containerID,
 		cpus:          m.effectiveCPULimit(pod),
 		memoryMB:      m.effectiveMemoryLimitMB(pod),
 	}
@@ -328,23 +345,46 @@ func (m *SandboxManager) dropRunningPod(key string, seq uint64) {
 }
 
 // dropContainerLocked removes the Pod's containers (removePodContainersLocked) and
-// then forgets the Pod container: its id, and the Pod's place in the quota. One that
-// can still run, because the engine failed or ctx was cancelled, is not forgotten;
-// the error says so. Another instance's container is not the Pod's. Caller must hold
-// ps.mu.
+// then forgets the Pod container: its id, and the Pod's place in the quota. As long as
+// one that has the Pod's name or an id known to be the Pod's can still run, because the
+// engine failed, nothing is forgotten; the error says so. Another instance's container is
+// not the Pod's. Caller must hold ps.mu.
 func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
 	rerr := m.removePodContainersLocked(ctx, ps, pod, ids...)
-	if rerr != nil && !errors.Is(rerr, ErrForeignInstance) {
+	if rerr != nil {
 		// Podman can answer the removal of a container that is gone with an error
 		// (see ResetPodVM).
-		if !m.containerStopped(ctx, PodContainerName(pod)) {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackTimeout)
+		defer cancel()
+		for _, id := range m.podContainerIDs(ps, pod, ids...) {
+			if !m.containerStopped(sctx, id) {
+				ps.containerID = id
+				return fmt.Errorf("remove container: %w", rerr)
+			}
+		}
+		if !m.containerStopped(sctx, PodContainerName(pod)) {
 			return fmt.Errorf("remove container: %w", rerr)
 		}
-		rerr = nil
+		if !errors.Is(rerr, ErrForeignInstance) {
+			rerr = nil
+		}
 	}
 	ps.containerID = ""
 	m.clearRunningPod(pod)
 	return rerr
+}
+
+// containersGone reports whether the engine knows no container any more that has pod's
+// name or one of these ids.
+func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids []string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), trackTimeout)
+	defer cancel()
+	for _, target := range append(ids, PodContainerName(pod)) {
+		if _, err := m.docker.InspectContainer(ctx, target); !errors.Is(err, ErrNotFound) {
+			return false
+		}
+	}
+	return true
 }
 
 // clearRunningPod gives back pod's place in its owner's quota. Call it only for a
@@ -491,7 +531,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cpus 
 // pruneStoppedPods drops the entries of owner's Pods, except selfKey, whose
 // container is gone or stopped for good (containerStopped), so a crashed one does not
 // count against the quota for ever. One the engine says nothing about counts as
-// running.
+// running, and so does one that runs under its id but no longer has the Pod's name.
 func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey string) {
 	m.runningMu.Lock()
 	others := map[string]runningPodUsage{}
@@ -502,19 +542,20 @@ func (m *SandboxManager) pruneStoppedPods(ctx context.Context, owner, selfKey st
 	}
 	m.runningMu.Unlock()
 	for k, u := range others {
-		if m.containerStopped(ctx, u.containerName) {
+		if m.containerStopped(ctx, u.containerName) && (u.containerID == "" || m.containerStopped(ctx, u.containerID)) {
 			m.dropRunningPod(k, u.seq)
 		}
 	}
 }
 
-// containerStopped reports whether the container with this name is gone, or does not run
-// and will not by itself: not while the engine has yet to answer a start of it that was
-// given up. An engine that cannot be asked says neither.
+// containerStopped reports whether the container with this name or id is gone, is
+// another instance's and so no Pod's of ours, or does not run and will not by itself: not
+// while the engine has yet to answer a start of it that was given up. An engine that
+// cannot be asked says none of it.
 func (m *SandboxManager) containerStopped(ctx context.Context, name string) bool {
 	for range 2 {
 		insp, err := m.docker.InspectContainer(ctx, name)
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, ErrNotFound) || (err == nil && m.foreignResource(kindPodContainer, name, insp.Config.Labels) != nil) {
 			return true
 		}
 		if err != nil || insp.State.Running || len(m.docker.lateCreates(insp.ID)) > 0 {

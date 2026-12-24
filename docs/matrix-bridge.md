@@ -49,8 +49,8 @@ The bridge is off by default at two levels:
 | Pod owner | Their own Matrix account | linked MXID (§5) |
 
 - `<prefix>` is `RATCHET_MATRIX_PREFIX`, default `ratchet`.
-- Identifiers use database IDs, not names. Pod slugs can change, and archiving a
-  bot renames it, but a Matrix user ID is permanent. People see display names,
+- Identifiers use database IDs, not names. Archiving a bot renames it, and a
+  deleted Pod's slug can be used again, but a Matrix user ID is permanent. People see display names,
   which follow the bot's and Pod's names. For the same reason, don't change
   `<prefix>` or the server name once the bridge has been used: Ratchet would
   lose track of the rooms it made.

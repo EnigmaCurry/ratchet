@@ -690,6 +690,7 @@ type ImageSummary struct {
 
 // ContainerSummary is the subset of a container list entry we use.
 type ContainerSummary struct {
+	ID     string            `json:"Id"`
 	Names  []string          `json:"Names"` // each with a leading slash
 	Labels map[string]string `json:"Labels"`
 }

@@ -1589,6 +1589,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if slug := strings.TrimSpace(body.Pod.Slug); slug != "" && slug != strings.TrimSpace(existing.Slug) {
+		s.writeStoreError(w, model.ErrPodSlugFixed)
+		return
+	}
 	unlock := func() {}
 	if body.BashApprovalPolicy != nil {
 		unlock = s.lockPodPolicy(existing.ID)
@@ -1673,17 +1677,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.ID = existing.ID
-	if req.Slug = strings.TrimSpace(req.Slug); req.Slug == "" {
-		req.Slug = existing.Slug
-	} else if req.Slug != existing.Slug {
-		// A rename must use the documented charset; a Pod stored before the
-		// rule keeps its slug as long as the update does not change it.
-		if err := model.ValidatePodSlug(req.Slug); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
+	req.ID, req.Slug = existing.ID, existing.Slug
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Slug
 	}
@@ -1728,10 +1722,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 
 	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
-	limitsOrSlug := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB || req.Slug != existing.Slug)
-	if limitsOrSlug {
+	newLimits := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB)
+	if newLimits {
 		// Those of a running Pod must fit into its owner's quota, or nothing is saved.
-		// The slug is in the container's name: the one with the old name has to go.
 		store, next := save, existing
 		next.CPULimit, next.MemoryLimitMB = req.CPULimit, req.MemoryLimitMB
 		save = func(ctx context.Context) (model.Pod, error) {
@@ -1768,7 +1761,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.ClosePodCDPSessions(updated.ID)
 	}
 	if s.deps.Sandbox != nil {
-		if !limitsOrSlug {
+		if !newLimits {
 			if aerr := s.deps.Sandbox.ApplyPodLimits(r.Context(), updated); aerr != nil {
 				log.Printf("ratchet [WARN] pod %s: apply its CPU and memory limits: %v", updated.Slug, aerr)
 			}
@@ -1783,7 +1776,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Slug != existing.Slug || updated.Encrypted != existing.Encrypted) {
+	if s.deps.Matrix != nil && (updated.DisplayName != existing.DisplayName || updated.Encrypted != existing.Encrypted) {
 		s.deps.Matrix.Kick()
 	}
 	if s.deps.Hub != nil {
@@ -5531,7 +5524,7 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, msgBotArchived)
 		return
 	}
-	if errors.Is(err, model.ErrBotEnding) || errors.Is(err, model.ErrPodDeleted) {
+	if errors.Is(err, model.ErrBotEnding) || errors.Is(err, model.ErrPodDeleted) || errors.Is(err, model.ErrPodSlugFixed) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}

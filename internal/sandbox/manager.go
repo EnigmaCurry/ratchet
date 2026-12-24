@@ -745,10 +745,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// and expected NetworkMode, and is FUSE-mounted when encrypted.
 	if isOffline {
 		m.removePodFirewallLocked(ctx, ps, pod)
-		for _, target := range []string{ps.containerID, cname} {
-			if target == "" {
-				continue
-			}
+		for _, target := range append(m.podContainerIDs(ps, pod), cname) {
 			insp, err := m.docker.InspectContainer(ctx, target)
 			if errors.Is(err, ErrNotFound) {
 				continue
@@ -771,7 +768,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				return "", err
 			}
 		}
-		// The engine knows neither the id nor the name.
+		// The engine knows neither an id nor the name.
 		ps.containerID = ""
 		m.clearRunningPod(pod)
 	} else {
@@ -952,14 +949,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
 			// It can run all the same, so it is tracked and counted.
 			ps.containerID = cid
-			m.recordRunningPod(pod)
+			m.recordRunningPod(pod, cid)
 			return "", fmt.Errorf("start container: %w", err)
 		}
 		m.removePodFirewallLocked(ctx, ps, pod)
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	ps.containerID = cid
-	m.recordRunningPod(pod)
+	m.recordRunningPod(pod, cid)
 	m.warnHardeningMismatchLocked(ctx, ps, pod, cid, hardening)
 
 	// 5. If encrypted, start the crypt helper, which mounts and serves the
@@ -4946,19 +4943,18 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	return m.applyPodLimitsLocked(ctx, ps, pod)
 }
 
-// ChangePodLimits stores new limits, or a new name, with save, which returns the Pod as
-// stored, and applies them. pod is the Pod as it is, with the new limits. If it runs,
+// ChangePodLimits stores new limits with save, which returns the Pod as stored, and
+// applies them. pod is the Pod as it is, with the new limits. If it runs,
 // and they would take its owner over their quota, save is not called and the error is a
 // model.ErrUserQuotaExceeded; those of a stopped Pod are checked when it starts. No
 // start of the Pod comes between the check and the change. Once they are stored, a
 // failure to apply them is only logged: the container then goes on with, and counts
-// with, those it has. The container of a Pod that got a new name is removed: it has the
-// old one, so nothing would find it any more.
+// with, those it has.
 func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {
 	ps := m.getPodState(podKey(pod))
 	lctx, unlock := ps.lock(ctx)
 	defer unlock()
-	undo, runs := func() {}, false
+	undo := func() {}
 	insp, err := m.inspectPodContainer(lctx, pod)
 	switch {
 	case errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running):
@@ -4969,7 +4965,6 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 		m.runningMu.Unlock()
 		undo, err = m.reserveLimits(lctx, pod, u.cpus, u.memoryMB)
 	default:
-		runs = true
 		cpus, memMB := m.containerLimits(pod, insp)
 		undo, err = m.reserveLimits(lctx, pod, cpus, memMB)
 	}
@@ -4980,17 +4975,6 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 	if err != nil {
 		undo()
 		return updated, err
-	}
-	if PodContainerName(updated) != PodContainerName(pod) {
-		if runs {
-			ps.containerID = insp.ID // or, if it cannot be removed, it would be forgotten
-		}
-		if err := m.dropContainerLocked(lctx, ps, pod); err != nil && !errors.Is(err, ErrForeignInstance) {
-			log.Printf("ratchet [WARN] Pod %q: it has a new name, and its old container still runs: %v", podKey(pod), err)
-			return updated, nil // the reaper tries again
-		}
-		m.removePodFirewallLocked(lctx, ps, pod)
-		markJobsKilledLocked(ps)
 	}
 	if err := m.applyPodLimitsLocked(lctx, ps, updated); err != nil {
 		log.Printf("ratchet [WARN] Pod %q: its new limits are stored but not applied: %v", podKey(pod), err)
@@ -5097,7 +5081,7 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 	if wantMem > 0 {
 		memMB = m.effectiveMemoryLimitMB(pod)
 	}
-	m.recordRunningUsage(pod, cpus, memMB)
+	m.recordRunningUsage(pod, insp.ID, cpus, memMB)
 
 	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 	m.fireVMStatus(st)
@@ -5122,6 +5106,9 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	doneAborting()
 	defer ps.mu.Unlock()
 	ps.pod = pod
+	// Begun, it is finished, also for a client that leaves meanwhile.
+	ctx, cancel := removalContext(ctx)
+	defer cancel()
 
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
 	// of another instance stops the reset before anything of this Pod's
@@ -5131,6 +5118,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 			return err
 		}
 	}
+	ids := m.podContainerIDs(ps, pod)
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		// A container removal racing an exec session can make Podman
 		// answer the removal with an error even though the container is
@@ -5138,7 +5126,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		// container (DockerError.Is only classifies the variants that
 		// do). If the Pod container is really gone the reset succeeded;
 		// carry on with the rest of the teardown.
-		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+		if !m.containersGone(ctx, pod, ids) {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return err
 		}
@@ -5312,6 +5300,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	} else if !errors.Is(verr, ErrNotFound) {
 		return fmt.Errorf("inspect volume: %w", verr)
 	}
+	ids := m.podContainerIDs(ps, pod)
 	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
 		if errors.Is(err, ErrForeignInstance) {
 			return err
@@ -5320,11 +5309,14 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 		// the removal with an error even though the container is gone (the
 		// same race ResetPodVM tolerates). If the Pod container is really
 		// gone the reset succeeded; carry on with the rest of the teardown.
-		if _, ierr := m.docker.InspectContainer(ctx, PodContainerName(pod)); !errors.Is(ierr, ErrNotFound) {
+		if !m.containersGone(ctx, pod, ids) {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return err
 		}
 	}
+	// Whatever becomes of the volume: the container is gone.
+	ps.containerID = ""
+	m.clearRunningPod(pod)
 	_ = m.removePodFirewallLocked(ctx, ps, pod)
 	// Remove the network only if its Internal flag differs from the Pod's
 	// egress policy (as ResetPodVM does), never touching another instance's.
@@ -5350,9 +5342,7 @@ func (m *SandboxManager) RecreatePodWorkspace(ctx context.Context, pod model.Pod
 	}
 	release()
 
-	ps.containerID = ""
 	ps.cdpPort = 0
-	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
 	ps.jobs = map[string]*bgJob{}
