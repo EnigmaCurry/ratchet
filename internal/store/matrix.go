@@ -484,6 +484,12 @@ func (s *SQLiteStore) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 func (s *SQLiteStore) migrateMatrixMXIDs() error {
 	ctx := context.Background()
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// Changes nothing, but makes this a writing transaction from the start, which
+		// waits for its turn. One that begins by reading is refused at its first write
+		// (SQLITE_BUSY_SNAPSHOT) if a running server has written meanwhile.
+		if _, err := tx.ExecContext(ctx, `UPDATE matrix_links SET mxid = mxid WHERE 0`); err != nil {
+			return err
+		}
 		// 1. Find any LOWER(mxid) groups with more than one row in matrix_links.
 		dupRows, err := tx.QueryContext(ctx, `SELECT LOWER(mxid) FROM matrix_links GROUP BY LOWER(mxid) HAVING COUNT(*) > 1 ORDER BY LOWER(mxid)`)
 		if err != nil {

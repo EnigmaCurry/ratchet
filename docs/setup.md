@@ -62,10 +62,8 @@ systemctl daemon-reload
 systemctl enable --now ratchet
 ```
 
-Do not run a plain `ratchet doctor` as root before the first start. In `fido` mode
-it opens the database, and creates it if there is none; the file would belong to
-root and the service could not write to it. (If that happened, run the `chown`
-from step 2.) `systemd-run` reads the env file as root, which `sudo -u ratchet`
+Run `ratchet doctor` as the service's user: root can also read and write what the
+service cannot. `systemd-run` reads the env file as root, which `sudo -u ratchet`
 could not: `ratchet init` makes it readable only by the user who ran it.
 
 For a rootless `systemd --user` service, run these as yourself instead.
@@ -643,10 +641,6 @@ inspects, and never fails for it. With Compose:
 ```bash
 docker compose -f deploy/docker-compose.yml exec -T ratchet /usr/local/bin/ratchet doctor
 ```
-
-Run it while the bots are idle, or with the server stopped: for now, messages
-written while other checks of `doctor` open the database can stay out of the
-message search for good.
 
 It reports:
 

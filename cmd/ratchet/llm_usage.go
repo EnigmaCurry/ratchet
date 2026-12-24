@@ -44,7 +44,7 @@ func runLLMUsage(args []string, out, errOut io.Writer) int {
 
 	cfg := config.FromEnv()
 	ctx := context.Background()
-	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	st, err := openLLMCLIStoreToRead(cfg)
 	if err != nil {
 		fmt.Fprintf(errOut, "ratchet llm usage: %v\n", err)
 		return 1

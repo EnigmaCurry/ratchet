@@ -285,8 +285,7 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 
 // printNextSteps prints how to go on after `ratchet init`, as in "Option A" of
 // docs/setup.md. Root is setting up the system service, which runs as another
-// user: a plain doctor would create the database as root, and the service could
-// not write to it.
+// user: doctor run as root would not see what that user cannot read or write.
 func printNextSteps(out io.Writer, root bool, envFile, dataDir string) {
 	env, data := shellQuote(envFile), shellQuote(dataDir)
 	if root {
@@ -299,7 +298,7 @@ Next steps, for a system service (see "Option A" in docs/setup.md):
        chown -R ratchet:ratchet %[2]s
   2. Build the Pod sandbox image:
        ratchet sandbox build
-  3. Check the setup as that user (not as root, which would own the new database):
+  3. Check the setup as that user (root can also read and write what it cannot):
        systemd-run --collect --pipe --wait --uid=ratchet -p EnvironmentFile=%[1]s /usr/local/bin/ratchet doctor
   4. Install and start the service:
        ratchet service systemd --env-file %[1]s --output /etc/systemd/system/ratchet.service
@@ -691,8 +690,13 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 
 	// 3. Auth mode & enrolled FIDO keys
 	if cfg.EffectiveAuthMode() == "fido" {
-		st, err := store.Open(cfg.DBPath)
-		if err != nil {
+		const none = "0 login passkeys enrolled (run `ratchet auth bootstrap` or start daemon for one-time URL)"
+		st, err := store.OpenReadOnly(cfg.DBPath)
+		if errors.Is(err, os.ErrNotExist) {
+			add("fido-auth", "WARN", none)
+		} else if errors.Is(err, store.ErrOldSchema) {
+			add("fido-auth", "WARN", fmt.Sprintf("login passkeys not checked: %v", err))
+		} else if err != nil {
 			add("fido-auth", "FAIL", fmt.Sprintf("open db %q: %v", cfg.DBPath, err))
 		} else {
 			n, cerr := st.CountLoginCredentials(ctx)
@@ -700,7 +704,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			if cerr != nil {
 				add("fido-auth", "FAIL", cerr.Error())
 			} else if n == 0 {
-				add("fido-auth", "WARN", "0 login passkeys enrolled (run `ratchet auth bootstrap` or start daemon for one-time URL)")
+				add("fido-auth", "WARN", none)
 			} else {
 				add("fido-auth", "PASS", fmt.Sprintf("%d login passkey(s) enrolled (rp_id=%s)", n, cfg.EffectiveRPID()))
 			}
@@ -837,7 +841,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 	// 7. Per-user LLM configuration in SQLite (no daemon-level LLM env vars)
 	if _, serr := os.Stat(cfg.DBPath); serr != nil {
 		add("llm", "PASS", "no database yet (configure LLM endpoints/models on first sign-in or via `ratchet llm`)")
-	} else if st, oerr := store.Open(cfg.DBPath); oerr != nil {
+	} else if st, oerr := store.OpenReadOnly(cfg.DBPath); oerr != nil {
 		add("llm", "WARN", fmt.Sprintf("cannot inspect LLM config in %s: %v", cfg.DBPath, oerr))
 	} else {
 		epCount, modelCount, cerr := st.CountLLMEndpointsAndModels(ctx)
