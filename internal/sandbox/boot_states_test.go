@@ -392,6 +392,63 @@ func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
 	}
 }
 
+// TestAnApprovalFromBeforeARestartApprovesNoRestart: whether the mode went off and
+// on since is not known after a restart of Ratchet, or with a new workspace.
+func TestAnApprovalFromBeforeARestartApprovesNoRestart(t *testing.T) {
+	file := webFile("good", "always")
+	cfg, err := podsvc.ParseContext(context.Background(), []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, forget := range map[string]func(c *stateCase){
+		"restart":       (*stateCase).restartRatchet,
+		"new workspace": func(c *stateCase) { c.h.sv.forget(c.h.pod) },
+	} {
+		for _, before := range []bool{true, false} {
+			c := newStateCase(t)
+			c.g.gated = true
+			c.h.rt.setConfig("c1", file)
+			c.h.now = time.Now()
+			if what != "restart" {
+				c.h.now = c.h.now.Add(time.Hour) // the supervisor is as old as the test
+			}
+			c.modeOffAndOn()
+			at := c.h.now.Add(time.Minute)
+			c.h.now = at.Add(time.Minute)
+			if !before {
+				at = c.h.now.Add(time.Minute)
+			}
+			if what == "restart" {
+				// newServiceSupervisor looks at the real clock.
+				at = time.Now().Add(map[bool]time.Duration{true: -time.Minute, false: time.Minute}[before])
+			}
+			forget(c)
+			if _, err := c.h.sv.ActionWithConfig(podsvc.WithApprovalTime(context.Background(), at), c.h.pod, "web", "start", cfg); err != nil {
+				t.Fatal(err)
+			}
+			c.h.advance(time.Minute)
+			c.exit("c1")
+			c.waitLong()
+			if want := map[bool]int{true: 1, false: 2}[before]; len(c.log.cmds) != want {
+				t.Errorf("%s, approved before it %v: launched %q, want %d", what, before, c.log.cmds, want)
+			}
+		}
+	}
+}
+
+// TestAnApprovalAcrossANewWorkspaceApprovesNoRestart: the call was let in, waits
+// for the Pod, and meanwhile the mode changes and the workspace is made anew.
+func TestAnApprovalAcrossANewWorkspaceApprovesNoRestart(t *testing.T) {
+	c := newStateCase(t)
+	c.h.now = time.Now().Add(time.Hour)
+	gen := c.h.sv.approvalGen(context.Background(), c.h.pod)
+	c.modeOffAndOn()
+	c.h.sv.forget(c.h.pod)
+	if now := c.h.sv.approvalGen(context.Background(), c.h.pod); now == gen {
+		t.Errorf("modeGen is %d again", gen)
+	}
+}
+
 // TestApprovingStartsWhatTheCardSays: an ended service only if it changed, and a
 // changed one that does not start with the Pod is only stopped.
 func TestApprovingStartsWhatTheCardSays(t *testing.T) {
