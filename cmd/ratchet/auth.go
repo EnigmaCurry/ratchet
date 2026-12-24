@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -111,7 +112,11 @@ func runAuthSessions(args []string) int {
 
 	cfg := config.FromEnv()
 	ctx := context.Background()
-	st, err := store.Open(cfg.DBPath)
+	st, err := openStoreToRead(cfg.DBPath)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("No active login sessions.")
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet auth sessions: open store %q: %v\n", cfg.DBPath, err)
 		return 1
@@ -297,7 +302,11 @@ func runAuthUsers(args []string) int {
 
 	cfg := config.FromEnv()
 	ctx := context.Background()
-	st, err := store.Open(cfg.DBPath)
+	st, err := openStoreToRead(cfg.DBPath)
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("No users registered yet.")
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet auth users: open store %q: %v\n", cfg.DBPath, err)
 		return 1

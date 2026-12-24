@@ -92,6 +92,23 @@ func openLLMCLIStoreAndSealer(cfg config.Config) (*store.SQLiteStore, *secrets.S
 	if err != nil {
 		return nil, nil, fmt.Errorf("open store %q: %w", cfg.DBPath, err)
 	}
+	return withLLMCLISealer(cfg, st)
+}
+
+// openLLMCLIStoreToRead is openLLMCLIStoreAndSealer for a command that changes nothing.
+func openLLMCLIStoreToRead(cfg config.Config) (*store.SQLiteStore, error) {
+	st, err := openStoreToRead(cfg.DBPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("no database %q yet: start the server first", cfg.DBPath)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open store %q: %w", cfg.DBPath, err)
+	}
+	st, _, err = withLLMCLISealer(cfg, st)
+	return st, err
+}
+
+func withLLMCLISealer(cfg config.Config, st *store.SQLiteStore) (*store.SQLiteStore, *secrets.Sealer, error) {
 	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
 		return st.HasSealedLLMEndpoints(context.Background())
@@ -238,7 +255,7 @@ func runLLMList(args []string, out, errOut io.Writer) int {
 	}
 	cfg := config.FromEnv()
 	ctx := context.Background()
-	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	st, err := openLLMCLIStoreToRead(cfg)
 	if err != nil {
 		fmt.Fprintf(errOut, "ratchet llm list: %v\n", err)
 		return 1
@@ -963,7 +980,7 @@ func runLLMGrants(args []string, out, errOut io.Writer) int {
 		return 2
 	}
 	cfg := config.FromEnv()
-	st, _, err := openLLMCLIStoreAndSealer(cfg)
+	st, err := openLLMCLIStoreToRead(cfg)
 	if err != nil {
 		fmt.Fprintf(errOut, "ratchet llm grants: %v\n", err)
 		return 1

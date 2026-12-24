@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -111,5 +112,50 @@ func TestOpenReadOnly(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE x (y)`); err == nil || !strings.Contains(err.Error(), "readonly") {
 			t.Errorf("after %s: it can write: %v", off, err)
 		}
+	}
+}
+
+func TestOpenReadOnlyStore(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "r.db")
+	if _, err := OpenReadOnly(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no database: %v", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("it made a database")
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "p", Privileged: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := schemaVersion(t, s)
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ro.GetPod(ctx, pod.ID); err != nil || got.Slug != "p" || !got.PrivilegedActive {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	if _, err := ro.CreatePod(ctx, model.Pod{Slug: "q"}); err == nil {
+		t.Error("it can write")
+	}
+	ro.Close()
+	if v := schemaVersion(t, s); v != version {
+		t.Errorf("schema version %d, was %d", v, version)
+	}
+
+	if _, err := s.db.Exec(`ALTER TABLE pods DROP COLUMN speech_enabled`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenReadOnly(path); !errors.Is(err, ErrOldSchema) || !strings.Contains(err.Error(), "pods.speech_enabled") {
+		t.Errorf("an older schema: %v", err)
+	}
+	if n := countRows(t, s, `SELECT count(*) FROM pragma_table_info('pods') WHERE name = 'speech_enabled'`); n != 0 {
+		t.Error("it migrated")
 	}
 }
