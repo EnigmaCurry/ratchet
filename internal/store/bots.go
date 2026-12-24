@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -299,7 +300,7 @@ func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 // UpdateBot persists every mutable bot field (identified by ID). Archiving drops the
 // queued events of the bot and its tasks in the same transaction, and notes that in
 // their logs (Bot.ArchiveNotes). So does unarchiving, for events that an older
-// version left queued.
+// version left queued; it also skips the schedules that came due meanwhile.
 func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
 	if bot.ID == "" {
 		return model.Bot{}, fmt.Errorf("store: bot id must not be empty")
@@ -390,6 +391,12 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	var notes []model.Message
 	if wasArchived != bot.Archived {
 		if notes, err = s.dropQueuedEvents(ctx, tx, bot, podSlug, encInt != 0); err != nil {
+			tx.Rollback()
+			return model.Bot{}, err
+		}
+	}
+	if wasArchived && !bot.Archived {
+		if err := skipMissedSchedules(ctx, tx, bot.ID, time.Now()); err != nil {
 			tx.Rollback()
 			return model.Bot{}, err
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -283,5 +284,40 @@ func TestArchiveNoteIsSealed(t *testing.T) {
 	}
 	if log := logOf(t, s, bot.ID); len(log) != 1 || !strings.Contains(log[0].Content, "1 waiting event was") {
 		t.Errorf("log = %+v, want the note", log)
+	}
+}
+
+func TestUnarchiveSkipsMissedSchedules(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
+	task := mustCreateTask(t, s, bot, "one")
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(100*time.Hour)
+	ids := map[string]string{}
+	for name, sc := range map[string]model.Schedule{
+		"missed cron": {BotID: bot.ID, Kind: "cron", Spec: "* * * * *", NextRunAt: past},
+		"missed once": {BotID: task.ID, Kind: "once", NextRunAt: past},
+		"later once":  {BotID: bot.ID, Kind: "once", NextRunAt: future},
+	} {
+		sc.Enabled = true
+		got, err := s.CreateSchedule(ctx, sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = got.ID
+	}
+	setArchived(t, s, bot.ID, true)
+	setArchived(t, s, bot.ID, false)
+
+	if due, err := s.ListDueSchedules(ctx, time.Now()); err != nil || len(due) != 0 {
+		t.Errorf("due right after unarchive: %+v, %v; want none", due, err)
+	}
+	for name, enabled := range map[string]int{"missed cron": 1, "missed once": 0, "later once": 1} {
+		if n := countRows(t, s, `SELECT enabled FROM schedules WHERE id = ?`, ids[name]); n != enabled {
+			t.Errorf("%s: enabled = %d, want %d", name, n, enabled)
+		}
+	}
+	if due, _ := s.ListDueSchedules(ctx, time.Now().Add(2*time.Minute)); len(due) != 1 || due[0].ID != ids["missed cron"] {
+		t.Errorf("due two minutes later: %+v, want the cron schedule", due)
 	}
 }

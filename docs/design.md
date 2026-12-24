@@ -706,6 +706,8 @@ stateDiagram-v2
     notice. If the message was stored just before the archive, the refused delivery
     writes the note for it.
   - *Unarchiving* drops likewise what an older version left queued.
+  - *Schedules* do not fire while a bot is archived. Unarchiving skips what came due
+    meanwhile: a cron schedule goes on with its next time, a one-shot timer is over.
   - Deleting a bot or a Pod deletes its events with it.
 - **Permanent delete is closed-only:** `DELETE /api/bots/{taskID}` on an open
   task returns `409` ("task must be closed before it can be permanently

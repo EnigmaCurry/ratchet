@@ -3,6 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"time"
+
+	"github.com/robfig/cron/v3"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -63,6 +66,46 @@ func (s *SQLiteStore) dropQueuedEvents(ctx context.Context, tx *sql.Tx, bot mode
 		notes = append(notes, note)
 	}
 	return notes, nil
+}
+
+// skipMissedSchedules moves the schedules of a bot and of its tasks that came due
+// while it was archived past now, so that unarchiving starts no turn: a cron
+// schedule goes on with its next time, a one-shot timer is over.
+func skipMissedSchedules(ctx context.Context, tx *sql.Tx, botID string, now time.Time) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, kind, spec FROM schedules
+		 WHERE enabled = 1 AND next_run_at <= ? AND bot_id IN (SELECT id FROM bots WHERE id = ? OR parent_bot_id = ?)`,
+		toNanos(now), botID, botID)
+	if err != nil {
+		return err
+	}
+	var missed []model.Schedule
+	for rows.Next() {
+		var sc model.Schedule
+		if err := rows.Scan(&sc.ID, &sc.Kind, &sc.Spec); err != nil {
+			rows.Close()
+			return err
+		}
+		missed = append(missed, sc)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, sc := range missed {
+		if sc.Kind == "cron" {
+			if sched, perr := cron.ParseStandard(sc.Spec); perr == nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE schedules SET next_run_at = ? WHERE id = ?`, toNanos(sched.Next(now)), sc.ID); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE schedules SET enabled = 0 WHERE id = ?`, sc.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func botAndTaskIDs(ctx context.Context, tx *sql.Tx, botID string) ([]string, error) {
