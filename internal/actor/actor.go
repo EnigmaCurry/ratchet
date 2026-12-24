@@ -166,13 +166,14 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				if p, perr := e.deps.Store.GetPod(ctx, b.PodID); perr == nil && p.Encrypted {
 					e.mu.Lock()
 					if e.isPodLocked(p) {
-						e.clearRunningLocked(botID)
-						e.mu.Unlock()
 						nextState := model.BotStateSleeping
-						if b.State == model.BotStateWaitingInput {
+						// Read now: locking the Pod may just have cancelled its approval.
+						if b, gerr = e.deps.Store.GetBot(ctx, botID); gerr == nil && b.State == model.BotStateWaitingInput {
 							nextState = model.BotStateWaitingInput
 						}
 						e.setState(ctx, p.ID, botID, nextState, "")
+						e.clearRunningLocked(botID)
+						e.mu.Unlock()
 						return
 					}
 					e.mu.Unlock()
@@ -199,13 +200,13 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		if e.hasPendingBashApproval(ctx, botID) {
 			e.mu.Lock()
 			if e.hasPendingBashApproval(ctx, botID) {
-				e.clearRunningLocked(botID)
-				e.mu.Unlock()
 				podID := ""
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
 					podID = b.PodID
 				}
 				e.setState(ctx, podID, botID, model.BotStateWaitingInput, "Awaiting bash approval")
+				e.clearRunningLocked(botID)
+				e.mu.Unlock()
 				return
 			}
 			e.mu.Unlock()
@@ -239,24 +240,8 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.mu.Lock()
 			ev, _ = e.deps.Store.ClaimNextMailbox(ctx, botID)
 			if ev == nil {
-				e.clearRunningLocked(botID)
+				e.endIdleLoopLocked(ctx, botID)
 				e.mu.Unlock()
-				podID := ""
-				nextState := model.BotStateSleeping
-				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
-					podID = b.PodID
-					if b.State == model.BotStateWaitingInput || e.hasPendingBashApproval(ctx, botID) {
-						// waiting_input is durable: never clobber it with sleeping.
-						nextState = model.BotStateWaitingInput
-					}
-				}
-				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
-					nextState = model.BotStatePausedHops
-				}
-				if _, bpaused := e.isBotBudgetPaused(ctx, botID); bpaused {
-					nextState = model.BotStatePausedBudget
-				}
-				e.setState(ctx, podID, botID, nextState, "")
 				return
 			}
 			e.mu.Unlock()
@@ -264,6 +249,28 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 
 		e.runTurn(ctx, botID, ev)
 	}
+}
+
+// endIdleLoopLocked writes the state of a bot that has nothing to do now, and marks its
+// loop as ended. Call it with e.mu held.
+func (e *Engine) endIdleLoopLocked(ctx context.Context, botID string) {
+	podID := ""
+	nextState := model.BotStateSleeping
+	if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+		podID = b.PodID
+		if b.State == model.BotStateWaitingInput || e.hasPendingBashApproval(ctx, botID) {
+			// waiting_input is durable: never clobber it with sleeping.
+			nextState = model.BotStateWaitingInput
+		}
+	}
+	if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
+		nextState = model.BotStatePausedHops
+	}
+	if _, bpaused := e.isBotBudgetPaused(ctx, botID); bpaused {
+		nextState = model.BotStatePausedBudget
+	}
+	e.setState(ctx, podID, botID, nextState, "")
+	e.clearRunningLocked(botID)
 }
 
 // runTurn executes a single mailbox event as one LLM/tool turn while holding

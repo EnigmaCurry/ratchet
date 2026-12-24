@@ -2,10 +2,12 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -170,5 +172,199 @@ func TestFailedClaimIsForgotten(t *testing.T) {
 	}
 	if eng.isExecuting(id) {
 		t.Error("still remembered as running")
+	}
+}
+
+// stateStore calls onState before a state of a bot is written.
+type stateStore struct {
+	*store.SQLiteStore
+	onState func(state string)
+}
+
+func (s *stateStore) UpdateBotState(ctx context.Context, botID, state string) error {
+	s.onState(state)
+	return s.SQLiteStore.UpdateBotState(ctx, botID, state)
+}
+
+// While a bot's loop (or compaction) writes the state it ends with, something wakes the
+// bot. The state it then has is that of the next turn.
+func TestStateOfEndedLoopDoesNotReplaceNext(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		state string // the state that is written at the end
+		nth   int32  // which write of it that is
+	}{
+		{"no more events", model.BotStateSleeping, 1},
+		{"approval card open", model.BotStateWaitingInput, 2}, // the first is by the turn
+		{"Pod locked", model.BotStateWaitingInput, 1},
+		{"bot held", model.BotStateSleeping, 1},
+		{"compaction", model.BotStateSleeping, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newRealRecoveryHarness(t)
+			spec := model.Pod{ID: "p", Slug: "p", OwnerUserID: "u1", Encrypted: c.name == "Pod locked"}
+			if !spec.Encrypted {
+				spec.BashApprovalPolicy = &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeRules,
+					Rules: []model.BashApprovalRule{{Action: model.BashApprovalActionAsk, Pattern: "make *"}}}
+			}
+			pod, err := h.st.CreatePod(ctx, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.vt.UnlockPodWithDEK(pod, []byte(strings.Repeat("k", 32)))
+			bot, err := h.st.CreateBot(ctx, model.Bot{ID: "b", PodID: pod.ID, Name: "b", Model: "m", State: model.BotStateSleeping})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := h.newEngine()
+			var locked atomic.Bool
+			eng.deps.IsPodLocked = func(model.Pod) bool { return locked.Load() }
+			message := func() {
+				if _, err := eng.SendUserMessage(ctx, bot.ID, "u1", "NEXT"); err != nil {
+					t.Error(err)
+				}
+			}
+			var release func()
+			meanwhile := message
+			switch c.name {
+			case "approval card open":
+				meanwhile = func() {
+					apr, err := h.st.ListPendingBashApprovalsByBot(ctx, bot.ID)
+					if err != nil || len(apr) != 1 {
+						t.Errorf("%d approval cards, %v", len(apr), err)
+						return
+					}
+					if _, err := eng.ResolveBashApproval(ctx, bot.ID, apr[0].ID, "u1", model.BashApprovalActionRequest{Decision: "deny"}, true); err != nil {
+						t.Error(err)
+					}
+				}
+			case "Pod locked":
+				meanwhile = func() { locked.Store(false); eng.wake(bot.ID) }
+			case "bot held":
+				meanwhile = func() { release() }
+			}
+
+			inTurn, finish := make(chan struct{}, 9), make(chan struct{})
+			h.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+				last := req.Messages[len(req.Messages)-1].Content
+				switch {
+				case strings.Contains(last, "FIRST") && c.name == "approval card open":
+					return model.ChatResponse{ToolCalls: []model.ToolCall{toolCallJSON("c1", "bash", map[string]any{"command": "make deploy"})}}, true
+				case strings.Contains(last, "NEXT") || strings.Contains(last, "refused"):
+					inTurn <- struct{}{}
+					<-finish
+				}
+				return model.ChatResponse{Content: "done"}, true
+			}
+			var writes atomic.Int32
+			written := make(chan struct{})
+			began := false
+			st := &stateStore{SQLiteStore: h.st, onState: func(state string) {
+				if state != c.state || writes.Add(1) != c.nth {
+					return
+				}
+				defer close(written)
+				go meanwhile()
+				select {
+				case <-inTurn:
+					t.Error("the next turn began before this state was written")
+					began = true
+				case <-time.After(50 * time.Millisecond):
+				}
+			}}
+			eng.deps.Store = st
+			startEngine(t, eng)
+			enqueue := func() {
+				payload, _ := json.Marshal(inboxPayload{Content: "NEXT", Sender: "u1"})
+				if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: pod.ID, EventType: model.EventUserMessage, Payload: payload, Status: model.MailboxPending}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch c.name {
+			case "Pod locked":
+				if err := h.st.UpdateBotState(ctx, bot.ID, model.BotStateWaitingInput); err != nil {
+					t.Fatal(err)
+				}
+				enqueue()
+				locked.Store(true)
+				eng.wake(bot.ID)
+			case "bot held":
+				enqueue()
+				eng.mu.Lock()
+				eng.running[bot.ID] = true // a loop that has begun before the hold
+				eng.mu.Unlock()
+				release = eng.holdBot(bot.ID, false)
+				eng.wg.TryAdd()
+				go eng.runActorLoop(bot.ID)
+			case "compaction":
+				if _, err := eng.CompactBot(ctx, bot.ID); err != nil {
+					t.Log(err)
+				}
+			default:
+				if _, err := eng.SendUserMessage(ctx, bot.ID, "u1", "FIRST"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, ch := range []chan struct{}{written, inTurn} {
+				if ch == inTurn && began {
+					continue
+				}
+				select {
+				case <-ch:
+				case <-time.After(10 * time.Second):
+					t.Fatal("no state written, or no next turn")
+				}
+			}
+			// The write that was held up has returned from the hook; give it time to land.
+			for range 20 {
+				if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateThinking {
+					t.Errorf("state %q during the next turn, %v; want thinking", b.State, err)
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(finish)
+			waitIdle(t, h, eng, bot.ID)
+			if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
+				t.Errorf("state %q at the end, %v; want sleeping", b.State, err)
+			}
+		})
+	}
+}
+
+// A bot that waited for an approval is not shown waiting any more if locking its Pod
+// cancels that while the bot's loop ends because of the lock.
+func TestLockedPodBotNotLeftWaiting(t *testing.T) {
+	ctx := context.Background()
+	h := newRealRecoveryHarness(t)
+	pod, err := h.st.CreatePod(ctx, model.Pod{ID: "p", Slug: "p", OwnerUserID: "u1", Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.vt.UnlockPodWithDEK(pod, []byte(strings.Repeat("k", 32)))
+	bot, err := h.st.CreateBot(ctx, model.Bot{ID: "b", PodID: pod.ID, Name: "b", Model: "m", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := h.newEngine()
+	var lock atomic.Bool
+	eng.deps.IsPodLocked = func(model.Pod) bool {
+		if lock.Load() { // the loop has read the bot; now its approval is cancelled
+			if err := h.st.UpdateBotState(ctx, bot.ID, model.BotStateSleeping); err != nil {
+				t.Error(err)
+			}
+		}
+		return lock.Load()
+	}
+	startEngine(t, eng)
+	if err := h.st.UpdateBotState(ctx, bot.ID, model.BotStateWaitingInput); err != nil {
+		t.Fatal(err)
+	}
+	lock.Store(true)
+	eng.wake(bot.ID)
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the loop to end")
+	if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
+		t.Errorf("state %q, %v; want sleeping", b.State, err)
 	}
 }

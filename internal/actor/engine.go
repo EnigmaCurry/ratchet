@@ -1349,17 +1349,10 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	defer func() {
 		cancel()
 		bg := context.Background()
+		// Restore waiting_input, paused_hops, or sleeping, and wake the actor loop if
+		// mailbox work arrived while compacting.
 		e.mu.Lock()
 		delete(e.cancels, botID)
-		e.clearRunningLocked(botID)
-		e.mu.Unlock()
-
-		// If mailbox work arrived while compacting, wake the actor loop;
-		// otherwise restore waiting_input, paused_hops, or sleeping.
-		if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(bg); perr == nil && containsString(pending, botID) {
-			e.wake(botID)
-			return
-		}
 		nextState := model.BotStateSleeping
 		activity := ""
 		if _, bpaused := e.isBotBudgetPaused(bg, botID); bpaused {
@@ -1372,6 +1365,11 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 			activity = "Awaiting user answer"
 		}
 		e.setState(bg, pod.ID, botID, nextState, activity)
+		e.clearRunningLocked(botID)
+		e.mu.Unlock()
+		if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(bg); perr == nil && containsString(pending, botID) {
+			e.wake(botID)
+		}
 	}()
 
 	prefix, err := e.buildSystemPrefix(compactCtx, pod, bot)
