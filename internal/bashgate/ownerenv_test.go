@@ -148,6 +148,26 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > 22", ActionAllow},
 		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > yes", ActionAllow},
 		{"GIT_SSH_COMMAND", "ssh -p 22 -o BatchMode=yes", "echo x > ssh", ActionAllow},
+		// Options in one word.
+		{"GIT_SSH_COMMAND", "ssh -vFcfg", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -4vvFcfg", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vF cfg", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vFcfg", "echo x > Fcfg", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -vikey", "echo x > key", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -Ikey.so", "echo x > key.so", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -ES -vSsock", "echo x > sock", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -voIdentityFile=key", "echo x > key", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vo identityfile=key", "echo x > key", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -Fconf/cfg", "echo x > conf/cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vFconf/cfg", "echo x > sub/conf/cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vF/workspace/c", "echo x > c", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vF~/c", "echo x > ~/c", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F 'my cfg'", "echo x > 'my cfg'", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -F\"cfg\"", "echo x > cfg", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -vp22 -lbob", "echo x > 22", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -vp22 -lbob", "echo x > bob", ActionAllow},
+		{"GIT_SSH_COMMAND", "ssh -voBatchMode=yes", "echo x > yes", ActionAllow},
+		{"GIT_SSH_COMMAND", "sh -c 'ssh -vFcfg'", "echo x > cfg", ActionAsk},
 		{"RUSTC_WRAPPER", "wrap.sh", "echo x > wrap.sh", ActionAllow}, // on PATH
 		{"NODE_OPTIONS", "-r hook", "echo x > hook.js", ActionAllow},  // a package
 		// cd with a wildcard below the folder.

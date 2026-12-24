@@ -122,21 +122,35 @@ func pathsInCommand(value string) []string {
 	return paths
 }
 
-// namesInSSH returns what can be a file in the folder git runs in: `ssh -F cfg`, -Fcfg.
-// The first word is a program, looked up on PATH, as a GIT_SSH=wrap.sh is. (A name in
-// RUSTC_WRAPPER too; one in NODE_OPTIONS is a package, one in LD_PRELOAD a library.)
+const (
+	sshFlags = "46AaCfGgKkMNnqsTtVvXxYy" // options of ssh without a value
+	sshFiles = "FiSEI"                   // options whose value is a file
+)
+
+// namesInSSH returns what can be a file in the folder git runs in: `ssh -F cfg`, -Fcfg,
+// -vFcfg. The first word is a program, looked up on PATH, as a GIT_SSH=wrap.sh is. (A name
+// in RUSTC_WRAPPER too; one in NODE_OPTIONS is a package, one in LD_PRELOAD a library.)
 func namesInSSH(value string) []string {
+	words := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
+	if len(words) > 0 && !strings.Contains(strings.ToLower(words[0]), "file=") {
+		words = words[1:]
+	}
+	for _, q := range quotedPart.FindAllString(value, -1) {
+		words = append(words, q[1:len(q)-1]) // -F "my cfg"
+	}
 	var names []string
-	for i, w := range strings.Fields(value) {
-		w = strings.Trim(w, `"'`)
-		if len(w) > 2 && w[0] == '-' && strings.IndexByte("FiSE", w[1]) >= 0 {
-			w = w[2:]
-		} else if _, file, ok := strings.Cut(w, "File="); ok { // -o IdentityFile=key
-			w = file
-		} else if i == 0 {
-			continue
+	for _, w := range words {
+		if strings.HasPrefix(w, "-") {
+			w = strings.TrimLeft(w[1:], sshFlags)
+			if w == "" || !strings.Contains(sshFiles+"o", w[:1]) {
+				continue
+			}
+			w = w[1:]
 		}
-		if w != "" && w[0] != '-' && !strings.ContainsAny(w, "/=") && strings.Trim(w, "0123456789") != "" {
+		if at := strings.Index(strings.ToLower(w), "file="); at >= 0 { // -o IdentityFile=key
+			w = w[at+len("file="):]
+		}
+		if w != "" && !strings.Contains(w, "=") && strings.Trim(w, "0123456789") != "" {
 			names = append(names, w)
 		}
 	}
