@@ -20,6 +20,7 @@ import {
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
   renderBashApprovalDecisionRowHTML,
+  renderBashApprovalRuleNoteHTML,
   renderBashApprovalRuleRowHTML,
   renderPresetConfirmHTML,
   planStarterPreset,
@@ -262,6 +263,160 @@ test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter pr
   assert.equal(formatWakeSourceBadge({ human_started: true, sender: "alice", origin: "matrix" }), "user (alice via Matrix)");
 });
 
+// A part of the page for the functions of app.js: elements that find others by selector.
+function fakeEl(props = {}, found = {}) {
+  const el = {
+    value: "", innerHTML: "", dataset: {}, focused: 0, on: {},
+    focus() { this.focused++; },
+    querySelector: (sel) => found[sel] || null,
+    addEventListener(name, fn) { this.on[name] = fn; },
+    classes: new Set(),
+    classList: { toggle(name, on) { on ? el.classes.add(name) : el.classes.delete(name); } },
+    get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); },
+    ...props,
+  };
+  return Object.defineProperties(el, Object.getOwnPropertyDescriptors({ get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ""); } }));
+}
+
+test("the note of a rule describes its pattern field and is announced", () => {
+  const rows = [{ action: "allow", pattern: "npx *" }, { action: "ask", pattern: "ls" }].map((r, i) => renderBashApprovalRuleRowHTML(r, i, 2));
+  rows.forEach((html, i) => {
+    assert.match(html, new RegExp(`class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${i}"`));
+    assert.match(html, new RegExp(`id="pod-ba-rule-note-${i}" aria-live="polite" aria-atomic="true">`));
+    assert.doesNotMatch(html, /pod-ba-rule-note[^>]*hidden/, "a hidden element is no live region");
+    // Firefox computes no description from an element with role="status".
+    assert.doesNotMatch(html, /<div class="pod-ba-rule-note[^>]*role=/);
+  });
+  assert.match(rows[1], /aria-atomic="true"><\/div>/);
+});
+
+test("a note is announced after a pause in the typing, and only when it changed", () => {
+  const timers = new Map();
+  let id = 0;
+  const context = {
+    renderBashApprovalRuleNoteHTML, esc: (s) => s,
+    document: { createElement: () => fakeEl() },
+    setTimeout: (fn, ms) => (timers.set(++id, { fn, ms }), id),
+    clearTimeout: (t) => timers.delete(t),
+  };
+  vm.runInNewContext(`${extractAppFunction(appJS, "syncPodBashApprovalRuleNote")}\nglobalThis.sync = syncPodBashApprovalRuleNote;`, context);
+  let writes = 0;
+  const note = fakeEl();
+  let html = "";
+  Object.defineProperty(note, "innerHTML", { get: () => html, set: (v) => { html = v; writes++; } });
+  const pattern = fakeEl({ value: "" });
+  const row = fakeEl({}, { ".pod-ba-rule-note": note, ".pod-ba-action": fakeEl({ value: "allow" }), ".pod-ba-pattern": pattern });
+  for (const text of ["n", "np", "npx", "npx *"]) {
+    pattern.value = text;
+    context.sync(row, 400);
+  }
+  assert.equal(writes, 0);
+  assert.equal(timers.size, 1);
+  assert.ok(note.classes.has("is-outdated"));
+  [...timers.values()][0].fn();
+  assert.equal(writes, 1);
+  assert.match(html, /npx always asks/);
+  assert.ok(!note.classes.has("is-outdated"));
+  // A note that is not true of the new text is out of sight at once, one that is stays.
+  pattern.value = "npx a *";
+  context.sync(row, 400);
+  assert.ok(!note.classes.has("is-outdated"));
+  pattern.value = "Xnpx *";
+  context.sync(row, 400);
+  assert.ok(note.classes.has("is-outdated"));
+  assert.equal(writes, 1);
+  pattern.value = "npx *";
+  context.sync(row, 400);
+  assert.ok(!note.classes.has("is-outdated"));
+  assert.equal(timers.size, 0);
+  assert.match(fs.readFileSync(path.join(__dirname, "styles.css"), "utf8"), /\.pod-ba-rule-note\.is-outdated \{\s*opacity: 0;/);
+  pattern.value = "npx  *"; // the same note
+  context.sync(row);
+  assert.equal(writes, 1);
+  pattern.value = "ls *";
+  context.sync(row);
+  assert.equal(html, "");
+  const wire = appJS;
+  assert.match(wire, /"input", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\), 400\)/);
+  assert.match(wire, /"change", \(e\) => syncPodBashApprovalRuleNote\(e\.target\.closest\("\.pod-ba-rule-row"\)\)/);
+});
+
+test("the test box sends every line as written and shows the answer in a live region", async () => {
+  const section = renderPodBashApprovalSectionHTML({ id: "p1", bash_approval_policy: { mode: "rules", rules: [] } }, { isOwner: true });
+  assert.match(section, /<textarea id="pod-ba-test-cmd"[^>]*rows="2"[^>]*><\/textarea>/);
+  assert.match(section, /id="pod-ba-test-result" role="status"><\/div>/);
+  const sent = [];
+  const cmd = fakeEl({ value: "cat <<E\n  hi\nE\n" });
+  const res = fakeEl();
+  const root = fakeEl({}, { "#pod-ba-test-cmd": cmd, "#pod-ba-test-result": res });
+  const context = {
+    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, $: () => root,
+    collectPodBashApprovalDraftFromDOM: () => ({}),
+    validateBashApprovalPolicyDraft: () => ({ ok: true, policy: { mode: "rules" } }),
+    api: async (url, { body }) => (sent.push(body), { action: "ask", reason: "why", evaluations: [] }),
+  };
+  vm.runInNewContext(`async ${extractAppFunction(appJS, "testPodBashApprovalCommand")}\n${extractAppFunction(appJS, "clearPodBashApprovalTest")}\nglobalThis.run = testPodBashApprovalCommand; globalThis.clear = clearPodBashApprovalTest;`, context);
+  await context.run("p1", root);
+  assert.equal(sent[0].command, "cat <<E\n  hi\nE\n");
+  assert.match(res.innerHTML, /^<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">.*ASK.*<\/div>$/s);
+  cmd.value = " \n";
+  await context.run("p1", root);
+  assert.equal(sent.length, 1);
+  assert.match(res.innerHTML, /Enter a command to test/);
+  // An answer goes when the command changes, also one that is still on its way.
+  context.clear(root);
+  assert.equal(res.innerHTML, "");
+  cmd.value = "ls";
+  const late = context.run("p1", root);
+  context.clear(root);
+  await late;
+  assert.equal(sent.length, 2);
+  assert.equal(res.innerHTML, "");
+  assert.match(appJS, /rulesWrap\.addEventListener\("input", \(\) => clearPodBashApprovalTest\(root\)\)/);
+  for (const name of ["renderPodBashApprovalRulesIntoDOM", "removePodBashApprovalRuleRow"]) {
+    assert.match(appJS, new RegExp(`function ${name}\\([^]*?\\n}`));
+    assert.match(new RegExp(`function ${name}\\([^]*?\\n}`).exec(appJS)[0], /clearPodBashApprovalTest\(root\)/);
+  }
+});
+
+test("the focus stays on a button of the sidebar when the list is drawn anew", () => {
+  const draw = (active) => {
+    const fresh = fakeEl();
+    const asked = [];
+    const slot = fakeEl({ contains: (el) => el === active });
+    slot.querySelector = (sel) => (asked.push(sel), fresh);
+    const context = {
+      state: { pods: [] }, window: {}, $: () => slot, document: { activeElement: active }, CSS: { escape: (s) => s },
+      renderPodSection: () => "", syncAvatarTVMeta() {}, syncTileWorkspaceMarks() {},
+    };
+    vm.runInNewContext(`${extractAppFunction(appJS, "sidebarFocusSelector")}\n${extractAppFunction(appJS, "renderSidebar")}\nrenderSidebar();`, context);
+    return { fresh, asked };
+  };
+  const attrs = { "data-action": "pod-settings", "data-pod-id": "p1" };
+  const gear = { dataset: { action: "pod-settings", podId: "p1" }, getAttribute: (n) => attrs[n] ?? null };
+  const kept = draw(gear);
+  assert.deepEqual(kept.asked, ['[data-action="pod-settings"][data-pod-id="p1"]']);
+  assert.equal(kept.fresh.focused, 1);
+  assert.equal(draw({ dataset: {}, getAttribute: () => null }).fresh.focused, 0);
+  assert.match(appJS, /await refreshPods\(\);\s*(?:\/\/.*\s*)?if \(podId && typeof document !== "undefined" && \(!document\.activeElement \|\| document\.activeElement === document\.body\)\) \{\s*const gear = .*\s*if \(gear\) gear\.focus\(/);
+});
+
+test("closing a menu puts the focus on the button that took the place of its own", () => {
+  const close = (active) => {
+    const fresh = fakeEl();
+    const body = {};
+    const context = {
+      contextMenu: { el: { remove() {} }, trigger: null, returnFocus: fakeEl({ isConnected: false }), returnFocusSelector: "[data-bot-id]" },
+      $: () => fakeEl({}, { "[data-bot-id]": fresh }), window: { removeEventListener() {} },
+      document: { body, activeElement: active || body, removeEventListener() {} }, contextMenuKeydown: 0, contextMenuScroll: 0,
+    };
+    vm.runInNewContext(`${extractAppFunction(appJS, "closeContextMenu")}\ncloseContextMenu();`, context);
+    return fresh.focused;
+  };
+  assert.equal(close(), 1);
+  assert.equal(close({}), 0, "something else has the focus by now");
+});
+
 test("the test box shows several commands with their quotes", () => {
   const ev = (raw, quoted, action = "allow") => ({ command: { raw, quoted }, action, reason: "", reason_parts: [{ text: "Why " }, { text: "x", command: true }] });
   const several = renderTestedCommandsHTML([ev("rm a b", "rm 'a b'", "ask"), ev("echo <i>", "echo '<i>'"), ev("echo \u202e", "echo \u202e")], "rm 'a b'; echo '<i>'");
@@ -274,6 +429,10 @@ test("the test box shows several commands with their quotes", () => {
   assert.match(several, /Why <code[^>]*>x<\/code>/);
   // One command stands there as it was typed.
   assert.match(renderTestedCommandsHTML([ev("rm a b", "rm 'a b'")], 'X=1 rm "a b"'), />X=1 rm "a b"<\/code>/);
+  // So does each of several, from a server that sends it.
+  const typed = renderTestedCommandsHTML([{ ...ev("echo a", "echo a"), command: { raw: "echo a", quoted: "echo a", typed: "X=1 echo a >f<b>" } }, ev("git status", "git status")], "X=1 echo a >f<b> ; git status");
+  assert.match(typed, />X=1 echo a &gt;f&lt;b&gt;<\/code>/);
+  assert.match(typed, />git status<\/code>/);
   assert.equal(renderTestedCommandsHTML([], "x"), "");
   assert.equal(renderTestedCommandsHTML(undefined, "x"), "");
   assert.match(extractAppFunction(appJS, "testPodBashApprovalCommand"), /renderTestedCommandsHTML\(dec\.evaluations, cmd, esc\)/);
@@ -454,8 +613,8 @@ test("the decision row shows line breaks and never cuts a command silently", () 
 
 test("a rule or pattern with hidden characters is spelled out below its field", () => {
   const row = renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm\u200b *", comment: "" }, 0, 1);
-  assert.match(row, /pod-ba-rule-note small" >.*rm<span class="hidden-char">\\u200B<\/span> \*/s);
-  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *" }, 0, 1), /pod-ba-rule-note small" hidden><\/div>/);
+  assert.match(row, /pod-ba-rule-note small"[^>]*>.+rm<span class="hidden-char">\\u200B<\/span> \*/s);
+  assert.match(renderBashApprovalRuleRowHTML({ action: "ask", pattern: "rm *" }, 0, 1), /pod-ba-rule-note small"[^>]*><\/div>/);
 });
 
 test("the card says why always-allow is not offered", () => {
@@ -514,17 +673,17 @@ test("the card shows the command's words in the reason in boxes, the gate's own 
 
 // The gate's side is TestNoEffectRulesParityWithWeb.
 test("allow rules that can only match commands which always ask are marked", () => {
-  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git stash -u *", "git stash -u"], ["git stash --porcelain *", "git stash --porcelain"], ["git remote -u *", "git remote -u"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"],
+  for (const [pattern, what] of [["uv run *", "uv run"], ["npx *", "npx"], ["npx tsc", "npx"], ["/usr/bin/env *", "env"], ["python3 -m pytest *", "python3 -m"], ["git rebase *", "git rebase"], ["git reb*", "git reb*"], ["git stash d*", "git stash d*"], ["git -C d stash dr*", "git -C d stash dr*"], ["git remote ad*", "git remote ad*"], ["git submodule *", "git submodule"], ["git stash drop *", "git stash drop"], ["git stash -u *", "git stash -u"], ["git stash --porcelain *", "git stash --porcelain"], ["git remote -u *", "git remote -u"], ["git remote add x *", "git remote add"], ["npm exec *", "npm exec"], ["mise -q exec *", "mise exec"], ["podman unshare *", "podman unshare"],
     ["git -C d stash drop *", "git -C d stash drop"], ["git stash -- *", "git stash -- with more words behind it"], ["git tag -- *", "git tag -- with more words behind it"], ["git config --get a *", "git config --get a with more words behind it"], ["git --version *", "git --version with more words behind it"], ["exit 1 *", "exit 1 with more words behind it"], ["git -c a=b *", "git -c"], ["git status -x *", "git status -x"], ["git status -s -bx a *", "git status -s -bx"], ["git tag v1 *", "git tag v1"], ["git remote - *", "git remote -"], ["git clone ext::x *", "git clone ext::x"], ["git config a b *", "git config a"],
     ["node build *", "node build"], ["node '' *", "node ''"], ["python3 --version *", "python3 --version with more words behind it"], ["python3.13 -m *", "python -m"], ["tar build *", "tar build"], ["gtar --to-command=x *", "gtar --to-command=x"], ["curl -K *", "curl -K"], ["ssh -o ProxyCommand=x *", "ssh -o"], ["kubectl --as x *", "kubectl --as"], ["npm --script-shell=x *", "npm --script-shell=x"], ["pnpm run eslint *", "pnpm run eslint"], ["git-lfs *", "git-lfs"], ["printf -v *", "printf -v"], ["curl -w %output{f} *", "curl -w %output{f}"], ["curl -w@f *", "curl -w@f"], ["git clone http::x *", "git clone http::x"], ["git add --all=x *", "git add --all=x"], ["git config --get --get *", "git config --get --get"], ["npm --prefix --x *", "npm --prefix --x"], ["npm install --json true *", "npm install --json true"], ["npm run env *", "npm run env"], ["python3", "python3 alone"], ["node", "node alone"], ["git -C", "git -C alone"], ["git -C d worktree", "git -C d worktree alone"], ["git config --get", "git config --get alone"], ["printf", "printf alone"], ["git stash --porcelain", "git stash --porcelain"], ["perl5.40-x86_64-linux-gnu -e *", "perl -e"], ["cpan5.40-x86_64-linux-gnu *", "cpan"], ["git tag v1", "git tag v1"], ["tar -f", "tar -f alone"]]) {
     const rule = { action: "allow", pattern };
     assert.equal(noEffectRuleNote(rule), `Has no effect: ${what} always asks, and no rule can allow it.`, pattern);
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
     assert.match(html, /Has no effect: /, pattern);
-    assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small" hidden/, pattern);
+    assert.doesNotMatch(html, /Does not apply to|pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     assert.equal(noEffectRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git reb*", "git stash dr*", "git stash -u*", "git remote -v *", "git stash push *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *",
+  for (const pattern of ["*", "", "u*", "uv *", "uv pip *", "npm run *", "npm *", "git *", "git st*", "python3 *", "python3 a.py", "python3 --version", "env*", "npx*", "pipx run*", "uv run*", "podman container run*", "git re*", "git stash*", "git stash p*", "git stash pu*", "git -C d*", "git tag v*", "git status a*", "git stash -*", "git stash -u*", "git remote -v *", "git stash push *", "find . -name -exec", "find . -exec rm *", "apt install *", "docker b*", "docker build*", "mise en*", "make *", "cp *", "fd . -x *", "docker run *", "docker --context a run *", "gh alias *", "cargo --config *", "cargo test -- --config *",
     "git status -s *", "git -C *", "git -C d *", "git log -5 *", "git log -n *", "git tag -l v1 *", "git tag *", "git config --get *", "git config --list *", "git config --list", "git config --get a", "git --version", "git push origin *", "git clone https://h/x *", "git clone -- *", "node ./build *", "node a.js *", "bun *", "tar xzf a *", "tar -C *", "curl -w *", "curl -X POST *", "ssh h ls -la *", "ssh -p 2 h ls -x *", "npm install -D *", "npm -- - *", "npm --prefix d run x *", "yarn run build *", "kubectl -n a get --bogus *", "printf %s *", "exit *", "exit 1", "tar --version", "sed -i *", "find -bogus *"]) {
     assert.equal(noEffectRuleNote({ action: "allow", pattern }), null, pattern);
   }
@@ -543,20 +702,20 @@ test("allow rules with wildcards are marked when they match a command that can w
     const html = renderBashApprovalRuleRowHTML(rule, 0, 1);
     if (mark === "mark") {
       assert.match(html, /Covers every command that begins like this, not only the one you may have in mind\. It does not apply to those that can write files, change settings or start another program|Does not apply to (commands that can write files, change settings or start another program \(such as cp or docker run\): only an exact rule for the whole command, without wildcards, does|every form of [a-z0-9 -]+: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards)\./, pattern);
-      assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small" hidden/, pattern);
+      assert.doesNotMatch(html, /pod-ba-retire-rule|pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     } else {
       assert.equal(writerRuleNote(rule), null, pattern);
-      if (!noEffectRuleNote(rule)) assert.match(html, /pod-ba-rule-note small" hidden/, pattern);
+      if (!noEffectRuleNote(rule)) assert.match(html, /pod-ba-rule-note small"[^>]*><\/div>/, pattern);
     }
     assert.equal(writerRuleNote({ action: "ask", pattern }), null, pattern);
   }
-  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "every form of docker:"], ["docker container *", "every form of docker:"], ["openssl cms *", "commands that can"], ["npx*", "npx itself: it always asks"],
+  for (const [pattern, start] of [["fd *", "every form of fd:"], ["npm test *", "every form of npm:"], ["/usr/bin/rg foo *", "every form of rg:"], ["/usr/bin/rg --pre *", "commands that can"], ["apt-get install *", "commands that can"], ["apt-get *", "every form of apt-get:"], ["docker run *", "commands that can"], ["docker *", "every form of docker:"], ["docker container *", "every form of docker:"], ["openssl cms *", "commands that can"], ["npx*", "npx, whatever stands behind it: that always asks, and no rule can allow it."],
     ["mise use *", "every form of mise use:"], ["mise trust *", "every form of mise trust:"], ["mise *", "every form of mise:"], ["mise us*", "every form of mise:"], ["mise plugins install *", "every form of mise plugins install:"], ["mise plugins install a *", "commands that can"], ["pip config set *", "every form of pip config:"], ["pip config set a *", "commands that can"], ["mise plugins install --help *", "every form of mise plugins install:"], ["pip config set --help *", "every form of pip config:"], ["pip config list a *", "every form of pip config:"], ["pip config --user set *", "commands that can"], ["mise config -E --x *", "commands that can"], ["pip3.13 config *", "every form of pip config:"], ["pip *", "every form of pip:"], ["composer CONFIG a b *", "commands that can"], ["bundler config *", "every form of bundler config:"], ["rustup +nightly default x *", "commands that can"], ["direnv allow *", "commands that can"], ["go env *", "every form of go env:"], ["go -C d env -w *", "every form of go env:"], ["ed *", "commands that can"], ["sponge *", "commands that can"], ["crontab *", "every form of crontab:"], ["gh auth login *", "every form of gh auth login:"], ["kubectl +x cp *", "every form of kubectl:"], ["cargo +nightly install *", "commands that can"]]) {
     assert.ok(writerRuleNote({ action: "allow", pattern }).startsWith(`Does not apply to ${start}`), pattern);
   }
-  for (const pattern of ["*", "p*", "git s*", "git *", "gh *", "ru*", "com*", "compos*", "dir*", "as*", "do*", "docker*", "/usr/bin/do*", "mise-1.2*", "mise-*", "aarch64-*", "x86_64-*", "gcc-a*", "llvm-*", "cp.r*", "tar.d*", "cp-d*", "..*", "/usr/bin*", "/b*"]) assert.match(writerRuleNote({ action: "allow", pattern }), /^Covers every command that begins like this.* No rule can allow a command that always asks \(such as npx or git stash drop\)\.$/, pattern);
-  assert.match(writerRuleNote({ action: "allow", pattern: "set*" }), /^Does not apply to set itself: .* Covers every command that begins like this/);
-  for (const pattern of ["cat*", "perl5*", "/workspace/run*", "mise install *", "mise ls *", "pip install *", "pip list *", "composer require *", "rustup show *", "rustup target add *", "go build *", "go test *", "gh pr list *", "direnv status *", "poetry add *", "mise use node", "pip config set a b"]) assert.equal(writerRuleNote({ action: "allow", pattern }), null, pattern);
+  for (const pattern of ["*", "p*", "git s*", "git st*", "git re*", "aa*", "aarch6*", "x8*", "x86_6*", "git *", "gh *", "ru*", "com*", "compos*", "dir*", "as*", "do*", "docker*", "/usr/bin/do*", "mise-1.2*", "mise-*", "aarch64-*", "x86_64-*", "gcc-a*", "llvm-*", "cp.r*", "tar.d*", "cp-d*", "..*", "/usr/bin*", "/b*"]) assert.match(writerRuleNote({ action: "allow", pattern }), /^Covers every command that begins like this.* No rule can allow a command that always asks \(such as npx or git stash drop\)\.$/, pattern);
+  assert.match(writerRuleNote({ action: "allow", pattern: "set*" }), /^Does not apply to set, whatever stands behind it: .* Covers every command that begins like this/);
+  for (const pattern of ["cat*", "git lo*", "git log*", "git stash*", "aarch7*", "perl5*", "/workspace/run*", "mise install *", "mise ls *", "pip install *", "pip list *", "composer require *", "rustup show *", "rustup target add *", "go build *", "go test *", "gh pr list *", "direnv status *", "poetry add *", "mise use node", "pip config set a b"]) assert.equal(writerRuleNote({ action: "allow", pattern }), null, pattern);
   for (const r of STARTER_BASH_APPROVAL_RULES) assert.equal(writerRuleNote(r), null, r.pattern);
   assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
   assert.equal(writerRuleNote(null), null);

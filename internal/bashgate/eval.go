@@ -397,7 +397,7 @@ func parseCommandIn(raw, cwd string, env podEnvs) ParsedCommand {
 	}
 
 	paths := gatePathsFor(env)
-	p := &astExtractor{dirs: paths.startDir(cwd), podPaths: paths}
+	p := &astExtractor{raw: raw, dirs: paths.startDir(cwd), podPaths: paths}
 	p.extract(file)
 	if p.opaque {
 		return opaqueCommand(raw, p.opaqueReason)
@@ -481,6 +481,8 @@ type astExtractor struct {
 	openCtx       int          // > 0 inside a redirected compound command or a loop over unknown words
 	redir         redirForm    // set by checkRedirect
 	redirTo       parsedWord   // the file, set by checkRedirect
+	raw           string       // the whole source
+	typed         string       // typedText of the statement around
 	redirWords    []parsedWord // operators and files of the statements around, for ask rules
 	redirOpen     bool
 	loopItemsOpen bool // set by checkWordIter
@@ -563,6 +565,24 @@ func (p *astExtractor) extract(file *syntax.File) {
 	}
 }
 
+// typedText returns a statement as it stands in the source, without the ; or & behind it
+// and the lines of a here-document. It has nothing but what was typed: no values of the Env.
+func typedText(raw string, st *syntax.Stmt) string {
+	start, end := st.Pos().Offset(), st.Pos().Offset()
+	if st.Cmd != nil {
+		end = st.Cmd.End().Offset()
+	}
+	for _, rd := range st.Redirs {
+		if rd.Word != nil {
+			end = max(end, rd.Word.End().Offset())
+		}
+	}
+	if start > end || end > uint(len(raw)) {
+		return ""
+	}
+	return raw[start:end]
+}
+
 func (p *astExtractor) walkStmts(stmts []*syntax.Stmt, hasPipeOrStdin bool) {
 	for _, st := range stmts {
 		if p.opaque {
@@ -605,8 +625,9 @@ func (p *astExtractor) walkNode(node syntax.Node, hasPipeOrStdin bool) {
 		outerFed := p.stdinFed
 		defer func() { p.stdinFed = outerFed }()
 		p.stdinFed = p.stdinFed || hasPipeOrStdin
-		outerShape, outerCtx, outerRedirs := p.shape, p.openCtx, p.redirWords
-		defer func() { p.shape, p.openCtx, p.redirWords = outerShape, outerCtx, outerRedirs }()
+		outerShape, outerCtx, outerRedirs, outerTyped := p.shape, p.openCtx, p.redirWords, p.typed
+		defer func() { p.shape, p.openCtx, p.redirWords, p.typed = outerShape, outerCtx, outerRedirs, outerTyped }()
+		p.typed = typedText(p.raw, n)
 		redirWords := append([]parsedWord(nil), outerRedirs...)
 		var redirs commandShape
 		for _, rd := range n.Redirs {
@@ -1142,6 +1163,7 @@ func (p *astExtractor) checkDeclClause(dc *syntax.DeclClause) {
 	p.totalCmds++
 	p.nonStaticCdCmds++
 	sc := buildSimpleCommand(words, false, p.redirWords, p.paths().home)
+	sc.Typed = p.typed
 	sc.shape = commandShape{redirs: p.shape.redirs, open: p.shape.open || p.openCtx > 0 || len(p.shape.redirs) > 0}
 	p.commands = append(p.commands, sc)
 }

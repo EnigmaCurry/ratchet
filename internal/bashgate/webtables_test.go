@@ -148,6 +148,52 @@ func webTabledPrograms() []string {
 	return progs
 }
 
+// TestCutGitSubcommands: a rule cut off inside a subcommand of git is marked where, and
+// only where, no subcommand that begins so can run.
+func TestCutGitSubcommands(t *testing.T) {
+	paths := map[string]string{ // what git has, and git stash and the like
+		"": `add am annotate apply archive bisect blame branch bundle cat-file check-ignore checkout cherry cherry-pick clean clone commit config describe diff
+			difftool fetch filter-branch format-patch fsck gc grep help init lfs log ls-files ls-remote ls-tree merge mergetool mv notes prune pull push range-diff
+			rebase reflog remote repack replace request-pull reset restore rev-list rev-parse revert rm send-email shortlog show show-ref sparse-checkout stash
+			status submodule svn switch symbolic-ref tag update-index var verify-commit version whatchanged worktree write-tree`,
+		"stash":    "apply branch clear create drop list pop push save show store",
+		"remote":   "add get-url prune remove rename rm set-branches set-head set-url show update",
+		"worktree": "add list lock move prune remove repair unlock",
+	}
+	var rules []string
+	var asks []bool
+	for path, words := range paths {
+		cuts := map[string]bool{"xx": true, "zq-": true}
+		for _, w := range strings.Fields(words) {
+			for i := 1; i <= len(w); i++ {
+				cuts[w[:i]] = true
+			}
+		}
+		for cut := range cuts {
+			all := true
+			for _, w := range append(strings.Fields(words), cut, cut+"x") {
+				if !strings.HasPrefix(w, cut) {
+					continue
+				}
+				for _, tail := range []string{"", " a", " -v", " --list", " -l", " -q", " --", " a b", " list", " --oneline", " https://h/x", " -m x", " --get a", " origin", " -p"} {
+					all = all && ParseCommand(strings.Join(strings.Fields("git "+path+" "+w), " ")+tail).Opaque
+				}
+			}
+			rules, asks = append(rules, strings.Join(strings.Fields("git "+path+" "+cut), " ")+"*"), append(asks, all)
+		}
+	}
+	marked := 0
+	for i, note := range webTexts(t, "noEffectRuleNote", rules) {
+		if (note != "") != asks[i] {
+			t.Errorf("rule %q: every command asks: %v, note %q", rules[i], asks[i], note)
+		}
+		if note != "" {
+			marked++
+		}
+	}
+	t.Logf("%d of %d rules marked", marked, len(rules))
+}
+
 // unmarkedOnPurpose are the programs whose asking rules the editor does not mark: it has
 // no reader for the script of sed, the tests of find and those of test and [.
 const unmarkedOnPurpose = "sed gsed find gfind test ["
@@ -155,7 +201,8 @@ const unmarkedOnPurpose = "sed gsed find gfind test ["
 // TestEveryAskingRuleIsMarked looks for allow rules that can never free anything, by
 // trying: PREFIX * where the prefix asks with every ending, and PREFIX alone where it
 // asks. The editor must mark each. Left out: unmarkedOnPurpose, and rules whose wildcard
-// is glued to the word that decides (`git reb*`), of which it reads only whole words.
+// is glued to the word that decides (`npm ex*`), of which it reads only whole words but
+// for git (TestCutGitSubcommands).
 // (That no mark is wrong is in TestZZMarkFuzz and TestNoEffectRulesParityWithWeb.)
 func TestEveryAskingRuleIsMarked(t *testing.T) {
 	common := strings.Fields("-- - '' a a.b ./a -a -b -c -d -e -f -g -h -i -l -m -n -o -p -q -r -s -t -u -v -x -C -D -E -M -O -P -R -S -V -vv -lh --help --version --verbose --quiet --all --list --get --bogus --bogus=a -5 HEAD x=1 user.name https://h/x ext::x h:a true 1 @a run env config --get-all --global")

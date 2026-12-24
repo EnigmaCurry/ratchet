@@ -36,7 +36,7 @@ func TestBracesStayOneWord(t *testing.T) {
 		"$C", "{$C}", "${C}", "{${C}}", "$(echo a,-b)", "{$(echo a,-b)}", "{`echo a,-b`}", "$((1,2))", "${C/a/,}", "${C:0:1}", "{${C,}}", "{\"${C,,}\"}", "{$'a,-b'}", "$'\\x2c'", "<(:)", "{<(:)}", "\u00a0", "\uff0c", "\u066b", "\u3001", "é", "\u2025", "%", "^", ";", "|", "'a,-b'", `"a,-b"`, `"1..3"`, "{x}{-a,b}", "@(a,-b)", "+(-)", "!(a)"}
 	names := strings.Fields("fd rg less tree file cargo kubectl docker podman journalctl eslint openssl")
 	pre := map[string]string{"docker": " ps ", "podman": " ps ", "openssl": " x509 ", "cargo": " test ", "kubectl": " get "}
-	var cmds []string
+	cmds := []string{`less ~:z-{+1..2}{"$C"},%,}`} // words with ~ and with /h
 	made, multi := 0, 0
 	for end := time.Now().Add(time.Duration(secs) * time.Second); time.Now().Before(end) && len(cmds) < 25000; made++ {
 		n := names[r.Intn(len(names))]
@@ -134,8 +134,16 @@ func TestBracesStayOneWord(t *testing.T) {
 					word = strings.TrimSpace(strings.TrimPrefix(word, p))
 				}
 				typed := strings.TrimLeft(strings.ReplaceAll(word, "\\\n", ""), `'"\`) // an option that stands there as such is not hidden
+				// bash writes ~ out in some of the words and not in others (~:{a,}): a / for a ~.
+				home := strings.HasPrefix(strings.ReplaceAll(word, "\\\n", ""), "~")
+				first := func(w string) byte {
+					if home && w[0] == '/' {
+						return '~'
+					}
+					return w[0]
+				}
 				for _, w := range ws {
-					wrong = wrong || strings.HasPrefix(w, "-") && (len(ws) > 1 || !strings.HasPrefix(typed, "-")) || len(ws) > 1 && (w == "" || ws[0] == "" || w[0] != ws[0][0])
+					wrong = wrong || strings.HasPrefix(w, "-") && (len(ws) > 1 || !strings.HasPrefix(typed, "-")) || len(ws) > 1 && (w == "" || ws[0] == "" || first(w) != first(ws[0]))
 				}
 				if strings.HasPrefix(ws[0], "{") {
 					begin++

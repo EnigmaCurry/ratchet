@@ -4463,8 +4463,21 @@ function renderPodSection(pod) {
     </div>`;
 }
 
+// sidebarFocusSelector finds the focused button of the list again after it was drawn
+// anew, or returns "".
+function sidebarFocusSelector(slot) {
+  const el = document.activeElement;
+  if (!el || !slot || !slot.contains(el) || !el.dataset || !el.dataset.action) return "";
+  return ["action", "pod-id", "bot-id", "task-id"]
+    .map((name) => [name, el.getAttribute(`data-${name}`)])
+    .filter(([, value]) => value !== null)
+    .map(([name, value]) => `[data-${name}="${CSS.escape(value)}"]`)
+    .join("");
+}
+
 function renderSidebar() {
   const pods = state.pods;
+  const focused = sidebarFocusSelector($("#sidebar-pods-slot"));
   $("#sidebar-pods-slot").innerHTML = `
     <div class="sidebar-head">
       <span class="title">Pods</span>
@@ -4472,6 +4485,8 @@ function renderSidebar() {
     </div>
     ${pods.map(renderPodSection).join("") || `<div class="muted small" style="padding:10px 14px">No Pods yet — create one to begin.</div>`}
   `;
+  const again = focused ? $("#sidebar-pods-slot").querySelector(focused) : null;
+  if (again) again.focus({ preventScroll: true });
   syncAvatarTVMeta();
   if (window.avatarTV && window.avatarTV.paintThumbnails) window.avatarTV.paintThumbnails();
   // The unread counts and dots it shows show on the workspace tabs too.
@@ -4608,7 +4623,8 @@ function contextMenuTriggerKey(el) {
 
 function closeContextMenu() {
   if (!contextMenu) return;
-  const { el, trigger, returnFocus } = contextMenu;
+  const { el, trigger, returnFocusSelector } = contextMenu;
+  let { returnFocus } = contextMenu;
   contextMenu = null;
   el.remove();
   document.removeEventListener("keydown", contextMenuKeydown);
@@ -4616,6 +4632,11 @@ function closeContextMenu() {
   window.removeEventListener("resize", contextMenuScroll);
   if (trigger && trigger.classList) trigger.classList.remove("is-open");
   if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "false");
+  // The sidebar was drawn anew under the menu: go to the button that took the place of
+  // the old one, unless something else has the focus by now.
+  if (returnFocus && returnFocus.isConnected === false && returnFocusSelector && document.activeElement === document.body) {
+    returnFocus = $("#sidebar-pods-slot").querySelector(returnFocusSelector);
+  }
   if (
     returnFocus &&
     !(typeof isModalOpen === "function" && isModalOpen()) &&
@@ -4671,6 +4692,7 @@ function openContextMenu(trigger, itemsHTML, point = null) {
     triggerKey: nextTriggerKey,
     anchorChain: buildContextMenuAnchorChain(trigger),
     returnFocus: document.activeElement,
+    returnFocusSelector: typeof sidebarFocusSelector === "function" ? sidebarFocusSelector($("#sidebar-pods-slot")) : "",
   };
   // Position via getBoundingClientRect with viewport edge clamping. `visibility`
   // is briefly hidden so offsetWidth/Height are measured before paint.
@@ -21162,14 +21184,31 @@ function syncPodBashApprovalRuleButtons(root) {
   });
 }
 
-// syncPodBashApprovalRuleNote updates the note below a rule while it is edited.
-function syncPodBashApprovalRuleNote(row) {
+// syncPodBashApprovalRuleNote updates the note below a rule while it is edited. A
+// screen reader announces it, so a new one waits for a pause in the typing; the old one
+// is out of sight until then. A note that says the same is left alone.
+function syncPodBashApprovalRuleNote(row, waitMs = 0) {
   const noteEl = row ? row.querySelector(".pod-ba-rule-note") : null;
   if (!noteEl) return;
+  clearTimeout(noteEl._timer);
   const val = (sel) => (row.querySelector(sel) || {}).value || "";
   const html = renderBashApprovalRuleNoteHTML({ action: val(".pod-ba-action"), pattern: val(".pod-ba-pattern"), comment: val(".pod-ba-comment") }, { esc });
-  noteEl.innerHTML = html;
-  noteEl.hidden = !html;
+  const next = document.createElement("div");
+  next.innerHTML = html;
+  const changed = next.textContent !== noteEl.textContent;
+  noteEl.classList.toggle("is-outdated", changed && waitMs > 0);
+  if (!changed) return;
+  if (waitMs) noteEl._timer = setTimeout(() => syncPodBashApprovalRuleNote(row), waitMs);
+  else noteEl.innerHTML = html;
+}
+
+// clearPodBashApprovalTest removes the answer of the test box, and drops one that is
+// still on its way, once the command or the rules are no longer those it is about.
+function clearPodBashApprovalTest(root) {
+  const resEl = root ? root.querySelector("#pod-ba-test-result") : null;
+  if (!resEl) return;
+  resEl._run = null;
+  resEl.innerHTML = "";
 }
 
 function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
@@ -21182,8 +21221,11 @@ function wirePodBashApprovalControls(root, pod, { isNew = false } = {}) {
   });
   const listEl = root.querySelector("#pod-ba-rules-list");
   if (listEl && listEl.addEventListener) {
-    listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
+    listEl.addEventListener("input", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row"), 400));
+    listEl.addEventListener("change", (e) => syncPodBashApprovalRuleNote(e.target.closest(".pod-ba-rule-row")));
   }
+  const rulesWrap = root.querySelector("#pod-ba-rules-wrap"); // the rules and the test box
+  if (rulesWrap && rulesWrap.addEventListener) rulesWrap.addEventListener("input", () => clearPodBashApprovalTest(root));
   syncPodBashApprovalModeUI(root);
   syncPodBashApprovalRuleButtons(root);
 }
@@ -21210,6 +21252,7 @@ function renderPodBashApprovalRulesIntoDOM(root, rules) {
   listEl.innerHTML = rules
     .map((r, i) => renderBashApprovalRuleRowHTML(r, i, rules.length, { esc, escAttr }))
     .join("");
+  clearPodBashApprovalTest(root);
   syncPodBashApprovalRuleButtons(root);
 }
 
@@ -21234,6 +21277,7 @@ function removePodBashApprovalRuleRow(btnEl, root = $("#modal-root")) {
   // Keep keyboard users in place: the removed button had the focus.
   const neighbor = row.nextElementSibling || row.previousElementSibling;
   row.remove();
+  clearPodBashApprovalTest(root);
   syncPodBashApprovalRuleButtons(root);
   const target =
     (neighbor && neighbor.querySelector(".pod-ba-remove")) || (root && root.querySelector('[data-action="pod-ba-add-rule"]'));
@@ -21333,21 +21377,21 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   const cmdEl = root.querySelector("#pod-ba-test-cmd");
   const wakeEl = root.querySelector("#pod-ba-test-wake");
   const resEl = root.querySelector("#pod-ba-test-result");
-  const cmd = cmdEl ? cmdEl.value.trim() : "";
-  if (!cmd) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="muted">Enter a command to test.</span>`;
-    }
+  // The box is a live region, so it stays in the page; what is in it can be scrolled.
+  const run = {};
+  if (resEl) resEl._run = run;
+  const show = (html) => {
+    if (resEl && resEl._run === run) resEl.innerHTML = `<div class="pod-ba-test-result" tabindex="0" role="group" aria-label="Test result">${html}</div>`;
+  };
+  const cmd = cmdEl ? cmdEl.value : ""; // as written, with every line and space
+  if (!cmd.trim()) {
+    show(`<span class="muted">Enter a command to test.</span>`);
     return;
   }
   const draft = collectPodBashApprovalDraftFromDOM(root);
   const check = validateBashApprovalPolicyDraft(draft);
   if (!check.ok) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="bash-approval-error">${esc(check.error)}</span>`;
-    }
+    show(`<span class="bash-approval-error">${esc(check.error)}</span>`);
     return;
   }
   const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
@@ -21358,15 +21402,9 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
     const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`;
-    }
+    show(`<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
   } catch (err) {
-    if (resEl) {
-      resEl.hidden = false;
-      resEl.innerHTML = `<span class="bash-approval-error">${esc(err.message || String(err))}</span>`;
-    }
+    show(`<span class="bash-approval-error">${esc(err.message || String(err))}</span>`);
   }
 }
 
@@ -27518,6 +27556,11 @@ async function savePod(form) {
     }
     closeModal();
     await refreshPods();
+    // Settings opened from a menu leave no button to go back to.
+    if (podId && typeof document !== "undefined" && (!document.activeElement || document.activeElement === document.body)) {
+      const gear = $(`.pod-settings-btn[data-pod-id="${CSS.escape(podId)}"]`);
+      if (gear) gear.focus({ preventScroll: true });
+    }
     if (created && created.id) {
       state.closedPods.delete(created.id);
       persistClosedPods();

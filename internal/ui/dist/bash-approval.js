@@ -131,11 +131,11 @@ export function reasonHTML(parts, text, esc = defaultEsc) {
 }
 
 // renderTestedCommandsHTML lists the commands that the "Test a Command" box found in a
-// text. One alone is shown as typed; of several, the words as the gate read them, with
-// their quotes (command.quoted).
+// text, as typed. (command.quoted, the words as the gate read them, is for a server
+// that does not send command.typed.)
 export function renderTestedCommandsHTML(evaluations, typed, esc = defaultEsc) {
   if (!Array.isArray(evaluations) || !evaluations.length) return "";
-  const text = ({ command }) => (evaluations.length === 1 && typed) || (command && command.quoted) || "";
+  const text = ({ command }) => (evaluations.length === 1 && typed) || (command && (command.typed || command.quoted)) || "";
   return `<ul class="pod-ba-test-evals">${evaluations
     .map(
       (ev) =>
@@ -557,6 +557,17 @@ function gitAsks(args, ends) {
   return n === null ? null : n + 1;
 }
 
+// gitCutWordAsks reports whether no subcommand of git that can run begins with cut, the
+// word a wildcard stands in: git reb*, git stash dr*.
+function gitCutWordAsks(args, cut) {
+  if (cut === "" || cut.startsWith("-")) return false;
+  const { at } = globalOptionsAsk(GLOBAL_OPTIONS.git, args, false);
+  const path = args.slice(at);
+  if (at > args.length || path.length > 1 || (path.length && path[0].startsWith("-"))) return false;
+  const known = Object.keys(OPTION_TABLES).filter((k) => k.startsWith(["git", ...path, ""].join(" ")));
+  return (path.length === 0 || known.length > 0) && !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+}
+
 // gitConfigAsks is checkGitConfigShape in Go: it runs with one --get NAME or --list, and
 // the options first.
 function gitConfigAsks(args, ends) {
@@ -639,7 +650,7 @@ function wordsAsk(prog, args, ends) {
 // Nobody reads the words of sed and find here, nor the tests of test and [.
 function alwaysAsks(pattern) {
   const words = (ruleStart(pattern, true) ?? "").split(" ");
-  words.pop(); // what stands directly in front of the first wildcard
+  const cut = words.pop(); // what stands directly in front of the first wildcard
   if (!words.length) return "";
   const prog = usualProgramName(words[0].replace(/^.*\//, ""));
   const args = words.slice(1);
@@ -651,7 +662,7 @@ function alwaysAsks(pattern) {
   }
   const usual = PROGRAM_ALIASES[prog] || prog;
   const n = wordsAsk(usual, args, ruleStart(pattern) === null);
-  if (n === null) return "";
+  if (n === null) return usual === "git" && gitCutWordAsks(args, cut) ? `${[prog, ...args, cut].join(" ")}*` : "";
   const what = [prog, ...args.slice(0, n)].map((w) => w || "''").join(" ");
   if (wordsAsk(usual, args.slice(0, n), true) === null) return `${what} with more words behind it`; // git stash -- runs alone
   return wordsAsk(usual, args, false) === null ? `${what} alone` : what; // python3 a.py runs
@@ -817,11 +828,19 @@ function settingsConfigured(c, sub, rest) {
 const TARGET_START = /^(?:aarch64|arm|x86_64|i[3-6]86|riscv|powerpc|ppc|mips|s390|sparc|loongarch)[a-z0-9_]*(?:-[a-z0-9_-]*)?$/;
 const NAME_ENDINGS = [".distrib", ".real", ".orig", ".basic", ".nox", ".tiny", ".gtk", ".athena", ".dpkg-old", "-dbg", "-debug"];
 
+// beginsSeveralGitSubcommands reports whether the wildcard stands in the subcommand and
+// more than one can follow: "git st" is for status and stash.
+const gitSubcommands = [...new Set(Object.keys(OPTION_TABLES).filter((k) => k.startsWith("git ")).map((k) => k.split(" ")[1]))];
+function beginsSeveralGitSubcommands(start) {
+  const m = /^git ([^ ]+)$/.exec(start);
+  return Boolean(m) && gitSubcommands.filter((name) => name.startsWith(m[1])).length > 1;
+}
+
 // startsListedName reports whether a name that begins with start can be one of names, in
 // the gate's reading: llvm-a* is about ar, cp.r* and cp-1.2* are about cp.
 function startsListedName(names, start) {
   if (otherSpellings[0].test(start) || /^llvm-./.test(start)) start = otherSpellings.slice(0, 2).reduce((s, target) => target.exec(s)?.[1] ?? s, start);
-  else if (TARGET_START.test(start) || /^llvm-?$/.test(start)) return true;
+  else if (TARGET_START.test(start) || /^llvm-?$/.test(start) || ["aarch64", "x86_64"].some((name) => name.startsWith(start))) return true;
   const whole = [usualProgramName(start.replace(/[-.]?[0-9.]*$/, ""))];
   for (const ending of NAME_ENDINGS) {
     for (let n = 1; n <= ending.length; n++) {
@@ -841,7 +860,7 @@ export function writerRuleNote(rule) {
   if (String((rule && rule.action) || "ask").toLowerCase() !== "allow" || retiredRuleInfo(rule) || noEffectRuleNote(rule)) return null;
   let start = ruleStart(String((rule && rule.pattern) || ""));
   if (start === null) return null;
-  const itself = ALWAYS_ASK_COMMANDS.includes(start) ? `Does not apply to ${start} itself: it always asks, and no rule can allow it.` : "";
+  const itself = ALWAYS_ASK_COMMANDS.includes(start) ? `Does not apply to ${start}, whatever stands behind it: that always asks, and no rule can allow it.` : "";
   if (itself && start.includes(" ")) return itself;
   const inFolder = PROGRAM_FOLDERS.some((folder) => folder.startsWith(start)); // /usr/b*
   // The gate goes by the name of the program, without its folder.
@@ -874,7 +893,7 @@ export function writerRuleNote(rule) {
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
   if (settings && settings.name !== prog) return weak(settings.name);
-  if (WRITER_COMMANDS.some(reaches)) return broad;
+  if (WRITER_COMMANDS.some(reaches) || beginsSeveralGitSubcommands(start)) return broad;
   const part = settings?.name || FORM_COMMANDS.find(reaches);
   return part ? weak(part) : null;
 }
@@ -1446,6 +1465,7 @@ export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
   return parts.join("");
 }
 
+// The note has no role="status": with it, Firefox gives the pattern field no description.
 export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
   const esc = opts.esc || defaultEsc;
   const escAttr = opts.escAttr || defaultEscAttr;
@@ -1457,12 +1477,12 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
       <option value="ask" ${action === "ask" ? "selected" : ""}>Ask</option>
       <option value="allow" ${action === "allow" ? "selected" : ""}>Allow</option>
     </select>
-    <input type="text" class="pod-ba-pattern mono" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
+    <input type="text" class="pod-ba-pattern mono" aria-describedby="pod-ba-rule-note-${idx}" dir="ltr" value="${escAttr(r.pattern || "")}" placeholder="e.g. rm -rf * or git push *--force*" maxlength="512" aria-label="Command glob pattern">
     <input type="text" class="pod-ba-comment" value="${escAttr(r.comment || "")}" placeholder="Optional note" maxlength="160" aria-label="Rule note">
     <button type="button" class="icon-btn pod-ba-move-up" data-action="pod-ba-move-up" title="Move rule up" aria-label="Move rule up" ${idx === 0 ? "disabled" : ""}>↑</button>
     <button type="button" class="icon-btn pod-ba-move-down" data-action="pod-ba-move-down" title="Move rule down" aria-label="Move rule down" ${idx >= total - 1 ? "disabled" : ""}>↓</button>
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
-    <div class="pod-ba-rule-note small" ${note ? "" : "hidden"}>${note}</div>
+    <div class="pod-ba-rule-note small" id="pod-ba-rule-note-${idx}" aria-live="polite" aria-atomic="true">${note}</div>
   </div>`;
 }
 
@@ -1538,7 +1558,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         <div class="pod-ba-tester" id="pod-ba-tester">
           <div class="pod-firewall-group-title">Test a Command</div>
           <div class="pod-ba-test-row">
-            <input type="text" id="pod-ba-test-cmd" class="mono" placeholder="e.g. echo ok && rm -rf /workspace/build" aria-label="Command to test against rules">
+            <textarea id="pod-ba-test-cmd" class="mono" rows="2" dir="ltr" spellcheck="false" autocapitalize="off" placeholder="e.g. echo ok && rm -rf /workspace/build" aria-label="Command to test against rules"></textarea>
             <select id="pod-ba-test-wake" aria-label="Simulated wake source">
               <option value="human">Human turn</option>
               <option value="nonhuman">Non-human wake (timer/webhook/bot)</option>
@@ -1546,7 +1566,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
             <button type="button" class="btn small ghost" data-action="pod-ba-test" data-pod-id="${escAttr(pod.id)}">Test</button>
           </div>
           <div class="small muted">Uses this Pod's own PATH and HOME. A bot that sets its own is judged with those, so it can be asked where this test says a command runs.</div>
-          <div class="pod-ba-test-result small" id="pod-ba-test-result" hidden></div>
+          <div class="small" id="pod-ba-test-result" role="status"></div>
         </div>
       </div>
 

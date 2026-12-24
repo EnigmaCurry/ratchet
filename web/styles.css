@@ -8190,8 +8190,24 @@ button.pod-boot-approval-pill {
   cursor: pointer;
   font-family: inherit;
 }
+/* The note belongs to the rule above it: closer to it than to the next one. */
 .pod-ba-rule-note {
   grid-column: 1 / -1;
+  margin: -2px 0 8px 10px;
+  padding: 2px 0 2px 8px;
+  border-left: 2px solid var(--warn, #fbbf24);
+}
+/* What it says is not true of the text in the fields now; the new one comes in a moment. */
+.pod-ba-rule-note.is-outdated {
+  opacity: 0;
+  pointer-events: none;
+}
+/* Without text it takes no room, but stays there for screen readers to watch. */
+.pod-ba-rule-note:empty {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 .pod-ba-preset-confirm {
   margin: 8px 0;
@@ -8252,11 +8268,15 @@ button.pod-boot-approval-pill {
   flex-wrap: wrap;
   align-items: center;
 }
-.pod-ba-test-row input {
+.pod-ba-test-row textarea {
   flex: 1 1 220px;
   min-width: 160px;
+  min-height: 0;
+  resize: vertical;
 }
 .pod-ba-test-result {
+  max-height: 240px;
+  overflow: auto;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid var(--border);

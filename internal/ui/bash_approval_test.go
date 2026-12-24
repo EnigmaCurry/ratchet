@@ -51,10 +51,11 @@ const body = { name: "body" };
 const document = { body, activeElement: body, querySelector: () => null };
 const mk = (name, extra = {}) => ({ name, disabled: false, focus() { document.activeElement = this; }, ...extra });
 let modal = false;
+let cleared = 0;
 const composer = mk("composer");
 const sb = vm.createContext({
   document, console, CSS: { escape: (s) => s }, $: () => null,
-  syncPodBashApprovalRuleButtons() {}, isModalOpen: () => modal, findComposerInputForBot: () => composer,
+  syncPodBashApprovalRuleButtons() {}, clearPodBashApprovalTest() { cleared++; }, isModalOpen: () => modal, findComposerInputForBot: () => composer,
 });
 vm.runInContext(process.argv[1], sb);
 
@@ -70,6 +71,7 @@ sb.removePodBashApprovalRuleRow({ closest: () => b }, root);
 assert.equal(document.activeElement, a.rm);
 sb.removePodBashApprovalRuleRow({ closest: () => row("only") }, root);
 assert.equal(document.activeElement, add);
+assert.equal(cleared, 3, "the answer to a tested command goes with the rule");
 
 // approval card
 const deny = '[data-action="bash-approval-deny"]';

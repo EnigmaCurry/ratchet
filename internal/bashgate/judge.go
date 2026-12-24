@@ -22,6 +22,7 @@ type SimpleCommand struct {
 	Tilde          []bool         `json:"-"`                          // argv[i] starts with an unquoted ~, which bash replaces with HOME
 	Raw            string         `json:"raw"`                        // space-joined normalized command using argv[0]
 	Quoted         string         `json:"quoted"`                     // the words of argv with quotes where they need them, for showing; see quotedWords
+	Typed          string         `json:"typed,omitempty"`            // the text of the command with its assignments and redirections, for showing; see typedText
 	Basename       string         `json:"basename,omitempty"`         // space-joined normalized command using filepath.Base(argv[0]) when different
 	Program        string         `json:"program"`                    // filepath.Base(argv[0])
 	HasDynamicArgs bool           `json:"has_dynamic_args,omitempty"` // true if any arg[1:] had parameter/brace/command-subst expansion
