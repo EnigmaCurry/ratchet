@@ -312,6 +312,19 @@ func (s *SQLiteStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string
 	return err
 }
 
+// DeleteAbandonedAdmissions removes every MailboxAdmitting reservation and returns how
+// many there were. Only a server that starts may call it, before it takes in anything:
+// then they are all from one that stopped halfway. Beside a running server it would
+// delete what that one is taking in, so Open does not do this: other commands open the
+// database too.
+func (s *SQLiteStore) DeleteAbandonedAdmissions(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM mailbox_events WHERE status = ?`, model.MailboxAdmitting)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ListPausedMailbox returns a bot's paused_hop_limit events in FIFO order.
 func (s *SQLiteStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
 	podID, encrypted, err := s.botPodEncryption(ctx, botID)

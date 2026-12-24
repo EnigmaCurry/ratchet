@@ -38,34 +38,20 @@ func (s *SQLiteStore) syncSearchTriggers(ctx context.Context) error {
 	if ok, err := searchTriggersInSync(ctx, s.db); ok || err != nil {
 		return err
 	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	// IMMEDIATE: a transaction that begins by reading is refused at its first write
-	// if someone else has written meanwhile.
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
-	}
-	err = func() error {
-		if ok, err := searchTriggersInSync(ctx, conn); ok || err != nil {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if ok, err := searchTriggersInSync(ctx, tx); ok || err != nil {
 			return err // another process was faster
 		}
 		for _, t := range searchTriggers {
-			if _, err := conn.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+t.name); err != nil {
+			if _, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+t.name); err != nil {
 				return err
 			}
-			if _, err := conn.ExecContext(ctx, t.sql); err != nil {
+			if _, err := tx.ExecContext(ctx, t.sql); err != nil {
 				return err
 			}
 		}
-		_, err := conn.ExecContext(ctx, `COMMIT`)
-		return err
-	}()
-	// After a COMMIT there is nothing to roll back, and this only says so.
-	_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
-	return err
+		return nil
+	})
 }
 
 func searchTriggersInSync(ctx context.Context, db interface {
@@ -80,18 +66,28 @@ func searchTriggersInSync(ctx context.Context, db interface {
 	return true, nil
 }
 
-// repairBatch bounds how many messages one statement of repairSearchIndex writes, and
-// so how long it keeps a running server from writing.
-const repairBatch = 500
+// repairBatch and repairBatchBytes bound what one statement of repairSearchIndex writes,
+// and so how long it keeps a running server from writing. A single message may be larger.
+const (
+	repairBatch      = 500
+	repairBatchBytes = 1 << 20
+)
 
 // The rows that repairSearchIndex adds and removes. messages_fts_docsize is FTS5's own
 // table with one small row for each in the index; to look there is much faster than in
-// messages_fts, which reads the text as well.
+// messages_fts, which reads the text as well. A message is encrypted by its own Pod or by
+// its bot's: the triggers go by the first, and migrate scrubs by both.
 const (
 	unindexedMessages = `m.pod_id IN (SELECT id FROM pods WHERE encrypted = 0)
+		AND m.bot_id NOT IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1)
 		AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize d WHERE d.id = m.seq)
 		AND m.content NOT LIKE 'enc:v1:%'`
 	indexedWithoutMessage = `NOT EXISTS (SELECT 1 FROM messages m WHERE m.seq = d.id)`
+
+	// Their row numbers and sizes, for repairBatchEnd.
+	findUnindexed             = `SELECT m.seq, octet_length(m.content) FROM messages m WHERE m.seq > ? AND ` + unindexedMessages + ` ORDER BY m.seq LIMIT ?`
+	findIndexedWithoutMessage = `SELECT d.id, (SELECT octet_length(f.content) FROM messages_fts f WHERE f.rowid = d.id)
+		FROM messages_fts_docsize d WHERE d.id > ? AND ` + indexedWithoutMessage + ` ORDER BY d.id LIMIT ?`
 )
 
 // repairSearchIndex puts the messages into the search index that are missing there, and
@@ -101,26 +97,24 @@ const (
 func (s *SQLiteStore) repairSearchIndex(ctx context.Context) (added, removed int64, err error) {
 	each := func(find, fix string) (n int64, err error) {
 		for after := int64(-1); ; {
-			var last sql.NullInt64
-			if err := s.db.QueryRowContext(ctx, find, after, repairBatch).Scan(&last); err != nil || !last.Valid {
+			last, err := s.repairBatchEnd(ctx, find, after)
+			if err != nil || last == after {
 				return n, err
 			}
-			res, err := s.db.ExecContext(ctx, fix, after, last.Int64)
+			res, err := s.db.ExecContext(ctx, fix, after, last)
 			if err != nil {
 				return n, err
 			}
 			k, _ := res.RowsAffected()
-			n, after = n+k, last.Int64
+			n, after = n+k, last
 		}
 	}
-	if added, err = each(
-		`SELECT max(seq) FROM (SELECT m.seq FROM messages m WHERE m.seq > ? AND `+unindexedMessages+` ORDER BY m.seq LIMIT ?)`,
+	if added, err = each(findUnindexed,
 		`INSERT INTO messages_fts(rowid, content, bot_id, seq)
 		 SELECT m.seq, m.content, m.bot_id, m.seq FROM messages m WHERE m.seq > ? AND m.seq <= ? AND `+unindexedMessages); err != nil {
 		return added, 0, fmt.Errorf("add missing messages: %w", err)
 	}
-	if removed, err = each(
-		`SELECT max(id) FROM (SELECT d.id FROM messages_fts_docsize d WHERE d.id > ? AND `+indexedWithoutMessage+` ORDER BY d.id LIMIT ?)`,
+	if removed, err = each(findIndexedWithoutMessage,
 		`DELETE FROM messages_fts WHERE rowid IN (SELECT d.id FROM messages_fts_docsize d WHERE d.id > ? AND d.id <= ? AND `+indexedWithoutMessage+`)`); err != nil {
 		return added, removed, fmt.Errorf("remove deleted messages: %w", err)
 	}
@@ -128,4 +122,28 @@ func (s *SQLiteStore) repairSearchIndex(ctx context.Context) (added, removed int
 		log.Printf("ratchet: message search index repaired: %d missing message(s) added, %d deleted one(s) removed", added, removed)
 	}
 	return added, removed, nil
+}
+
+// repairBatchEnd returns the last row of the batch that begins after the row after, or
+// after itself if there is none. find gives the rows and their sizes in order, and is
+// read only as far as the batch goes.
+func (s *SQLiteStore) repairBatchEnd(ctx context.Context, find string, after int64) (int64, error) {
+	rows, err := s.db.QueryContext(ctx, find, after, repairBatch)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	last, total := after, int64(0)
+	for total < repairBatchBytes && rows.Next() {
+		var id int64
+		var size sql.NullInt64
+		if err := rows.Scan(&id, &size); err != nil {
+			return 0, err
+		}
+		if total += size.Int64; total > repairBatchBytes && last != after {
+			break // it begins the next batch
+		}
+		last = id
+	}
+	return last, rows.Err()
 }

@@ -1571,6 +1571,15 @@ type SpeechEvent struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// StoreBusyTimeout is how long the Store waits for another process that writes to the
+// database, before it gives up with SQLITE_BUSY. A write that fails can leave a message
+// in the chat for which no bot is woken, so it is long.
+const StoreBusyTimeout = 30 * time.Second
+
+// StoreWriteTimeout is for the context of a write that has to be bounded: a shorter one
+// than StoreBusyTimeout would end the wait before that does.
+const StoreWriteTimeout = StoreBusyTimeout + 10*time.Second
+
 // Store persists all Control Plane entities in SQLite (WAL + FTS5).
 type Store interface {
 	Close() error

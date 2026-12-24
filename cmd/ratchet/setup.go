@@ -694,7 +694,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		st, err := store.OpenReadOnly(cfg.DBPath)
 		if errors.Is(err, os.ErrNotExist) {
 			add("fido-auth", "WARN", none)
-		} else if errors.Is(err, store.ErrOldSchema) {
+		} else if errors.Is(err, store.ErrOtherSchema) {
 			add("fido-auth", "WARN", fmt.Sprintf("login passkeys not checked: %v", err))
 		} else if err != nil {
 			add("fido-auth", "FAIL", fmt.Sprintf("open db %q: %v", cfg.DBPath, err))

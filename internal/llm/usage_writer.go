@@ -16,7 +16,7 @@ const (
 	usageWriterBuffer          = 512
 	usageWriterBatchSize       = 32
 	usageWriterFlushInterval   = 250 * time.Millisecond
-	usageWriterWriteTimeout    = 5 * time.Second
+	usageWriterWriteTimeout    = model.StoreWriteTimeout
 	usageWriterShutdownTimeout = 5 * time.Second
 )
 

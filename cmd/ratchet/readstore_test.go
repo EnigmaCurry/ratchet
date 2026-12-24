@@ -166,7 +166,7 @@ func TestReadCommandsOlderDatabase(t *testing.T) {
 		return n
 	}
 	for _, check := range []string{"fido-auth", "llm"} {
-		if status, detail := doctorStatus(t, cfg, check); status != "WARN" || !strings.Contains(detail, "older version") {
+		if status, detail := doctorStatus(t, cfg, check); status != "WARN" || !strings.Contains(detail, "another version") {
 			t.Errorf("doctor: %s %s %s", check, status, detail)
 		}
 	}

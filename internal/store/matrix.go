@@ -483,13 +483,12 @@ func (s *SQLiteStore) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
 // It is idempotent and safe to run on every Open.
 func (s *SQLiteStore) migrateMatrixMXIDs() error {
 	ctx := context.Background()
+	if ok, err := s.matrixMXIDsCanonical(ctx); err != nil {
+		return err
+	} else if ok {
+		return s.indexMatrixMXIDs(ctx)
+	}
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		// Changes nothing, but makes this a writing transaction from the start, which
-		// waits for its turn. One that begins by reading is refused at its first write
-		// (SQLITE_BUSY_SNAPSHOT) if a running server has written meanwhile.
-		if _, err := tx.ExecContext(ctx, `UPDATE matrix_links SET mxid = mxid WHERE 0`); err != nil {
-			return err
-		}
 		// 1. Find any LOWER(mxid) groups with more than one row in matrix_links.
 		dupRows, err := tx.QueryContext(ctx, `SELECT LOWER(mxid) FROM matrix_links GROUP BY LOWER(mxid) HAVING COUNT(*) > 1 ORDER BY LOWER(mxid)`)
 		if err != nil {
@@ -557,14 +556,8 @@ func (s *SQLiteStore) migrateMatrixMXIDs() error {
 		}
 
 		// 2. Canonicalize MXIDs to lowercase across all tables holding MXIDs.
-		for _, q := range []string{
-			`UPDATE matrix_links SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
-			`UPDATE matrix_link_codes SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
-			`UPDATE matrix_pods SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
-			`UPDATE matrix_rooms SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
-			`UPDATE matrix_cleanup SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`,
-		} {
-			if _, err := tx.ExecContext(ctx, q); err != nil {
+		for _, table := range mxidTables {
+			if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET mxid = LOWER(TRIM(mxid)) WHERE mxid != LOWER(TRIM(mxid))`); err != nil {
 				return err
 			}
 		}
@@ -573,7 +566,26 @@ func (s *SQLiteStore) migrateMatrixMXIDs() error {
 	if err != nil {
 		return err
 	}
-	// 3. Enforce case-insensitive uniqueness at the schema level.
-	_, err = s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_matrix_links_mxid_lower ON matrix_links(LOWER(mxid))`)
+	return s.indexMatrixMXIDs(ctx)
+}
+
+// indexMatrixMXIDs enforces case-insensitive uniqueness at the schema level.
+func (s *SQLiteStore) indexMatrixMXIDs(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_matrix_links_mxid_lower ON matrix_links(LOWER(mxid))`)
 	return err
+}
+
+// mxidTables are the tables with a column mxid.
+var mxidTables = []string{"matrix_links", "matrix_link_codes", "matrix_pods", "matrix_rooms", "matrix_cleanup"}
+
+// matrixMXIDsCanonical tells whether migrateMatrixMXIDs has nothing to change, so that
+// Open takes no write lock for it.
+func (s *SQLiteStore) matrixMXIDsCanonical(ctx context.Context) (bool, error) {
+	q := `SELECT NOT EXISTS (SELECT 1 FROM matrix_links GROUP BY LOWER(mxid) HAVING COUNT(*) > 1)`
+	for _, table := range mxidTables {
+		q += ` AND NOT EXISTS (SELECT 1 FROM ` + table + ` WHERE mxid != LOWER(TRIM(mxid)))`
+	}
+	var ok bool
+	err := s.db.QueryRowContext(ctx, q).Scan(&ok)
+	return ok, err
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // ErrNotFound is returned when a requested entity does not exist. It wraps
@@ -54,7 +55,20 @@ func Open(dbPath string) (*SQLiteStore, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// Every transaction takes the write lock when it begins, and so waits for its turn.
+	// By default SQLite takes it at the first write, and if the transaction has read
+	// before and another process has written since, that write fails at once
+	// (SQLITE_BUSY_SNAPSHOT), whatever the busy_timeout. Those begun with
+	// sql.TxOptions.ReadOnly take no lock.
+	//
+	// The pragmas are here because each connection needs them, and there can be more than
+	// one after the other: when the context of a call ends while it runs, the driver
+	// gives up its connection and database/sql opens another.
+	params := "?_txlock=immediate&" + busyPragma + "&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+	if strings.Contains(dbPath, "?") {
+		params = "&" + params[1:]
+	}
+	db, err := openLogged(dbPath + params)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
@@ -66,27 +80,20 @@ func Open(dbPath string) (*SQLiteStore, error) {
 
 	s := &SQLiteStore{db: db, activePrivileged: map[string]bool{}}
 
-	// Configure busy_timeout BEFORE journal_mode=WAL so a transient lock held
-	// by an overlapping process (e.g. a restarting daemon checkpointing WAL on
-	// close, or a concurrent CLI command) waits up to 5s instead of failing
-	// immediately with SQLITE_BUSY.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("store: pragma busy_timeout: %w", err)
-	}
+	// The database keeps this one. It waits for the lock of an overlapping process (e.g. a
+	// restarting daemon checkpointing WAL on close, or a concurrent CLI command), but not
+	// if several change a new database to WAL at once: SQLite then refuses at once all but
+	// one, whatever the busy_timeout.
 	var jm string
-	if err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); err != nil {
+	for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		var busy *sqlite.Error
+		if err = db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); !errors.As(err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY || time.Since(began) > model.StoreBusyTimeout {
+			break
+		}
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: pragma journal_mode: %w", err)
-	}
-	for _, stmt := range []string{
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("store: %q: %w", stmt, err)
-		}
 	}
 
 	if err := s.migrate(); err != nil {
@@ -338,11 +345,10 @@ func (s *SQLiteStore) migrate() error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_bot_request_id ON mailbox_events(bot_id, request_id) WHERE request_id != ''`); err != nil {
 		return fmt.Errorf("store: migrate idx_mailbox_bot_request_id: %w", err)
 	}
-	if _, err := s.db.Exec(`DELETE FROM mailbox_events WHERE status = ?`, model.MailboxAdmitting); err != nil {
-		return fmt.Errorf("store: migrate clean admitting mailbox_events: %w", err)
-	}
-	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
+	_ = s.execIfAny(`SELECT 1 FROM pods WHERE owner_user_id = '' AND created_by != ''`,
+		`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
+	_ = s.execIfAny(`SELECT 1 FROM pods p WHERE p.owner_user_id != '' AND NOT EXISTS (SELECT 1 FROM pod_members m WHERE m.pod_id = p.id AND m.user_id = p.owner_user_id)`,
+		`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
 
 	// Matrix bridge immediate-idle triggers. Created after ALTER TABLE
 	// migrations so legacy DBs have users.disabled, pods.owner_user_id, and
@@ -371,10 +377,11 @@ func (s *SQLiteStore) migrate() error {
 	// Backfill task_mode for legacy task rows created before task_mode existed:
 	// bot-origin tasks keep auto-close ("one_off") behaviour and user-origin
 	// tasks stay "open_ended". Real bots keep task_mode = ''.
-	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin = ?`, model.TaskModeOneOff, model.BotKindTask, model.TaskOriginBot); err != nil {
+	const noTaskMode = `SELECT 1 FROM bots WHERE kind = 'task' AND task_mode = ''`
+	if err := s.execIfAny(noTaskMode, `UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin = ?`, model.TaskModeOneOff, model.BotKindTask, model.TaskOriginBot); err != nil {
 		return fmt.Errorf("store: migrate backfill task_mode one_off: %w", err)
 	}
-	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin != ?`, model.TaskModeOpenEnded, model.BotKindTask, model.TaskOriginBot); err != nil {
+	if err := s.execIfAny(noTaskMode, `UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin != ?`, model.TaskModeOpenEnded, model.BotKindTask, model.TaskOriginBot); err != nil {
 		return fmt.Errorf("store: migrate backfill task_mode open_ended: %w", err)
 	}
 
@@ -387,7 +394,13 @@ func (s *SQLiteStore) migrate() error {
 	}
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
 	// encrypted Pods (replacing the triggers above does not rewrite the index).
-	if _, err := s.db.Exec(`DELETE FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1);`); err != nil {
+	const ofEncryptedPods = `FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1)`
+	if err := s.execIfAny(`SELECT 1 `+ofEncryptedPods, `DELETE `+ofEncryptedPods); err != nil {
+		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
+	}
+	// Also those of a bot elsewhere, by the Pod of the message itself.
+	const inEncryptedPods = `SELECT d.id FROM messages_fts_docsize d JOIN messages m ON m.seq = d.id WHERE m.pod_id IN (SELECT id FROM pods WHERE encrypted = 1)`
+	if err := s.execIfAny(inEncryptedPods, `DELETE FROM messages_fts WHERE rowid IN (`+inEncryptedPods+`)`); err != nil {
 		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
 	}
 	if _, _, err := s.repairSearchIndex(context.Background()); err != nil {
@@ -397,6 +410,18 @@ func (s *SQLiteStore) migrate() error {
 }
 
 // --- helpers ---------------------------------------------------------------
+
+// execIfAny runs stmt if find has a row. Open does its writes so: one that changes
+// nothing takes the write lock all the same, for which it has to wait beside a server
+// that writes, and may wait in vain.
+func (s *SQLiteStore) execIfAny(find, stmt string, args ...any) error {
+	var found bool
+	if err := s.db.QueryRow(`SELECT EXISTS (` + find + `)`).Scan(&found); err != nil || !found {
+		return err
+	}
+	_, err := s.db.Exec(stmt, args...)
+	return err
+}
 
 type rowScanner interface {
 	Scan(dest ...any) error

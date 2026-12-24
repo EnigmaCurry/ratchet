@@ -678,7 +678,7 @@ func (b *budgetTracker) Settle(res *budgetReservation, ev model.LLMUsageEvent) {
 	}
 	// Persist synchronously outside gs.mu so the reservation stays active until
 	// SQLite commits (zero race window between settle and next Reserve).
-	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	writeCtx, cancel := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 	defer cancel()
 	writeErr := b.store.InsertLLMUsageBatch(writeCtx, []model.LLMUsageEvent{ev})
 	if writeErr != nil {
@@ -746,7 +746,7 @@ func (b *budgetTracker) maybeEmitNotice(ctx context.Context, ownerID, spenderID,
 		return
 	}
 
-	nctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	nctx, cancel := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 	defer cancel()
 
 	inserted, err := b.store.RecordBudgetNoticeOnce(nctx, ownerID, spenderID, modelID, periodKey, threshold, used, limit, now)
