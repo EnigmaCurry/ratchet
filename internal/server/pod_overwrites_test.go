@@ -735,6 +735,44 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 	}
 }
 
+// TestFailedFirewallNamesWhatWasSaved: the answer says that the other settings are saved, if
+// the request had any, and what became of the policy. The sandbox is told when it went back.
+func TestFailedFirewallNamesWhatWasSaved(t *testing.T) {
+	const rest = "the other settings were saved, but the firewall policy was not applied: "
+	for _, tc := range []struct {
+		body  string
+		err   error
+		code  int
+		says  string
+		saved bool
+	}{
+		{`{"display_name":"Two","cpu_limit":2,"egress_policy":{"mode":"offline"}}`, errors.New("no engine"), 500, rest + "no engine", true},
+		{`{"display_name":"Two","cpu_limit":2,"egress_policy":{"mode":"offline"}}`, model.ErrFirewallChanged, 409, rest + model.ErrFirewallChanged.Error(), true},
+		{`{"display_name":"Two","cpu_limit":2,"egress_policy":{"mode":"strict"}}`, errors.New("no engine"), 500, rest + "no engine", true},
+		{`{"egress_policy":{"mode":"offline"}}`, errors.New("no engine"), 500, "failed to apply pod firewall: no engine", false},
+		{`{"egress_policy":{"mode":"offline"}}`, model.ErrFirewallChanged, 409, "failed to apply pod firewall: " + model.ErrFirewallChanged.Error(), false},
+	} {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb, hook: func(context.Context, model.Pod) error { return tc.err }}
+		b.serveWith(b.fst, sb)
+		var answer struct{ Error string }
+		if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
+			t.Errorf("%s, %v: answered %q, %v", tc.body, tc.err, answer.Error, err)
+		}
+		if pod := b.stored("p1"); (pod.DisplayName == "Two") != tc.saved || (pod.CPULimit == 2) != tc.saved {
+			t.Errorf("%s: stored %q, %v CPUs", tc.body, pod.DisplayName, pod.CPULimit)
+		}
+		var sent struct {
+			Policy model.PodEgressPolicy `json:"egress_policy"`
+		}
+		_ = json.Unmarshal([]byte(tc.body), &sent)
+		if want := "[back to strict from " + sent.Policy.Mode + "]"; fmt.Sprint(sb.takenBack) != want {
+			t.Errorf("%s: the sandbox was told %v, want %s", tc.body, sb.takenBack, want)
+		}
+	}
+}
+
 // TestPodLockedMeanwhile: a setting that needs the Pod unlocked is not stored if it was locked
 // after the request came.
 func TestPodLockedMeanwhile(t *testing.T) {

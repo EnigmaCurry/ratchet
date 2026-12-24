@@ -27627,6 +27627,7 @@ async function savePod(form) {
       }
       setFwError(msg);
       focusRuntimeTab();
+      if (podId) void refreshPods(); // the other settings can be saved
     }
     toast(msg, "error");
   } finally {

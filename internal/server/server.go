@@ -1732,6 +1732,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.ClosePodPreviewTunnels(updated.ID)
 		s.ClosePodCDPSessions(updated.ID)
 	}
+	if s.deps.Matrix != nil && updated.DisplayName != before.DisplayName {
+		s.deps.Matrix.Kick()
+	}
 	if s.deps.Sandbox != nil {
 		if !newLimits {
 			if aerr := s.deps.Sandbox.ApplyPodLimits(r.Context(), updated); aerr != nil {
@@ -1742,13 +1745,14 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
 		} else if firewall != nil {
 			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
-				writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
+				failure := "failed to apply pod firewall"
+				if change.EgressPolicy = nil; change != (model.PodChange{}) {
+					failure = "the other settings were saved, but the firewall policy was not applied"
+				}
+				writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("%s: %v", failure, ferr))
 				return
 			}
 		}
-	}
-	if s.deps.Matrix != nil && updated.DisplayName != before.DisplayName {
-		s.deps.Matrix.Kick()
 	}
 	vm := s.podVMStatus(r.Context(), updated)
 	if s.deps.Hub != nil {
