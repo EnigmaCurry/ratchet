@@ -2263,7 +2263,9 @@ func (f *fakeSandbox) ChangePodLimits(ctx context.Context, pod model.Pod, save f
 func (f *fakeSandbox) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
 	return false, false, nil
 }
-func (f *fakeSandbox) PodFirewallTakenBack(context.Context, model.Pod, *model.PodEgressPolicy) {}
+func (f *fakeSandbox) PodFirewallTakenBack(context.Context, model.Pod, *model.PodEgressPolicy) (bool, error) {
+	return false, nil
+}
 func (f *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	return nil
 }

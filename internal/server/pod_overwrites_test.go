@@ -359,12 +359,26 @@ type firewallHook struct {
 	*bootFakeSandbox
 	hook      func(ctx context.Context, pod model.Pod) error
 	takenBack []string
+	reset     bool   // PodFirewallTakenBack wants one
+	again     error  // of PodFirewallTakenBack
+	rules     string // the mode that the container has, if managed
+	st        model.Store
 }
 
-func (f *firewallHook) PodFirewallTakenBack(_ context.Context, pod model.Pod, failed *model.PodEgressPolicy) {
+func (f *firewallHook) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.takenBack = append(f.takenBack, "back to "+pod.EgressPolicy.Mode+" from "+failed.Mode)
+	if ctx.Err() != nil {
+		f.takenBack = append(f.takenBack, "too late")
+	}
+	if f.st != nil {
+		if stored, err := f.st.GetPod(ctx, pod.ID); err != nil || !model.EqualEgressPolicy(stored.EgressPolicy, pod.EgressPolicy) {
+			return false, err
+		}
+		f.rules = pod.EgressPolicy.Mode
+	}
+	return f.reset, f.again
 }
 
 func (f *firewallHook) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
@@ -445,7 +459,11 @@ func TestFailedFirewallsGoBack(t *testing.T) {
 					t.Errorf("%s: %d answered %d %s", what, end.who, rec.Code, rec.Body)
 				}
 				// The one stored last says that it was taken back by saying nothing else.
-				if says := strings.Contains(rec.Body.String(), "changed by another request"); end.who == last && says || end.who < last && end == tc.ends[0] && says == end.ok {
+				stays := "changed by another request, which stays"
+				if tc.modes[end.who] == tc.modes[last] {
+					stays = "the policy stays stored, since another request has sent the same one"
+				}
+				if says := strings.Contains(rec.Body.String(), stays); end.who == last && says || end.who < last && end == tc.ends[0] && says == end.ok {
 					t.Errorf("%s: %d answered %s", what, end.who, rec.Body)
 				}
 			}
@@ -490,6 +508,9 @@ func TestFailedFirewallGoesBackToTheOneBefore(t *testing.T) {
 			t.Errorf("%s: %d although its client left", path, code)
 		}
 		b.firewallIs(path+": the client left", "offline")
+		if want := "[back to offline from strict back to offline from strict]"; fmt.Sprint(sb.takenBack) != want {
+			t.Errorf("%s: the sandbox was told %v, want %s", path, sb.takenBack, want)
+		}
 
 		sb.hook = func(context.Context, model.Pod) error {
 			b.fst.failEdit.Store(true)
@@ -567,15 +588,24 @@ func TestFirewallThatWasOvertaken(t *testing.T) {
 	}
 }
 
+// errLost is from an engine that did what it was asked.
+var errLost = errors.New("no answer")
+
 // managed makes the sandbox answer as the manager does: a policy that is not the stored one is
 // refused, and any other goes to engine.
 func (f *firewallHook) managed(b *bootAPI, engine func(mode string) error) {
+	f.st = b.st
 	f.hook = func(_ context.Context, pod model.Pod) error {
 		err := engine(pod.EgressPolicy.Mode)
 		if stored, serr := b.st.GetPod(context.Background(), pod.ID); serr != nil {
 			return serr
 		} else if !model.EqualEgressPolicy(stored.EgressPolicy, pod.EgressPolicy) {
 			return model.ErrFirewallChanged
+		}
+		if err == nil || err == errLost {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.rules = pod.EgressPolicy.Mode
 		}
 		return err
 	}
@@ -649,9 +679,9 @@ func TestResentFirewallIsApplied(t *testing.T) {
 }
 
 // TestAcceptedFirewallHolds: requests by both routes overlap at random, with policies that are
-// often the stored one, and end in any order, applied or not. The Pod ends with the policy of
-// the last one, in the order of the store, that was answered 200, and with the one from
-// before them if none was.
+// often the stored one, and end in any order, applied or not, or applied but told otherwise.
+// The Pod ends with the policy of the last one, in the order of the store, that was answered
+// 200, and with the one from before them if none was. Whenever none is left, the container has the stored policy.
 func TestAcceptedFirewallHolds(t *testing.T) {
 	b := newBootAPI(t)
 	sb := &firewallHook{bootFakeSandbox: b.sb}
@@ -711,14 +741,13 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 			i := rnd.Intn(len(open))
 			c := open[i]
 			open = slices.Delete(open, i, i+1)
-			var failure error
-			if rnd.Intn(2) == 0 {
-				failure = errors.New("no engine")
-			}
-			c.engine <- failure
+			c.engine <- []error{nil, nil, errors.New("no engine"), errLost}[rnd.Intn(4)]
 			last[c] = <-c.code
 			seen[last[c]]++
 			trace = append(trace, fmt.Sprintf("%d of store %d %s", last[c], slices.Index(stored, c), c.mode))
+			if mode := b.stored("p1").EgressPolicy.Mode; len(open) == 0 && sb.rules != mode {
+				t.Errorf("seed %d %v: stored %s, the container has %s", seed, trace, mode, sb.rules)
+			}
 		}
 		for _, c := range stored {
 			if last[c] == 200 {
@@ -732,6 +761,27 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 	}
 	if seen[200] == 0 || seen[409] == 0 || seen[500] == 0 {
 		t.Errorf("answers %v", seen)
+	}
+}
+
+// TestRestoredFirewallIsApplied: when a policy is taken back, the container gets the one from
+// before, by a reset if it must, and if that fails the answer and the log say so.
+func TestRestoredFirewallIsApplied(t *testing.T) {
+	for path, body := range firewallPaths {
+		for _, again := range []error{nil, errors.New("still no engine")} {
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			sb := &firewallHook{bootFakeSandbox: b.sb, reset: again == nil, again: again}
+			b.serveWith(b.fst, sb)
+			sb.hook = func(context.Context, model.Pod) error { return errors.New("no engine") }
+			raw := string(b.do("owner", "PUT", path, fmt.Sprintf(body, "standard"), 500))
+			if says := strings.Contains(raw, "stored again, but could not be applied again: still no engine"); says != (again != nil) {
+				t.Errorf("%s, %v: answered %s", path, again, raw)
+			}
+			if resets := len(b.sb.resetPods); resets != map[bool]int{true: 1, false: 0}[again == nil] {
+				t.Errorf("%s, %v: reset %v", path, again, b.sb.resetPods)
+			}
+		}
 	}
 }
 

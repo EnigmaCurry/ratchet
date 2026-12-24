@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -510,16 +511,40 @@ func (m *SandboxManager) readFirewallLocked(ctx context.Context, ps *podState, p
 	return stored.EgressPolicy, true, nil
 }
 
-// PodFirewallTakenBack makes the policy that is stored again, that of pod, the one read last. If
-// the store cannot be read by now, only the policy that failed is replaced by it: another one is
-// newer.
-func (m *SandboxManager) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) {
+// firewallReapplyTimeout bounds the engine calls of PodFirewallTakenBack.
+var firewallReapplyTimeout = 30 * time.Second
+
+// PodFirewallTakenBack makes the policy that is stored again, that of pod, the one read last,
+// and applies it to a running Pod, whose container can have the one that failed. It leaves a
+// container alone that has the restored policy, and a Pod for which another one was stored
+// since: that is its request's to apply. needsReset is as in ApplyPodFirewall. If the store
+// cannot be read by now, only the policy that failed is replaced as the one read last, since
+// another one is newer, and nothing is applied.
+func (m *SandboxManager) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) (needsReset bool, err error) {
 	ps := m.getPodState(podKey(pod))
 	ctx, unlock := ps.lock(ctx)
 	defer unlock()
-	if _, _, err := m.readFirewallLocked(ctx, ps, pod); err != nil && ps.firewall != nil && model.EqualEgressPolicy(*ps.firewall, failed) {
-		ps.firewall = &pod.EgressPolicy
+	ctx, cancel := context.WithTimeout(ctx, firewallReapplyTimeout)
+	defer cancel()
+	stored, known, err := m.readFirewallLocked(ctx, ps, pod)
+	if err != nil {
+		if ps.firewall != nil && model.EqualEgressPolicy(*ps.firewall, failed) {
+			ps.firewall = &pod.EgressPolicy
+		}
+		return false, fmt.Errorf("read the Pod's stored firewall policy: %w", err)
 	}
+	if known && !model.EqualEgressPolicy(stored, pod.EgressPolicy) {
+		return false, nil
+	}
+	if locked, _ := m.podLockState(pod); locked {
+		return false, nil // and its container goes
+	}
+	policy, err := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy)
+	if err != nil {
+		return false, err
+	}
+	_, needsReset, err = m.applyFirewallLocked(ctx, ps, pod, policy, true)
+	return needsReset, err
 }
 
 // withStoredFirewallLocked returns pod with the firewall policy that is stored for it, for a
@@ -584,6 +609,12 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	if known && !model.EqualEgressPolicy(stored, &policy) {
 		return false, false, model.ErrFirewallChanged
 	}
+	return m.applyFirewallLocked(ctx, ps, pod, policy, false)
+}
+
+// applyFirewallLocked makes the Pod's container, if it runs, have policy, which is that of pod.
+// With ifNeeded it leaves one alone whose rules are known to be those. Caller must hold ps.mu.
+func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, pod model.Pod, policy model.PodEgressPolicy, ifNeeded bool) (liveReloaded bool, needsReset bool, err error) {
 	prevPod := ps.pod
 	ps.pod = pod
 	defer func() {
@@ -644,6 +675,10 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 		if ferr := m.foreignResource(kindFirewall, fwName, fwInsp.Config.Labels); ferr != nil {
 			return false, false, ferr
 		}
+	}
+	if ifNeeded && fwErr == nil && fwInsp.State.Running && insp.HostConfig.NetworkMode == "container:"+fwInsp.ID &&
+		ps.fwContainerID == fwInsp.ID && ps.fwPolicyJSON == egressPolicyCacheKey(policy) {
+		return true, false, nil
 	}
 	// A sidecar not built from the operator's image (one made before the
 	// sidecar stopped using the Pod's image) is never exec'd into as root:

@@ -1408,8 +1408,8 @@ type SandboxManager interface {
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
 	// PodFirewallTakenBack says that the policy failed could not be applied, and that the one
-	// of pod is stored again.
-	PodFirewallTakenBack(ctx context.Context, pod Pod, failed *PodEgressPolicy)
+	// of pod is stored again. It applies that one, unless another was stored since.
+	PodFirewallTakenBack(ctx context.Context, pod Pod, failed *PodEgressPolicy) (needsReset bool, err error)
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
