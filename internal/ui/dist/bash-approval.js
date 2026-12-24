@@ -1488,9 +1488,10 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
 
 // bashWritesNoteHTML says below the Env of a Pod or a bot why every write of a file asks.
 // The server finds that out and writes the text (bash_writes_note), as the gate does.
+// It can hold a long name without a space, which may break anywhere on a narrow screen.
 export function bashWritesNoteHTML(record, esc = defaultEsc) {
   const note = String((record && record.bash_writes_note) || "");
-  return note ? `<div class="vault-warn-inline" data-bash-writes-note="1" style="margin-top:6px"><span>⚠ ${esc(note)}</span></div>` : "";
+  return note ? `<div class="vault-warn-inline" data-bash-writes-note="1" style="margin-top:6px"><span style="min-width:0;overflow-wrap:anywhere">⚠ ${esc(note)}</span></div>` : "";
 }
 
 export function renderPodBashApprovalSectionHTML(pod, opts = {}) {

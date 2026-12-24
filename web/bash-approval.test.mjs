@@ -244,6 +244,7 @@ test("the note that every write asks is the server's text, below the Env of a Po
   const html = bashWritesNoteHTML({ bash_writes_note: "asks because of <b>%h" });
   assert.match(html, /data-bash-writes-note/);
   assert.match(html, /asks because of &lt;b&gt;%h/);
+  assert.match(html, /<span style="[^"]*overflow-wrap:anywhere">/);
   const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
   for (const record of ["p", "b"]) assert.ok(app.includes(`objToKV(${record}.env || {}))}</textarea>\${bashWritesNoteHTML(${record}, esc)}`));
 });
