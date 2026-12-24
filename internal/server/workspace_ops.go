@@ -60,7 +60,7 @@ func (s *Server) requireUnlockedWorkspacePod(w http.ResponseWriter, r *http.Requ
 	return pod, true
 }
 
-func (s *Server) writeWorkspaceMutationError(w http.ResponseWriter, err error) {
+func (s *Server) writeWorkspaceMutationError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, model.ErrPodLocked):
 		s.writeStoreError(w, model.ErrPodLocked)
@@ -71,7 +71,7 @@ func (s *Server) writeWorkspaceMutationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, model.ErrWorkspaceInvalidPath):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 	}
 }
 
@@ -86,7 +86,7 @@ func (s *Server) handleDeleteWorkspacePaths(w http.ResponseWriter, r *http.Reque
 	}
 	cleaned, err := sandbox.NormalizeWorkspaceBatchPaths(req.Paths)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	if pod.Encrypted && s.deps.Vault != nil {
@@ -94,7 +94,7 @@ func (s *Server) handleDeleteWorkspacePaths(w http.ResponseWriter, r *http.Reque
 	}
 	deleted, err := s.deps.Sandbox.DeleteWorkspacePaths(r.Context(), pod, cleaned)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	if deleted == nil {
@@ -121,11 +121,11 @@ func (s *Server) handleRenameWorkspacePath(w http.ResponseWriter, r *http.Reques
 	}
 	cleanSrc, err := sandbox.NormalizeWorkspaceTargetPath(req.Path)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	if err := sandbox.ValidateWorkspaceBaseName(req.NewName); err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	dstCandidate := filepath.Join(filepath.Dir(cleanSrc), req.NewName)
@@ -138,7 +138,7 @@ func (s *Server) handleRenameWorkspacePath(w http.ResponseWriter, r *http.Reques
 	}
 	dstPath, err := s.deps.Sandbox.RenameWorkspacePath(r.Context(), pod, cleanSrc, req.NewName)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	if pod.Encrypted && s.deps.Vault != nil {
@@ -169,12 +169,12 @@ func (s *Server) handleMoveWorkspacePaths(w http.ResponseWriter, r *http.Request
 	}
 	cleanedPaths, err := sandbox.NormalizeWorkspaceBatchPaths(req.Paths)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	cleanDest, err := sandbox.NormalizeWorkspaceDestDir(req.DestDir)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	for _, src := range cleanedPaths {
@@ -188,7 +188,7 @@ func (s *Server) handleMoveWorkspacePaths(w http.ResponseWriter, r *http.Request
 	}
 	moved, err := s.deps.Sandbox.MoveWorkspacePaths(r.Context(), pod, cleanedPaths, cleanDest)
 	if err != nil {
-		s.writeWorkspaceMutationError(w, err)
+		s.writeWorkspaceMutationError(w, r, err)
 		return
 	}
 	if moved == nil {

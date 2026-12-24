@@ -124,7 +124,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	task, err := s.deps.Actor.CreateTaskWithOptions(r.Context(), bot.ID, req, 0)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, task)
@@ -162,7 +162,7 @@ func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.deps.Actor.CloseTaskWithOptions(r.Context(), bot.ID, opts)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
@@ -237,7 +237,7 @@ func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := s.deps.Actor.ReopenTask(r.Context(), bot.ID)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)

@@ -1725,13 +1725,21 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 
 	save := func(ctx context.Context) (model.Pod, error) { return s.deps.Store.UpdatePod(ctx, req) }
+	limitsFailed := false // at the engine, not in the store
 	newLimits := s.deps.Sandbox != nil && (req.CPULimit != existing.CPULimit || req.MemoryLimitMB != existing.MemoryLimitMB)
 	if newLimits {
 		// Those of a running Pod must fit into its owner's quota, or nothing is saved.
 		store, next := save, existing
 		next.CPULimit, next.MemoryLimitMB = req.CPULimit, req.MemoryLimitMB
 		save = func(ctx context.Context) (model.Pod, error) {
-			return s.deps.Sandbox.ChangePodLimits(ctx, next, store)
+			var notStored error
+			pod, err := s.deps.Sandbox.ChangePodLimits(ctx, next, func(ctx context.Context) (pod model.Pod, err error) {
+				pod, err = store(ctx)
+				notStored = err
+				return pod, err
+			})
+			limitsFailed = err != nil && notStored == nil
+			return pod, err
 		}
 	}
 	var updated model.Pod
@@ -1753,6 +1761,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			log.Printf("ratchet [WARN] sandbox: pod %s: %v", existing.Slug, err)
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if limitsFailed {
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	if err != nil {
@@ -2238,7 +2250,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -2316,7 +2328,7 @@ func (s *Server) handleListPodBinaries(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.deps.Sandbox.ListPodBinaries(r.Context(), pod, wake)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	res.PodID = pod.ID
@@ -3068,7 +3080,7 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 
 	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
 	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(writeData)); err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_texture")
@@ -3192,7 +3204,7 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 
 	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-torso.png"
 	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(res.Data)); err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_torso_texture")
@@ -3362,7 +3374,7 @@ func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Requ
 
 	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
 	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(aligned.PNG)); err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_align_texture")
@@ -3745,7 +3757,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			s.writeGrantBudgetExceededError(w, r, botID, err)
 			return
 		}
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
@@ -3777,7 +3789,7 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	}
 	msg, err := s.deps.Actor.SubmitInterviewReply(r.Context(), r.PathValue("botID"), s.deps.UserFromContext(r.Context()), req)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
@@ -3887,7 +3899,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.deps.Sandbox.StatWorkspaceFile(r.Context(), pod, path)
 	if err != nil {
-		s.writePodFileError(w, err)
+		s.writePodFileError(w, r, err)
 		return
 	}
 	if st.IsDir {
@@ -3918,7 +3930,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead && length > 0 {
 		body, err = s.deps.Sandbox.OpenWorkspaceFileRange(r.Context(), pod, path, start, length)
 		if err != nil {
-			s.writePodFileError(w, err)
+			s.writePodFileError(w, r, err)
 			return
 		}
 		defer body.Close()
@@ -3959,7 +3971,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 // writePodFileError maps sandbox stat/stream errors for /files to HTTP status
 // codes: 423 locked, 404 missing or non-regular (matching the historical
 // `test -f` semantics), 400 for paths escaping /workspace.
-func (s *Server) writePodFileError(w http.ResponseWriter, err error) {
+func (s *Server) writePodFileError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, model.ErrPodLocked):
 		s.writeStoreError(w, model.ErrPodLocked)
@@ -3969,7 +3981,7 @@ func (s *Server) writePodFileError(w http.ResponseWriter, err error) {
 	case errors.Is(err, model.ErrWorkspaceInvalidPath):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 	}
 }
 
@@ -4085,7 +4097,7 @@ func (s *Server) handleListWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	if entries == nil {
@@ -4115,7 +4127,7 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		// stat metadata is needed here, so large videos open instantly.
 		st, err := s.deps.Sandbox.StatWorkspaceFile(r.Context(), pod, cleanPath)
 		if err != nil {
-			s.writeWorkspaceViewError(w, err)
+			s.writeWorkspaceViewError(w, r, err)
 			return
 		}
 		if st.IsDir {
@@ -4141,7 +4153,7 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 	}
 	preview, err := s.deps.Sandbox.ReadWorkspaceFile(r.Context(), pod, cleanPath, 1<<20)
 	if err != nil {
-		s.writeWorkspaceViewError(w, err)
+		s.writeWorkspaceViewError(w, r, err)
 		return
 	}
 	if preview.IsDir {
@@ -4198,7 +4210,7 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 
 // writeWorkspaceViewError maps sandbox errors for /workspace/view to HTTP
 // status codes (423 locked, 404 missing, 400 escaping or non-regular paths).
-func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, err error) {
+func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return
@@ -4216,7 +4228,7 @@ func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.writeStoreError(w, err)
+	s.writeOperationError(w, r, "sandbox", err)
 }
 
 // lazyArchiveResponseWriter defers committing the HTTP status + download
@@ -4341,7 +4353,7 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if !lw.wroteHeader {
-			s.writeStoreError(w, err)
+			s.writeOperationError(w, r, "sandbox", err)
 			return
 		}
 		if s.deps.Logs != nil {
@@ -4656,7 +4668,7 @@ func (s *Server) handleUploadWorkspaceFile(w http.ResponseWriter, r *http.Reques
 	written, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, cleanPath, body)
 	if err != nil {
 		if errors.Is(err, model.ErrPodLocked) {
-			s.writeStoreError(w, err)
+			s.writeOperationError(w, r, "sandbox", err)
 			return
 		}
 		var maxErr *http.MaxBytesError
@@ -4669,7 +4681,7 @@ func (s *Server) handleUploadWorkspaceFile(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 
@@ -5007,7 +5019,7 @@ func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := s.deps.Actor.ResumeBotHops(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "actor", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"resumed": n})
@@ -5522,7 +5534,31 @@ func writeGoneMeanwhile(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusConflict, "what this belongs to was deleted, or its Pod was reset, in the meantime")
 }
 
+// writeStoreError answers a failed call of the store. A read or write that ended because
+// its request did is no fault, and is not logged.
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	s.writeFailure(w, err, "store", "Database error", errors.Is(err, context.Canceled))
+}
+
+// writeOperationError is writeStoreError, with the same answer, for a call that does more
+// than use the store. The log names source ("sandbox", "actor", ...) as what failed, unless
+// the error is known to be the store's. Not every one is: the store passes some on as they
+// come, so a call of it that was cancelled, or ran out of time, inside such an operation is
+// logged under source, if at all.
+func (s *Server) writeOperationError(w http.ResponseWriter, r *http.Request, source string, err error) {
+	message := "Operation failed"
+	if store.IsStoreError(err) {
+		source, message = "store", "Database error"
+	}
+	// The engine's errors often have the reason only as text.
+	left := errors.Is(r.Context().Err(), context.Canceled) &&
+		(errors.Is(err, context.Canceled) || strings.Contains(err.Error(), context.Canceled.Error()))
+	s.writeFailure(w, err, source, message, left)
+}
+
+// writeFailure answers err by what it is. One that is nothing known, and so a server fault,
+// is logged under source and message unless quiet.
+func (s *Server) writeFailure(w http.ResponseWriter, err error, source, message string, quiet bool) {
 	if errors.Is(err, sandbox.ErrForeignInstance) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -5561,15 +5597,17 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	if !strings.HasPrefix(msg, "store:") {
-		if s.deps.Logs != nil {
+		if quiet {
+			// nobody is there to answer, and nothing is wrong
+		} else if s.deps.Logs != nil {
 			s.deps.Logs.Record(model.LogEntry{
 				Level:   "error",
-				Source:  "store",
-				Message: "Database error",
+				Source:  source,
+				Message: message,
 				Details: msg,
 			})
 		} else {
-			log.Printf("ratchet [ERROR] store: %s", msg)
+			log.Printf("ratchet [ERROR] %s: %s", source, msg)
 		}
 		writeError(w, http.StatusInternalServerError, msg)
 		return

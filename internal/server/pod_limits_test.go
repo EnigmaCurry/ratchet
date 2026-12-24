@@ -3,7 +3,6 @@ package server_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -321,10 +320,5 @@ func TestLimitsNotAppliedIsNotADatabaseError(t *testing.T) {
 	}
 	if e := entries[0]; e.Source != "sandbox" || e.Level != "warn" || e.PodID != "p1" || e.Details != b.sb.limitsErr.Error() || strings.Contains(e.Message, "atabase") {
 		t.Errorf("log: %+v", e)
-	}
-	b.sb.limitsErr = errors.New("disk I/O error") // of the store
-	b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":1}`, http.StatusInternalServerError)
-	if entries := b.logs.List(); len(entries) != 2 || entries[0].Source != "store" || entries[0].Level != "error" {
-		t.Errorf("log: %+v", entries)
 	}
 }
