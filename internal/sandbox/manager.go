@@ -957,7 +957,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 	if err != nil {
 		m.removePodFirewallLocked(ctx, ps, pod)
-		return "", fmt.Errorf("create container: %w", asHostCPUsError(err, caps.cpus))
+		return "", fmt.Errorf("create container: %w", asHostCPUsError(err, max(caps.cpus, pod.CPULimit)))
 	}
 	if err := m.docker.StartContainer(ctx, cid); err != nil {
 		if derr := m.dropContainerLocked(ctx, ps, pod, cid); derr != nil {
@@ -5179,7 +5179,7 @@ func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod
 	}
 	if upd, any := m.capsUpdate(ctx, insp, caps); any {
 		if err := m.sendCapsUpdate(ctx, pod, insp.ID, upd, caps); err != nil {
-			err = asHostCPUsError(err, caps.cpus)
+			err = asHostCPUsError(err, max(caps.cpus, pod.CPULimit))
 			var tooMany *hostCPUsError
 			if idle && !errors.As(err, &tooMany) { // a new container could not have them either
 				return podCaps{}, false, remove()

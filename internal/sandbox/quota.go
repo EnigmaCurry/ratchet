@@ -290,11 +290,11 @@ func (m *SandboxManager) knownHost() podCaps {
 	return host
 }
 
-// checkHostCPUs returns a *hostCPUsError if the engine will refuse a container with these
+// checkHostCPUs returns a *hostCPUsError if the engine will refuse pod's container with these
 // CPUs, as Docker does with more than its host has; Podman takes any number. What the engine
 // said before can be old, so it is asked again. If it does not say what it is, or has, the
 // container is left to it.
-func (m *SandboxManager) checkHostCPUs(ctx context.Context, cpus float64) error {
+func (m *SandboxManager) checkHostCPUs(ctx context.Context, pod model.Pod, cpus float64) error {
 	m.rtMu.Lock()
 	host := m.rtHost.cpus
 	m.rtMu.Unlock()
@@ -317,7 +317,7 @@ func (m *SandboxManager) checkHostCPUs(ctx context.Context, cpus float64) error 
 	if cpus <= host {
 		return nil
 	}
-	return &hostCPUsError{cpus: cpus, host: strconv.Itoa(info.CPUs)}
+	return &hostCPUsError{cpus: max(cpus, pod.CPULimit), host: strconv.Itoa(info.CPUs)}
 }
 
 // limits are the limits of pod's own, or the operator's default for a Pod: what a quota
@@ -799,7 +799,7 @@ func (m *SandboxManager) reservePodQuota(ctx context.Context, pod model.Pod) (ca
 		return podCaps{}, nil, err
 	}
 	caps = m.limits(pod)
-	if err := m.checkHostCPUs(ctx, caps.cpus); err != nil {
+	if err := m.checkHostCPUs(ctx, pod, caps.cpus); err != nil {
 		return podCaps{}, nil, err
 	}
 	most := m.effectiveCaps(pod)
@@ -1042,7 +1042,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	owner, selfKey := quotaOwner(pod), podKey(pod)
 	want := m.limits(pod)
 	if want.cpus != cur.cpus {
-		if err := m.checkHostCPUs(ctx, want.cpus); err != nil {
+		if err := m.checkHostCPUs(ctx, pod, want.cpus); err != nil {
 			return podCaps{}, pod, err
 		}
 	}

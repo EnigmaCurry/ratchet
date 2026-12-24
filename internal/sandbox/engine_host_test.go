@@ -135,7 +135,7 @@ func TestOwnLimitAboveTheHostAndTheMaximum(t *testing.T) {
 					b.has("started", pod, has, 512)
 					return
 				}
-				says := fmt.Sprintf("limit of %v CPUs is more than the 8 of the container host", has)
+				says := fmt.Sprintf("limit of %v CPUs is more than the 8 of the container host", own) // not the maximum
 				if err == nil || !strings.Contains(err.Error(), says) {
 					t.Errorf("start: %v, want %q", err, says)
 				}

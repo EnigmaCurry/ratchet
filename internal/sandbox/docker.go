@@ -82,8 +82,8 @@ func (e *hostCPUsError) Unwrap() error { return e.refused }
 // takes any number.
 var hostCPUs = regexp.MustCompile(`(?i)range of cpus is from .* only (\d+) cpus? available`)
 
-// asHostCPUsError returns err, the engine's answer to a container with these CPUs, as a
-// *hostCPUsError if it is one. That is only for what checkHostCPUs could not tell before.
+// asHostCPUsError returns err, the engine's answer to a container of a Pod with this limit,
+// as a *hostCPUsError if it is one. That is only for what checkHostCPUs could not tell before.
 func asHostCPUsError(err error, cpus float64) error {
 	var refused *DockerError
 	if errors.As(err, &refused) {
