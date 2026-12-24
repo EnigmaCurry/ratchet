@@ -352,6 +352,49 @@ func TestWhoChangesPrivilege(t *testing.T) {
 	put("admin", `{"privileged":false}`, http.StatusOK, want)
 }
 
+// firewallHook is a sandbox that calls hook with each firewall policy to apply.
+type firewallHook struct {
+	*bootFakeSandbox
+	hook func(ctx context.Context, pod model.Pod) error
+}
+
+func (f *firewallHook) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
+	return true, false, f.hook(ctx, pod)
+}
+
+func (b *bootAPI) firewallIs(what, mode string) {
+	b.t.Helper()
+	if got := b.stored("p1").EgressPolicy; got == nil && mode != "" || got != nil && got.Mode != mode {
+		b.t.Errorf("%s: stored %+v, want %q", what, got, mode)
+	}
+}
+
+// TestUnchangedFirewallIsNotApplied: a request with the policy that is stored asks nothing of
+// the sandbox, so it does not interrupt one that changes it.
+func TestUnchangedFirewallIsNotApplied(t *testing.T) {
+	b := newBootAPI(t)
+	b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+	sb := &firewallHook{bootFakeSandbox: b.sb}
+	b.serveWith(b.fst, sb)
+	var applied []string
+	sb.hook = func(_ context.Context, pod model.Pod) error {
+		applied = append(applied, pod.EgressPolicy.Mode)
+		return nil
+	}
+	const page = `{"cpu_limit":%d,"env":{},"extra_packages":[],"egress_policy":{"mode":"standard"},"disabled_skills":[]}`
+	b.do("owner", "PUT", "/api/pods/p1", fmt.Sprintf(page, 2), 200)
+	if len(applied) != 0 {
+		t.Errorf("applied %v", applied)
+	}
+	// And one that waits for the engine while the policy changes.
+	b.sb.onLimits = func(model.Pod) { b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 200) }
+	b.do("owner", "PUT", "/api/pods/p1", fmt.Sprintf(page, 3), 200)
+	if fmt.Sprint(applied) != "[offline]" || len(b.sb.resetPods) != 0 {
+		t.Errorf("applied %v, reset %v", applied, b.sb.resetPods)
+	}
+	b.firewallIs("at the end", "offline")
+}
+
 // TestFailedFirewallKeepsANewerOne: a policy that cannot be applied goes back to the one
 // before, unless another was stored since.
 func TestFailedFirewallKeepsANewerOne(t *testing.T) {

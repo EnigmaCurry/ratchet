@@ -1723,11 +1723,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if body.EgressPolicy != nil {
+		} else if change.EgressPolicy != nil {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
-				if change.EgressPolicy != nil {
-					s.restorePodEgressPolicy(r.Context(), existing.ID, *change.EgressPolicy, before.EgressPolicy)
-				}
+				s.restorePodEgressPolicy(r.Context(), existing.ID, *change.EgressPolicy, before.EgressPolicy)
 				writeError(w, conflictStatus(ferr, http.StatusInternalServerError), fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
