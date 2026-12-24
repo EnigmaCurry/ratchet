@@ -60,13 +60,15 @@ func ReadPodNames(ctx context.Context, dbPath string) ([]model.Pod, error) {
 	return pods, nil
 }
 
-// ErrOldSchema is OpenReadOnly's for a database that Open would have to update.
-var ErrOldSchema = errors.New("store: the database is from an older version of Ratchet; the server updates it when it starts")
+// ErrOtherSchema is OpenReadOnly's for a database to which Open would have to add
+// something. It does not say which version is the older one: the database has no version
+// number, and columns that this version does not know can be left from an older one too.
+var ErrOtherSchema = errors.New("store: the database is from another version of Ratchet (if from an older one, the server updates it when it starts)")
 
 // OpenReadOnly opens the database at dbPath for one that only reads, such as a command
 // beside a running server: it migrates nothing, and every write fails. It never makes
 // a database (the error is then os.ErrNotExist), and refuses one that lacks a table or
-// column of this version (ErrOldSchema).
+// column of this version (ErrOtherSchema).
 func OpenReadOnly(dbPath string) (*SQLiteStore, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
@@ -85,7 +87,7 @@ func OpenReadOnly(dbPath string) (*SQLiteStore, error) {
 	if err == nil {
 		for c := range want {
 			if !have[c] {
-				err = fmt.Errorf("%w (it has no %s)", ErrOldSchema, c)
+				err = fmt.Errorf("%w (it has no %s)", ErrOtherSchema, c)
 				break
 			}
 		}

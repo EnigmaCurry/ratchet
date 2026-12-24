@@ -152,8 +152,8 @@ func TestOpenReadOnlyStore(t *testing.T) {
 	if _, err := s.db.Exec(`ALTER TABLE pods DROP COLUMN speech_enabled`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenReadOnly(path); !errors.Is(err, ErrOldSchema) || !strings.Contains(err.Error(), "pods.speech_enabled") {
-		t.Errorf("an older schema: %v", err)
+	if _, err := OpenReadOnly(path); !errors.Is(err, ErrOtherSchema) || !strings.Contains(err.Error(), "pods.speech_enabled") {
+		t.Errorf("a schema without a column: %v", err)
 	}
 	if n := countRows(t, s, `SELECT count(*) FROM pragma_table_info('pods') WHERE name = 'speech_enabled'`); n != 0 {
 		t.Error("it migrated")
