@@ -64,7 +64,8 @@ type fakeContainer struct {
 	tmpfs            map[string]string
 	shmSize          int64
 	pidsLimit        int64
-	nftScripts       []string
+	nftScripts       []string // in this run
+	starts           int
 	procs            []*fakeProc
 	labels           map[string]string
 }
@@ -1021,8 +1022,9 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		"Name":  "/" + c.name,
 		"Image": c.imageID,
 		"State": map[string]any{
-			"Running": c.running,
-			"Status":  "running",
+			"Running":   c.running,
+			"Status":    "running",
+			"StartedAt": fmt.Sprintf("2026-01-01T00:00:%02dZ", c.starts),
 		},
 		"Config": map[string]any{
 			"Image":    image,
@@ -1107,7 +1109,8 @@ func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request
 			return
 		}
 	}
-	c.running = true
+	c.running, c.starts = true, c.starts+1
+	c.nftScripts = nil
 	c.procs = []*fakeProc{
 		{pid: 1, cmd: "/usr/bin/tini -- sleep infinity", running: true},
 		{pid: 2, cmd: "sleep infinity", running: true},

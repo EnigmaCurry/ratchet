@@ -313,12 +313,17 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 	return checkRootExec(ec, stdout, "nftables load")
 }
 
+// hasFirewall reports whether the rules of policy are known to be loaded in the sidecar fw.
+func (ps *podState) hasFirewall(fw *ContainerInspect, policy model.PodEgressPolicy) bool {
+	return ps.fwContainerID == fw.ID && ps.fwStartedAt == fw.State.StartedAt && ps.fwPolicyJSON == egressPolicyCacheKey(policy)
+}
+
 // loadFirewallLocked loads the rules of policy into the Pod's sidecar and remembers them as
 // those in force. If that fails, it is not known which are: the engine can have loaded them
 // although its answer did not come. Caller must hold ps.mu.
-func (m *SandboxManager) loadFirewallLocked(ctx context.Context, ps *podState, fwContainerID string, policy model.PodEgressPolicy) error {
-	ps.fwContainerID, ps.fwPolicyJSON = fwContainerID, ""
-	if err := m.loadPodFirewallRules(ctx, fwContainerID, policy); err != nil {
+func (m *SandboxManager) loadFirewallLocked(ctx context.Context, ps *podState, fw *ContainerInspect, policy model.PodEgressPolicy) error {
+	ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = fw.ID, fw.State.StartedAt, ""
+	if err := m.loadPodFirewallRules(ctx, fw.ID, policy); err != nil {
 		return err
 	}
 	ps.fwPolicyJSON = egressPolicyCacheKey(policy)
@@ -454,8 +459,13 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 		discard()
 		return "", fmt.Errorf("start firewall container: %w", err)
 	}
+	fw, err := m.docker.InspectContainer(ctx, fwID)
+	if err != nil {
+		discard()
+		return "", fmt.Errorf("inspect firewall container: %w", err)
+	}
 	// Fail closed: load nftables rules BEFORE starting the unprivileged Pod container.
-	if err := m.loadFirewallLocked(ctx, ps, fwID, policy); err != nil {
+	if err := m.loadFirewallLocked(ctx, ps, fw, policy); err != nil {
 		discard()
 		return "", err
 	}
@@ -488,8 +498,7 @@ func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podSta
 		if ps.fwContainerID != "" {
 			_ = m.removeOwnedContainer(ctx, kindFirewall, ps.fwContainerID)
 		}
-		ps.fwContainerID = ""
-		ps.fwPolicyJSON = ""
+		ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = "", "", ""
 	}
 	return foreign
 }
@@ -684,8 +693,7 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 			return false, false, ferr
 		}
 	}
-	if ifNeeded && fwErr == nil && fwInsp.State.Running && insp.HostConfig.NetworkMode == "container:"+fwInsp.ID &&
-		ps.fwContainerID == fwInsp.ID && ps.fwPolicyJSON == egressPolicyCacheKey(policy) {
+	if ifNeeded && fwErr == nil && fwInsp.State.Running && insp.HostConfig.NetworkMode == "container:"+fwInsp.ID && ps.hasFirewall(fwInsp, policy) {
 		return true, false, nil
 	}
 	// A sidecar not built from the operator's image (one made before the
@@ -695,7 +703,7 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 		return false, true, nil
 	}
 
-	if err := m.loadFirewallLocked(ctx, ps, fwInsp.ID, policy); err != nil {
+	if err := m.loadFirewallLocked(ctx, ps, fwInsp, policy); err != nil {
 		return false, false, err
 	}
 	return true, false, nil

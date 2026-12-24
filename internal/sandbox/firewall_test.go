@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"reflect"
@@ -1454,5 +1455,50 @@ func TestUnansweredLookResetsNothing(t *testing.T) {
 		check("hangs", reset, err, false)
 		close(hung)
 		firewallReapplyTimeout = 30 * time.Second
+	}
+}
+
+// TestOtherSidecarHasNoRules: the rules are loaded again into a sidecar that was started again
+// or replaced outside Ratchet, both when a policy is taken back and at the next use.
+func TestOtherSidecarHasNoRules(t *testing.T) {
+	ctx := context.Background()
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	for _, replaced := range []bool{false, true} {
+		for _, used := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			for round := range 2 { // the first time Ratchet started it, then it only looked
+				c.f.mu.Lock()
+				pod, fw := c.f.containers[PodContainerName(c.stored)], c.f.containers[PodFirewallContainerName(c.stored)]
+				if replaced {
+					delete(c.f.byID, fw.id)
+					fw.id, fw.nftScripts = fmt.Sprintf("other%d", round), nil
+					pod.networkMode, c.f.byID[fw.id] = "container:"+fw.id, fw
+				}
+				c.f.mu.Unlock()
+				if !replaced {
+					if err := c.m.docker.StartContainer(ctx, fw.id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, has, _ := c.has(strict); has {
+					t.Fatal("the rules are there still")
+				}
+				if used {
+					c.use()
+				} else if reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, nil); reset || err != nil {
+					t.Error(reset, err)
+				}
+				id, has, loads := c.has(strict)
+				if id != pod.id || !has {
+					t.Errorf("replaced %v, used %v, round %d: container %q has the policy: %v", replaced, used, round, id, has)
+				}
+				if c.use(); loads != 1 {
+					t.Errorf("loaded %d times", loads)
+				}
+				if _, _, n := c.has(strict); n != loads {
+					t.Errorf("replaced %v, used %v, round %d: loaded again", replaced, used, round)
+				}
+			}
+		}
 	}
 }
