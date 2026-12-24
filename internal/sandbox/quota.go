@@ -812,7 +812,8 @@ func (q UserQuota) remainingCPUs(used quotaUse, most float64) (float64, error) {
 	return left / 1e5, nil
 }
 
-// remainingMemoryMB is remainingCPUs for the memory.
+// remainingMemoryMB is remainingCPUs for the memory. The host, too, must have the least
+// that a Pod needs.
 func (q UserQuota) remainingMemoryMB(used quotaUse, most int64) (int64, error) {
 	if used.memory.noCap != "" {
 		return 0, used.memory.uncappedError(used.owner, "memory")
@@ -821,6 +822,11 @@ func (q UserQuota) remainingMemoryMB(used quotaUse, most int64) (int64, error) {
 	if left < minQuotaMemoryMB {
 		return 0, used.memory.fullError(used.owner, fmt.Sprintf("too little is left of the aggregate memory quota for a Pod without a memory limit (%d of %d MiB in use, it needs %d)",
 			used.memoryMB, q.MaxTotalMemoryMB, minQuotaMemoryMB), "set a memory limit, or have an admin raise the quota")
+	}
+	if most < minQuotaMemoryMB {
+		return 0, &model.UserQuotaError{OwnerUserID: used.owner,
+			Reason: fmt.Sprintf("the container host has too little memory for a Pod without a memory limit (%d MiB, it needs %d)", most, minQuotaMemoryMB),
+			Advice: "set a memory limit"}
 	}
 	return min(left, most, model.MaxMemoryLimitMB), nil // more can overflow as a number of bytes
 }

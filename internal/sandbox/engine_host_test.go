@@ -151,3 +151,22 @@ func TestAFailedProbeLowersNoCap(t *testing.T) {
 	engine("docker", 0, -5)
 	startsWith("a negative memory", 4, 8*1024)
 }
+
+// TestHostWithTooLittleMemory: the least a Pod needs must be there, too, and it is not the
+// quota that is to blame.
+func TestHostWithTooLittleMemory(t *testing.T) {
+	for _, quotaMB := range []int64{1024, model.MaxMemoryLimitMB} {
+		b := hostBench(t, nil)
+		b.quota = UserQuota{MaxTotalMemoryMB: quotaMB}
+		b.f.memTotal = (minQuotaMemoryMB - 1) << 20
+		b.refused("a host with less", withLimits(b.a, 1, 0), "the container host has too little memory for a Pod without a memory limit (127 MiB, it needs 128): set a memory limit")
+		b.start(b.a)
+		b.has("with a limit", b.a, 1, 512)
+
+		b = hostBench(t, nil)
+		b.quota = UserQuota{MaxTotalMemoryMB: quotaMB}
+		b.f.memTotal = minQuotaMemoryMB << 20
+		b.start(withLimits(b.a, 1, 0))
+		b.has("just enough", b.a, 1, minQuotaMemoryMB)
+	}
+}

@@ -635,11 +635,13 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		quota, max       int64
-		infoKind         string // "": the engine does not say, and Ratchet's own host counts
+		infoKind         string // "": the engine does not say, and Ratchet's own host counts; "negative": nor is that a size
 		wantOne, wantTwo int64  // 0: refused
 	}{
 		{"64 TiB", model.MaxMemoryLimitMB, 0, "docker", host, host},
 		{"64 TiB, no info", model.MaxMemoryLimitMB, 0, "", host, host},
+		{"64 TiB, negative info", model.MaxMemoryLimitMB, 0, "negative", host, host},
+		{"below the host's, negative info", 1024, 0, "negative", 1024, 0},
 		{"stored out of range", math.MaxInt64, 0, "docker", host, host},
 		{"the host's and more", host + 1024, 0, "docker", host, 1024},
 		{"the host's and too little", host + minQuotaMemoryMB - 1, 0, "docker", host, 0},
@@ -655,7 +657,10 @@ func TestCapIsNotAboveTheEnginesMemory(t *testing.T) {
 			b.quota = UserQuota{MaxTotalMemoryMB: tc.quota}
 			b.m.SetUserQuotaLookup(func(context.Context, string) (UserQuota, error) { return b.quota, nil })
 			b.f.infoKind, b.f.memTotal = tc.infoKind, host<<20+4096
-			if tc.infoKind == "" {
+			if tc.infoKind == "negative" {
+				b.f.infoKind, b.f.memTotal = "docker", -(2*host)<<20
+			}
+			if tc.infoKind != "docker" {
 				local := localHost
 				t.Cleanup(func() { localHost = local })
 				localHost.memoryMB = host
