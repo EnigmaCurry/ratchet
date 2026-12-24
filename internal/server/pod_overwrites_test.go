@@ -579,3 +579,30 @@ func TestUnchangedFirewallIsNotApplied(t *testing.T) {
 	}
 	b.firewallIs("at the end", "offline")
 }
+
+// TestPodLockedMeanwhile: a setting that needs the Pod unlocked is not stored if it was locked
+// after the request came.
+func TestPodLockedMeanwhile(t *testing.T) {
+	for _, r := range [][3]string{
+		{"PUT", "", `{"egress_policy":{"mode":"offline"}}`},
+		{"PUT", "", `{"display_name":"Two","extra_packages":["jq"]}`},
+		{"PUT", "/firewall", `{"mode":"offline"}`},
+		{"POST", "/packages/build", `{"packages":["jq"]}`},
+	} {
+		b := newBootAPI(t)
+		st := &beforeWrites{b.fst, func() {}}
+		b.serveWith(st, b.sb)
+		pod := b.newPod(model.Pod{ID: "enc", Encrypted: true})
+		b.vt.UnlockPodWithDEK(pod, make([]byte, 32))
+		want := b.stored("enc")
+		st.hook = func() { b.vt.LockPod("enc") }
+		rec := b.request("owner", r[0], "/api/pods/enc"+r[1], strings.NewReader(r[2]))
+		if ok := rec.Code == http.StatusLocked || r[0] == "POST" && strings.Contains(rec.Body.String(), model.ErrPodLocked.Error()); !ok {
+			t.Errorf("%v: %d %s", r, rec.Code, rec.Body)
+		}
+		b.vt.UnlockPodWithDEK(pod, make([]byte, 32))
+		if got := b.stored("enc"); !reflect.DeepEqual(got, want) {
+			t.Errorf("%v:\n got %+v\nwant %+v", r, got, want)
+		}
+	}
+}
