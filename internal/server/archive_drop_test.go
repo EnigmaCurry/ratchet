@@ -7,7 +7,38 @@ import (
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
+
+// staleStore still shows an archived bot as it was before.
+type staleStore struct{ *store.SQLiteStore }
+
+func (s staleStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	bot, err := s.SQLiteStore.GetBot(ctx, id)
+	bot.Archived = false
+	return bot, err
+}
+
+// TestWebhookRacesArchive: a webhook whose bot is archived while it is taken in gets
+// the same answer as one that comes later.
+func TestWebhookRacesArchive(t *testing.T) {
+	ctx := context.Background()
+	env := newTaskTestEnvWithStore(t, func(st *store.SQLiteStore) model.Store { return staleStore{st} })
+	pod, err := env.st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := env.st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "b", Archived: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.st.CreateWebhook(ctx, model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: bot.ID, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := env.do(t, http.MethodPost, "/api/webhooks/hook", `{}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "archived") {
+		t.Errorf("webhook = %d: %s, want 409", rec.Code, rec.Body)
+	}
+}
 
 // TestArchiveNotesDroppedEvents: both ways to archive a bot drop its queued events
 // and those of its tasks, and show the notes in open browsers. Deleting takes the

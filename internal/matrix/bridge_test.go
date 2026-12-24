@@ -1479,6 +1479,7 @@ func TestNonTransientEngineRefusalHandledWithNotice(t *testing.T) {
 		{model.ErrUserDisabled, "could not accept this message"},
 		{model.ErrUserQuotaExceeded, "could not accept this message"},
 		{model.ErrPodImageNotApproved, "could not accept this message"},
+		{model.ErrBotArchived, "this bot is archived"},
 		{model.ErrNoLLMConfigured, "no working LLM model is configured"},
 		{model.ErrBotModelUnavailable, "selected LLM model is unavailable"},
 		{&model.BotModelUnavailableError{
