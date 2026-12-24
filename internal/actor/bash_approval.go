@@ -692,10 +692,12 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 
 		// Before the claim, and until it is marked executed: an approval that is
 		// "running" without this was cut by a restart (recoverRunningBashApprovals).
-		e.setExecuting(p.ApprovalID, true)
+		added := e.setExecuting(p.ApprovalID, true)
 		apr, cerr := aprStore.ClaimApprovedBashApprovalForRun(ctx, p.ApprovalID, bot.ID)
 		if cerr != nil {
-			e.setExecuting(p.ApprovalID, false)
+			if added { // otherwise it ran and could not be marked executed
+				e.setExecuting(p.ApprovalID, false)
+			}
 			// Already executed, cancelled, or hash mismatch: never re-run. One
 			// that ran in a turn that was cut short still gets its answer.
 			if got, gerr := aprStore.GetBashApproval(ctx, p.ApprovalID); gerr == nil && got.Status == model.BashApprovalStatusExecuted {
@@ -765,14 +767,17 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 	return executedOrOther, ranApproved
 }
 
-func (e *Engine) setExecuting(approvalID string, on bool) {
+// setExecuting reports whether it changed something.
+func (e *Engine) setExecuting(approvalID string, on bool) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	was := e.executing[approvalID]
 	if on {
 		e.executing[approvalID] = true
 	} else {
 		delete(e.executing, approvalID)
 	}
+	return was != on
 }
 
 func (e *Engine) isExecuting(approvalID string) bool {

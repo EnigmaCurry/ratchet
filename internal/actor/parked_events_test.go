@@ -98,10 +98,12 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 		failed int // the first attempts to mark that fail
 		marks  int32
 		status string
+		again  bool // an archive that fails has the event run again
 	}{
-		{"unlock while it is marked", 0, 1, model.BashApprovalStatusExecuted},
-		{"marked at the third attempt", 2, 3, model.BashApprovalStatusExecuted},
-		{"never marked", 1 << 30, 3, model.BashApprovalStatusRunning},
+		{"unlock while it is marked", 0, 1, model.BashApprovalStatusExecuted, false},
+		{"marked at the third attempt", 2, 3, model.BashApprovalStatusExecuted, false},
+		{"never marked", 1 << 30, 3, model.BashApprovalStatusRunning, false},
+		{"never marked, event run again", 1 << 30, 3, model.BashApprovalStatusRunning, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -110,6 +112,9 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 			st := &markStore{SQLiteStore: h.st}
 			st.onMark = func(call int) error {
 				eng.RecoverPodInterruptedTurns(ctx, "p")
+				if c.again && call == 1 {
+					eng.EndBot("b")()
+				}
 				if call <= c.failed {
 					return errBrokenStore
 				}
