@@ -317,9 +317,12 @@ type podState struct {
 	staging       atomic.Int32
 	fwContainerID string
 	fwPolicyJSON  string
-	activeTurns   int
-	idleSince     *time.Time
-	jobs          map[string]*bgJob
+	// firewall is the Pod's firewall policy as it was read from the store last, nil before
+	// that (withStoredFirewallLocked).
+	firewall    **model.PodEgressPolicy
+	activeTurns int
+	idleSince   *time.Time
+	jobs        map[string]*bgJob
 
 	// monMu guards monitors (background shell monitors). It is a leaf lock,
 	// never held while ps.mu is held, so listing/stopping/cancelling a monitor
@@ -587,6 +590,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if err := ps.checkNotDeleted(); err != nil {
 		return "", err
 	}
+	pod = m.withStoredFirewallLocked(ctx, ps, pod)
+	ps.pod.EgressPolicy = pod.EgressPolicy
 	policy, err := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy)
 	if err != nil {
 		return "", fmt.Errorf("invalid pod egress policy: %w", err)

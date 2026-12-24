@@ -936,3 +936,55 @@ func TestFirewallSidecarPullsOperatorImageWhenAbsent(t *testing.T) {
 		t.Errorf("sidecar = %+v, want one from ratchet-sandbox:admin", fw)
 	}
 }
+
+// TestStoredFirewallHolds: who has an older copy of the Pod does not undo a change of its
+// firewall policy, neither a turn that uses the container nor an earlier change that is
+// applied late.
+func TestStoredFirewallHolds(t *testing.T) {
+	ctx := context.Background()
+	with := func(pod model.Pod, mode string) model.Pod {
+		pod.EgressPolicy = &model.PodEgressPolicy{Mode: mode}
+		return pod
+	}
+	for _, unreadable := range []bool{false, true} {
+		m, _ := newTestManager(t, "", nil)
+		old := with(testPod("a"), model.EgressModeStandard)
+		stored, broken := old, error(nil)
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+		offline := func(what string, want bool) {
+			t.Helper()
+			if n, err := m.docker.InspectNetwork(ctx, PodNetworkName(old)); err != nil || n.Internal != want {
+				t.Errorf("unreadable %v, %s: network %+v, %v; want internal %v", unreadable, what, n, err, want)
+			}
+			if got := m.getPodState(podKey(old)).pod.EgressPolicy; (got.Mode == model.EgressModeOffline) != want {
+				t.Errorf("unreadable %v, %s: known with %q", unreadable, what, got.Mode)
+			}
+		}
+		use := func(pod model.Pod) {
+			t.Helper()
+			if err := m.EnsurePodResources(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		use(old)
+		offline("at first", false)
+
+		stored = with(old, model.EgressModeOffline)
+		if _, reset, err := m.ApplyPodFirewall(ctx, stored); err != nil || !reset {
+			t.Fatal(reset, err)
+		}
+		if err := m.ResetPodVM(ctx, stored); err != nil {
+			t.Fatal(err)
+		}
+		if unreadable {
+			broken = errors.New("the disk is full")
+		}
+		use(old)
+		offline("the turn's next call", true)
+		if _, reset, err := m.ApplyPodFirewall(ctx, old); err != nil || reset {
+			t.Errorf("unreadable %v: an earlier change, applied late: reset %v, %v", unreadable, reset, err)
+		}
+		use(old)
+		offline("after that", true)
+	}
+}
