@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -53,6 +54,11 @@ func decryptMailboxPayload(ev *model.MailboxEvent, dek []byte, podID string) err
 // returns the existing event with Deduplicated=true instead of inserting a
 // duplicate row. For encrypted Pods the payload is sealed at rest while the
 // returned event keeps plaintext.
+//
+// An archived bot takes no event: model.ErrBotArchived. The INSERT itself checks
+// that, so an event is either stored before the bot is archived, and dropped then,
+// or refused. So is what a turn sends whose own event was dropped
+// (model.WithTurnEvent).
 func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	if ev.ID == "" {
 		ev.ID = newUUID()
@@ -101,12 +107,7 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	}
 
 	if ev.RequestID == "" {
-		_, err = s.db.ExecContext(ctx,
-			`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
-			payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
-		)
-		if err != nil {
+		if err := insertEvent(ctx, s.db, ev, payloadStr); err != nil {
 			return model.MailboxEvent{}, err
 		}
 		return ev, nil
@@ -137,6 +138,14 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return model.MailboxEvent{}, err
+	}
+
+	var archived bool
+	if err := tx.QueryRowContext(ctx, `SELECT `+botIsArchivedSQL+` OR `+turnIsDroppedSQL, ev.BotID, model.TurnEvent(ctx)).Scan(&archived); err != nil {
+		return model.MailboxEvent{}, err
+	}
+	if archived {
+		return model.MailboxEvent{}, model.ErrBotArchived
 	}
 
 	res, err := tx.ExecContext(ctx,
@@ -175,6 +184,58 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 		return model.MailboxEvent{}, err
 	}
 	return ev, nil
+}
+
+// insertEvent stores ev with the payload as it goes into the database (sealed if need
+// be), or refuses with model.ErrBotArchived.
+func insertEvent(ctx context.Context, exe dbExecer, ev model.MailboxEvent, payload string) error {
+	res, err := exe.ExecContext(ctx,
+		`INSERT INTO mailbox_events (`+mailboxColumns+`) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+botIsArchivedSQL+` AND NOT `+turnIsDroppedSQL,
+		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
+		payload, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt), ev.BotID, model.TurnEvent(ctx),
+	)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return model.ErrBotArchived
+	}
+	return nil
+}
+
+// markEventAppended notes in an event's payload that its message is in the log, under
+// seq, so that whoever takes the event again does not store the message again.
+func markEventAppended(ctx context.Context, tx *sql.Tx, id string, seq int64, encFlag bool, dek []byte) error {
+	var ev model.MailboxEvent
+	if err := scanMailbox(tx.QueryRowContext(ctx, `SELECT `+mailboxColumns+` FROM mailbox_events WHERE id = ?`, id), &ev); err != nil {
+		return err
+	}
+	if encFlag {
+		if err := decryptMailboxPayload(&ev, dek, ev.PodID); err != nil {
+			return err
+		}
+	}
+	fields := map[string]any{}
+	dec := json.NewDecoder(bytes.NewReader(ev.Payload))
+	dec.UseNumber()
+	if err := dec.Decode(&fields); err != nil {
+		return err
+	}
+	fields["already_appended"], fields["message_seq"] = true, seq
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	payload := string(raw)
+	if encFlag {
+		if payload, err = vault.SealPodText(dek, ev.PodID, "mailbox.payload", payload); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE mailbox_events SET payload_json = ? WHERE id = ?`, payload, id)
+	return err
 }
 
 // ClaimNextMailbox atomically claims the oldest pending event for botID,
@@ -288,16 +349,29 @@ func (s *SQLiteStore) DrainPendingMailbox(ctx context.Context, botID string) ([]
 	return events, nil
 }
 
-// UpdateMailboxStatus sets a mailbox event's status.
+// UpdateMailboxStatus sets a mailbox event's status. An event dropped at archive
+// stays dropped: finishing it changes nothing, and queueing it again is refused with
+// model.ErrBotArchived, also when the bot has been unarchived since.
 func (s *SQLiteStore) UpdateMailboxStatus(ctx context.Context, id, status string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE mailbox_events SET status = ? WHERE id = ?`, status, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE mailbox_events SET status = ? WHERE id = ? AND status <> ?`,
+		status, id, model.MailboxDropped)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
 	}
-	return nil
+	var one int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM mailbox_events WHERE id = ?`, id).Scan(&one); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
+	if status == model.MailboxDone || status == model.MailboxFailed {
+		return nil
+	}
+	return model.ErrBotArchived
 }
 
 // DeleteAdmittingMailboxEvent removes an uncommitted MailboxAdmitting

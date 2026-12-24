@@ -278,9 +278,13 @@ func (e *Engine) pauseBotForBudget(
 ) {
 	// Never pause an ending, archived, or closed bot/task.
 	if e.isHeld(bot.ID) || bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
-		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+		status := model.MailboxDone
+		if e.isEnding(bot.ID) {
+			status = model.MailboxPending
+		}
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxDone)
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
 		}
 		return
 	}
@@ -317,10 +321,6 @@ func (e *Engine) pauseBotForBudget(
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxPausedBudget)
 		}
 	} else {
-		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
-		for i := range preDrained {
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxDone)
-		}
 		var originReq *model.BashApprovalRequester
 		if turnEv.requester.botID != "" {
 			originReq = &model.BashApprovalRequester{
@@ -358,6 +358,11 @@ func (e *Engine) pauseBotForBudget(
 			Status:    model.MailboxPausedBudget,
 			CreatedAt: now,
 		})
+		// Only now, so that an archive at any moment finds something to drop.
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+		for i := range preDrained {
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxDone)
+		}
 	}
 
 	// Ensure no pending bash approval card stays open forever while paused.

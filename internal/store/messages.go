@@ -77,7 +77,11 @@ func scanMessageWithDEK(sc rowScanner, m *model.Message, dek []byte, podID strin
 }
 
 func (s *SQLiteStore) queryMessages(ctx context.Context, dek []byte, podID, query string, args ...any) ([]model.Message, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return queryMessagesFrom(ctx, s.db, dek, podID, query, args...)
+}
+
+func queryMessagesFrom(ctx context.Context, exe dbExecer, dek []byte, podID, query string, args ...any) ([]model.Message, error) {
+	rows, err := exe.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +134,46 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		return model.Message{}, err
 	}
 	defer vault.ZeroBytes(dek)
+	if len(msg.EndsEvents) == 0 && msg.OfEvent == "" {
+		return insertMessage(ctx, s.db, msg, encFlag, dek)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Message{}, err
+	}
+	defer tx.Rollback()
+	saved, err := storeWithEvents(ctx, tx, msg, encFlag, dek)
+	if err != nil {
+		return model.Message{}, err
+	}
+	return saved, tx.Commit()
+}
 
+// storeWithEvents stores msg in tx and does what its EndsEvents and OfEvent say.
+func storeWithEvents(ctx context.Context, tx *sql.Tx, msg model.Message, encFlag bool, dek []byte) (model.Message, error) {
+	saved, err := insertMessage(ctx, tx, msg, encFlag, dek)
+	if err != nil {
+		return model.Message{}, err
+	}
+	for _, id := range msg.EndsEvents {
+		if _, err := tx.ExecContext(ctx, `UPDATE mailbox_events SET status = ? WHERE id = ? AND status = ?`,
+			model.MailboxDone, id, model.MailboxProcessing); err != nil {
+			return model.Message{}, err
+		}
+	}
+	if msg.OfEvent != "" {
+		if err := markEventAppended(ctx, tx, msg.OfEvent, saved.Seq, encFlag, dek); err != nil {
+			return model.Message{}, err
+		}
+	}
+	return saved, nil
+}
+
+// insertMessage stores msg, sealed with dek if encFlag is set, and returns it with
+// its seq. It refuses with model.ErrBotArchived what comes from a turn whose event was
+// dropped (model.WithTurnEvent).
+func insertMessage(ctx context.Context, exe dbExecer, msg model.Message, encFlag bool, dek []byte) (model.Message, error) {
+	var err error
 	content := msg.Content
 	reasoning := msg.ReasoningContent
 	toolCallsJSON := marshalToolCalls(msg.ToolCalls)
@@ -158,21 +201,27 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		}
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	res, err := exe.ExecContext(ctx,
 		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, tool_error_resolved, tool_error_resolution, blob_id, origin, token_estimate, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT `+turnIsDroppedSQL,
 		msg.BotID, msg.PodID, msg.Role, msg.EventType, msg.Sender, nullableString(msg.SenderPodID),
 		msg.ChainID, msg.HopCount, content, reasoning, toolCallsJSON,
-		msg.ToolCallID, resolvedInt, resolution, msg.BlobID, msg.Origin, msg.TokenEstimate, toNanos(msg.CreatedAt),
+		msg.ToolCallID, resolvedInt, resolution, msg.BlobID, msg.Origin, msg.TokenEstimate, toNanos(msg.CreatedAt), model.TurnEvent(ctx),
 	)
 	if err != nil {
 		return model.Message{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return model.Message{}, err
+	} else if n == 0 {
+		return model.Message{}, model.ErrBotArchived
 	}
 	seq, err := res.LastInsertId()
 	if err != nil {
 		return model.Message{}, err
 	}
 	msg.Seq = seq
+	msg.EndsEvents, msg.OfEvent = nil, ""
 	return msg, nil
 }
 

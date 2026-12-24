@@ -625,7 +625,7 @@ func (e *Engine) enqueueApprovalRefusalWake(ctx context.Context, pod model.Pod, 
 		Status:    model.MailboxPending,
 		CreatedAt: now,
 	})
-	if err == nil {
+	if e.noteIfDropped(pod, bot, err) == nil {
 		e.wake(bot.ID)
 	}
 }
@@ -692,7 +692,11 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 
 		apr, cerr := aprStore.ClaimApprovedBashApprovalForRun(ctx, p.ApprovalID, bot.ID)
 		if cerr != nil {
-			// Already executed, cancelled, or hash mismatch: never re-run.
+			// Already executed, cancelled, or hash mismatch: never re-run. One
+			// that ran in a turn that was cut short still gets its answer.
+			if got, gerr := aprStore.GetBashApproval(ctx, p.ApprovalID); gerr == nil && got.Status == model.BashApprovalStatusExecuted {
+				executedOrOther = true
+			}
 			continue
 		}
 

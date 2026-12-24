@@ -111,6 +111,8 @@ type Engine struct {
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
+	// ending has the bots among them that EndBot holds.
+	ending map[string]bool
 	// compactCancels: botID -> cancel func for the turn's post-turn compaction,
 	// which StopBot leaves alone.
 	compactCancels map[string]context.CancelFunc
@@ -198,6 +200,7 @@ func NewEngine(deps Deps) *Engine {
 		running:               make(map[string]bool),
 		cancels:               make(map[string]context.CancelFunc),
 		holds:                 make(map[string]int),
+		ending:                make(map[string]bool),
 		compactCancels:        make(map[string]context.CancelFunc),
 		baseCtx:               context.Background(),
 		live:                  make(map[string]*liveBotEntry),
@@ -285,6 +288,10 @@ func (e *Engine) promoteAdmittingToPending(mbID string) error {
 		if err == nil {
 			e.clearAdmittingPromotable(mbID)
 			return nil
+		}
+		if errors.Is(err, model.ErrBotArchived) {
+			e.clearAdmittingPromotable(mbID)
+			return err
 		}
 		if attempt == 1 {
 			return err
@@ -466,6 +473,9 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 				enabled = false
 			} else {
 				nextRun = sched.Next(now)
+				if nextRun.IsZero() { // it never comes, like February 30th
+					enabled = false
+				}
 			}
 		default: // "once": fire exactly once, then disable.
 			enabled = false
@@ -727,7 +737,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 			if e.isAdmittingPromotable(enqueued.ID) {
 				if targetStatus == model.MailboxPausedBudget {
 					if err := e.deps.Store.UpdateMailboxStatus(ctx, enqueued.ID, model.MailboxPausedBudget); err != nil {
-						return model.Message{}, model.MailboxEvent{}, err
+						return model.Message{}, model.MailboxEvent{}, e.noteIfDropped(pod, bot, err)
 					}
 					e.clearAdmittingPromotable(enqueued.ID)
 					enqueued.Status = model.MailboxPausedBudget
@@ -735,7 +745,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 					return model.Message{}, enqueued, nil
 				}
 				if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
-					return model.Message{}, model.MailboxEvent{}, err
+					return model.Message{}, model.MailboxEvent{}, e.noteIfDropped(pod, bot, err)
 				}
 				enqueued.Status = model.MailboxPending
 				enqueued.Deduplicated = false
@@ -772,14 +782,14 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 		if targetStatus == model.MailboxPausedBudget {
 			if err := e.deps.Store.UpdateMailboxStatus(ctx, enqueued.ID, model.MailboxPausedBudget); err != nil {
-				return saved, model.MailboxEvent{}, err
+				return saved, model.MailboxEvent{}, e.noteIfDropped(pod, bot, err)
 			}
 			e.clearAdmittingPromotable(enqueued.ID)
 			enqueued.Status = model.MailboxPausedBudget
 			return saved, enqueued, nil
 		}
 		if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
-			return saved, model.MailboxEvent{}, err
+			return saved, model.MailboxEvent{}, e.noteIfDropped(pod, bot, err)
 		}
 		enqueued.Status = model.MailboxPending
 		e.wake(bot.ID)
@@ -821,12 +831,27 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	}
 	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
 	if err != nil {
-		return saved, model.MailboxEvent{}, err
+		return saved, model.MailboxEvent{}, e.noteIfDropped(pod, bot, err)
 	}
 	if targetStatus != model.MailboxPausedBudget {
 		e.wake(bot.ID)
 	}
 	return saved, enqueued, nil
+}
+
+// noteIfDropped returns err. If the bot was archived after an event's message was
+// stored and before the event was queued, it also puts the note about that in the
+// log: the archive itself did not count this event.
+func (e *Engine) noteIfDropped(pod model.Pod, bot model.Bot, err error) error {
+	if !errors.Is(err, model.ErrBotArchived) {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
+	defer cancel()
+	if saved, aerr := e.deps.Store.AppendMessage(ctx, model.ArchiveDropNote(bot.ID, pod.ID, pod.Slug, 1, time.Now().UTC())); aerr == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+	return err
 }
 
 // pauseHop enqueues a paused_hop_limit mailbox event without appending the
@@ -836,6 +861,18 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 	if targetBot.IsTask() && targetBot.TaskStatus == model.TaskStatusClosed {
 		return fmt.Errorf("task %q is closed", targetBot.ID)
 	}
+	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, e.newEvent(targetPod, targetBot, spec, nextHop, model.MailboxPausedHopLimit))
+	if err != nil {
+		return err
+	}
+	if !enqueued.Deduplicated {
+		e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
+	}
+	return nil
+}
+
+// newEvent returns a mailbox event whose message is not in the log yet.
+func (e *Engine) newEvent(targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int, status string) model.MailboxEvent {
 	now := time.Now().UTC()
 	content := spec.content
 	if spec.eventType != model.EventTaskEvent {
@@ -852,7 +889,8 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		Privileged:      spec.privileged,
 		AlreadyAppended: false,
 	})
-	mb := model.MailboxEvent{
+	return model.MailboxEvent{
+		ID:          uuid.NewString(),
 		BotID:       targetBot.ID,
 		PodID:       targetPod.ID,
 		SenderPodID: spec.senderPodID,
@@ -861,17 +899,9 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		Payload:     payload,
 		ChainID:     spec.chainID,
 		HopCount:    nextHop,
-		Status:      model.MailboxPausedHopLimit,
+		Status:      status,
 		CreatedAt:   now,
 	}
-	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
-	if err != nil {
-		return err
-	}
-	if !enqueued.Deduplicated {
-		e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
-	}
-	return nil
 }
 
 func (e *Engine) isPodLocked(pod model.Pod) bool {
@@ -1578,7 +1608,14 @@ func (e *Engine) recordLog(level, source string, pod model.Pod, bot model.Bot, m
 }
 
 func (e *Engine) appendErrorNotice(ctx context.Context, pod model.Pod, bot model.Bot, chainID string, hop int, text string) {
-	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+	saved, err := e.deps.Store.AppendMessage(ctx, errorNotice(pod, bot, chainID, hop, text))
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+}
+
+func errorNotice(pod model.Pod, bot model.Bot, chainID string, hop int, text string) model.Message {
+	return model.Message{
 		BotID:     bot.ID,
 		PodID:     pod.ID,
 		Role:      "system",
@@ -1588,9 +1625,6 @@ func (e *Engine) appendErrorNotice(ctx context.Context, pod model.Pod, bot model
 		HopCount:  hop,
 		Content:   text,
 		CreatedAt: time.Now().UTC(),
-	})
-	if err == nil {
-		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 	}
 }
 

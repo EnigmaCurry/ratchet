@@ -2163,6 +2163,9 @@ func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, erro
 			sc.Kind = "cron"
 			sc.Spec = cronExpr
 			sc.NextRunAt = sched.Next(now)
+			if sc.NextRunAt.IsZero() {
+				return "", fmt.Errorf("invalid cron_expr: no date ever matches it")
+			}
 		} else {
 			delay := intArg(args, "delay_seconds", 0)
 			if delay <= 0 {

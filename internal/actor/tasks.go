@@ -399,17 +399,21 @@ func (e *Engine) appendTaskEvent(ctx context.Context, pod model.Pod, bot model.B
 	if err != nil {
 		return
 	}
-	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+	saved, err := e.deps.Store.AppendMessage(ctx, taskEventMessage(pod, bot, payload.TaskID, string(raw)))
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+}
+
+func taskEventMessage(pod model.Pod, bot model.Bot, taskID, payload string) model.Message {
+	return model.Message{
 		BotID:     bot.ID,
 		PodID:     pod.ID,
 		Role:      "user",
 		EventType: model.EventTaskEvent,
-		Sender:    "task:" + payload.TaskID,
-		Content:   string(raw),
+		Sender:    "task:" + taskID,
+		Content:   payload,
 		CreatedAt: time.Now().UTC(),
-	})
-	if err == nil {
-		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 	}
 }
 
@@ -631,7 +635,7 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	// Cancel the task's in-flight LLM turn (only a user Close cancels it), start
 	// no other until the task is closed, and end its monitors: they would keep
 	// their slots in the Pod.
-	defer e.holdBot(taskID)()
+	defer e.holdBot(taskID, false)()
 	e.abortBotMonitors([]string{taskID})
 
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
@@ -1085,7 +1089,22 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		return "", err
 	}
 
-	cancelled, _ := e.deps.Store.CancelSchedulesByBot(tc.ctx, tc.bot.ID)
+	// From here on a cut of the turn changes nothing: the task is closed and its parent
+	// told, in one transaction, unless the archive that cut the turn came first.
+	if err := tc.ctx.Err(); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(tc.ctx), model.StoreWriteTimeout)
+	defer cancel()
+
+	var cancelled []model.Schedule // by CompleteTask
+	if scs, err := e.deps.Store.ListSchedulesByBot(ctx, tc.bot.ID); err == nil {
+		for _, sc := range scs {
+			if sc.Enabled {
+				cancelled = append(cancelled, sc)
+			}
+		}
+	}
 	var procIDs []string
 	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
 		procIDs = r.ReassignBotJobs(tc.pod.ID, tc.bot.ID, parent.ID)
@@ -1098,18 +1117,11 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if facts != "" {
 		result += "\n\n" + facts
 	}
-	closed, err := e.deps.Store.CloseTask(tc.ctx, tc.bot.ID, result)
-	if err != nil {
-		return "", err
-	}
-	// A closed task takes no notices; its monitors would only keep their slots.
-	e.abortBotMonitors([]string{tc.bot.ID})
-
 	payload := model.TaskEventPayload{
 		Action:          model.TaskActionCompleted,
 		TaskID:          tc.bot.ID,
 		TaskTitle:       displayTaskTitle(tc.bot),
-		TaskMode:        closed.EffectiveTaskMode(),
+		TaskMode:        fresh.EffectiveTaskMode(),
 		Summary:         summary,
 		Output:          output,
 		Facts:           facts,
@@ -1118,7 +1130,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	}
 	wakeChainID := ""
 	if fresh.TaskRequesterBotID != "" {
-		if reqName := e.resolveRequesterName(tc.ctx, tc.pod, parent, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID, fresh.TaskRequesterChainID); reqName != "" {
+		if reqName := e.resolveRequesterName(ctx, tc.pod, parent, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID, fresh.TaskRequesterChainID); reqName != "" {
 			payload.RequesterBotID = fresh.TaskRequesterBotID
 			payload.RequesterName = reqName
 			payload.RequesterTaskID = fresh.TaskRequesterTaskID
@@ -1127,11 +1139,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 			payload.RequesterUnreachable = true
 		}
 	}
-	// Persist the completion task_event on the task's own thread (Slice 5's
-	// bottom summary card reads it here).
-	e.appendTaskEvent(tc.ctx, tc.pod, tc.bot, payload)
-
-	// Wake the parent by delivering the SAME task_event carrying hop+1 forward.
+	// Wake the parent with the SAME task_event carrying hop+1 forward.
 	// When this task was started on behalf of a reachable peer bot, preserve
 	// the peer's original chain so cross-pod replyAllowed and task_chains
 	// routing hold when the parent relays the outcome back. Otherwise use a
@@ -1144,7 +1152,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	wakeSpec := deliverSpec{
 		eventType:     model.EventTaskEvent,
 		content:       string(raw),
-		sender:        e.WorkspaceBotName(tc.ctx, tc.bot),
+		sender:        e.WorkspaceBotName(ctx, tc.bot),
 		senderPodID:   tc.pod.ID,
 		senderPodSlug: tc.pod.Slug,
 		authority:     "delegated_user",
@@ -1152,27 +1160,65 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		chainID:       wakeChainID,
 		task:          tc.bot.ID,
 	}
-	hopPaused := false
-	if nextHop <= e.maxHops() {
-		_, _, _ = e.deliver(tc.ctx, tc.pod, parent, wakeSpec)
-	} else {
-		hopPaused = true
+	hopPaused := nextHop > e.maxHops()
+	status := model.MailboxPending
+	if hopPaused {
+		status = model.MailboxPausedHopLimit
+	} else if _, paused := e.isBotBudgetPaused(ctx, parent.ID); paused {
+		status = model.MailboxPausedBudget
+	}
+	wake := e.newEvent(tc.pod, parent, wakeSpec, nextHop, status)
+
+	answer := fmt.Sprintf("Task completed. Result: %s", summary)
+	if hopPaused {
+		answer = fmt.Sprintf("Task completed (MAX_BOT_HOPS (%d) reached: parent wakeup paused and awaits operator resume in the UI). Result: %s", e.maxHops(), summary)
+	}
+	// The completion task_event on the task's own thread (Slice 5's bottom summary
+	// card reads it here), the answer to this tool call, and the parent's message.
+	msgs := []model.Message{taskEventMessage(tc.pod, tc.bot, tc.bot.ID, string(raw))}
+	msgs[0].EndsEvents = tc.turnEvents
+	if tc.toolCallID != "" {
+		msgs = append(msgs, model.Message{
+			BotID: tc.bot.ID, PodID: tc.pod.ID, Role: "tool", EventType: model.EventToolResult,
+			ChainID: tc.chainID, HopCount: tc.hop, Content: answer, ToolCallID: tc.toolCallID, CreatedAt: time.Now().UTC(),
+		})
+	}
+	if hopPaused {
 		notice := fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed: automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID)
 		if payload.RequesterName != "" {
 			notice = fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed (requested by %s): automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID, payload.RequesterName)
 		}
-		e.appendErrorNotice(tc.ctx, tc.pod, parent, wakeChainID, nextHop, notice)
-		_ = e.pauseHop(tc.ctx, tc.pod, parent, wakeSpec, nextHop)
+		msgs = append(msgs, errorNotice(tc.pod, parent, wakeChainID, nextHop, notice))
+	} else {
+		msgs = append(msgs, eventMessage(&wake))
+	}
+	saved, err := e.deps.Store.CompleteTask(ctx, model.TaskCompletion{TaskID: tc.bot.ID, Result: result, Messages: msgs, Event: wake})
+	if err != nil {
+		return "", err
+	}
+	// A closed task takes no notices; its monitors would only keep their slots.
+	e.abortBotMonitors([]string{tc.bot.ID})
+	for _, m := range saved {
+		if m.Role == "tool" {
+			tc.savedResult = m // runTurn publishes it
+			continue
+		}
+		e.publish(model.SSEEvent{Type: "message_created", PodID: tc.pod.ID, BotID: m.BotID, Payload: m})
+	}
+	switch status {
+	case model.MailboxPausedHopLimit:
+		e.setState(ctx, tc.pod.ID, parent.ID, model.BotStatePausedHops, "")
+	case model.MailboxPending:
+		e.wake(parent.ID)
 	}
 
 	// Notify live UI clients that the task transitioned to closed.
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: closed.ID, Payload: closed})
+	if closed, err := e.deps.Store.GetBot(ctx, tc.bot.ID); err == nil {
+		e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: closed.ID, Payload: closed})
+	}
 
 	// Terminal: stop any further tool calls this turn. The turn's own context is
 	// deliberately NOT cancelled — only a user Close cancels an active turn.
 	tc.completeTask = true
-	if hopPaused {
-		return fmt.Sprintf("Task completed (MAX_BOT_HOPS (%d) reached: parent wakeup paused and awaits operator resume in the UI). Result: %s", e.maxHops(), summary), nil
-	}
-	return fmt.Sprintf("Task completed. Result: %s", summary), nil
+	return answer, nil
 }

@@ -409,7 +409,78 @@ const (
 	MailboxPausedBudget   = "paused_budget"
 	MailboxDone           = "done"
 	MailboxFailed         = "failed"
+	// MailboxDropped is final: the bot was archived before the event was dealt with.
+	MailboxDropped = "dropped"
 )
+
+// ArchivedToolResultContent answers a tool call that was cut off because its bot was
+// being archived: a call without an answer would make the next prompt invalid.
+const ArchivedToolResultContent = "error: tool call interrupted because the bot was being archived; it may not have completed, and it was NOT run again."
+
+type turnEventKey struct{}
+
+// WithTurnEvent marks ctx as belonging to the turn that eventID started. Once that
+// event is dropped, because the bot was archived, the store refuses with
+// ErrBotArchived what the turn still wants to put in a log or a queue: checked in the
+// write itself, so nothing of the turn comes after the note about the drop.
+func WithTurnEvent(ctx context.Context, eventID string) context.Context {
+	return context.WithValue(ctx, turnEventKey{}, eventID)
+}
+
+// TurnEvent returns the event ID of WithTurnEvent, or "".
+func TurnEvent(ctx context.Context) string {
+	id, _ := ctx.Value(turnEventKey{}).(string)
+	return id
+}
+
+// ArchiveDropNote is the note in a bot's log that n events were dropped because
+// the bot was archived. It has the role "user", like the notice after a restart, so
+// that the bot too knows not to answer the messages above it after unarchiving.
+func ArchiveDropNote(botID, podID, podSlug string, n int, at time.Time) Message {
+	events := "1 waiting event was"
+	if n != 1 {
+		events = fmt.Sprintf("%d waiting events were", n)
+	}
+	return archiveNote(botID, podID, podSlug, "Archived: "+events+" dropped and will not be answered.", at)
+}
+
+// MissedSchedulesNote is the note in a bot's log that schedules came due while the
+// bot was archived and do not run: timers one-shot ones, which are over, and
+// repeating ones, which go on with their next time.
+func MissedSchedulesNote(botID, podID, podSlug string, timers, repeating int, at time.Time) Message {
+	count := func(n int, what string) string {
+		if n != 1 {
+			what += "s"
+		}
+		return fmt.Sprintf("%d %s", n, what)
+	}
+	var missed []string
+	if timers > 0 {
+		missed = append(missed, count(timers, "timer"))
+	}
+	if repeating > 0 {
+		missed = append(missed, count(repeating, "repeating schedule"))
+	}
+	verb := "were"
+	if timers+repeating == 1 {
+		verb = "was"
+	}
+	return archiveNote(botID, podID, podSlug,
+		"Unarchived: "+strings.Join(missed, " and ")+" that came due while archived "+verb+" skipped.", at)
+}
+
+func archiveNote(botID, podID, podSlug, text string, at time.Time) Message {
+	return Message{
+		BotID:     botID,
+		PodID:     podID,
+		Role:      "user",
+		EventType: EventSystemNotice,
+		Sender:    "ratchet",
+		Content: fmt.Sprintf(`<event type="system_notice" pod=%q from="ratchet" time=%q>%s</event>`,
+			podSlug, at.UTC().Format(time.RFC3339), text),
+		CreatedAt: at,
+	}
+}
 
 // Pod represents an isolated workspace, container, network, and bot namespace.
 type Pod struct {
@@ -560,6 +631,11 @@ type Bot struct {
 	TaskFallbackNoticedKey string           `json:"-"`                                 // dedup key ("<model_id>:<cause>") for task model fallback notice
 	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
+
+	// ArchiveNotes is set only on what UpdateBot returns: what it put in the logs of
+	// the bot and its tasks. These are the notes about events dropped at archive and
+	// schedules missed until unarchive, and the answers to tool calls it cut off.
+	ArchiveNotes []Message `json:"-"`
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
@@ -690,6 +766,23 @@ type Message struct {
 	Origin              string     `json:"origin,omitempty"` // where a user message was typed: "" (Ratchet) or MessageOriginMatrix
 	TokenEstimate       int        `json:"token_estimate"`
 	CreatedAt           time.Time  `json:"created_at"`
+
+	// EndsEvents are IDs of mailbox events that AppendMessage marks as done together
+	// with storing the message, if they are still being processed.
+	EndsEvents []string `json:"-"`
+	// OfEvent is the ID of a mailbox event whose payload AppendMessage marks as
+	// already_appended, with the seq, together with storing the message.
+	OfEvent string `json:"-"`
+}
+
+// TaskCompletion is a task that ends by itself, and the report to its parent.
+type TaskCompletion struct {
+	TaskID string
+	Result string
+	// Messages go into the logs of the task and of its parent, in this order.
+	Messages []Message
+	// Event tells the parent.
+	Event MailboxEvent
 }
 
 // MessageOriginMatrix marks a user message that arrived through the Matrix
@@ -1662,6 +1755,9 @@ type Store interface {
 	// whether the title changed to a different non-empty value.
 	PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (updated Bot, titleChanged bool, err error)
 	CloseTask(ctx context.Context, taskID, result string) (Bot, error)
+	// CompleteTask closes an open task, cancels its schedules and stores the report
+	// to its parent, all or nothing. It returns the stored messages.
+	CompleteTask(ctx context.Context, c TaskCompletion) ([]Message, error)
 	MarkTaskReportedToParent(ctx context.Context, taskID string) error
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)
 	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)

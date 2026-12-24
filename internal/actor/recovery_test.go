@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 )
 
 type realRecoveryHarness struct {
+	dbPath    string
 	st        *store.SQLiteStore
 	vt        *vault.Vault
 	sandbox   *fakeSandbox
@@ -44,6 +46,7 @@ func newRealRecoveryHarness(t *testing.T) *realRecoveryHarness {
 	logs := NewLogBuffer(100, hub)
 
 	return &realRecoveryHarness{
+		dbPath:    dbPath,
 		st:        st,
 		vt:        vt,
 		sandbox:   sb,
@@ -51,6 +54,19 @@ func newRealRecoveryHarness(t *testing.T) *realRecoveryHarness {
 		compactor: comp,
 		hub:       hub,
 		logs:      logs,
+	}
+}
+
+// exec changes the database behind the store's back.
+func (h *realRecoveryHarness) exec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -582,11 +598,10 @@ func TestRecoveryOpenTaskRecoversWhileClosedTaskAndArchivedBotSkip(t *testing.T)
 
 	// 1. Archived bot with stranded processing row + dangling tool call.
 	archivedBot, err := h.st.CreateBot(ctx, model.Bot{
-		ID:       "bot-archived",
-		PodID:    pod.ID,
-		Name:     "oldbot",
-		Model:    "archived-model",
-		Archived: true,
+		ID:    "bot-archived",
+		PodID: pod.ID,
+		Name:  "oldbot",
+		Model: "archived-model",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -649,6 +664,7 @@ func TestRecoveryOpenTaskRecoversWhileClosedTaskAndArchivedBotSkip(t *testing.T)
 	}
 
 	seedDanglingTurn(archivedBot, "mb-arch", "tc_arch")
+	h.exec(t, `UPDATE bots SET archived = 1 WHERE id = ?`, archivedBot.ID) // as an older version left it: UpdateBot drops the event
 	seedDanglingTurn(closedTask, "mb-closed-task", "tc_closed_task")
 	seedDanglingTurn(openTask, "mb-open-task", "tc_open_task")
 
