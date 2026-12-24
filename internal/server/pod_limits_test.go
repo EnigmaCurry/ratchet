@@ -123,6 +123,9 @@ func TestPodCarriesTheCapsOfItsQuota(t *testing.T) {
 		caps("put", b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One","cpu_limit":0,"memory_limit_mb":0}`, http.StatusOK), cpus, memMB)
 	}
 	all(nil, nil)
+	sent := `"cpu_limit":0,"memory_limit_mb":0,"quota_cpu_cap":7,"quota_memory_cap_mb":7}`
+	caps("sent by the client", b.do("owner", http.MethodPost, "/api/pods", `{"slug":"new",`+sent, http.StatusCreated), nil, nil)
+	caps("sent by the client", b.do("owner", http.MethodPut, "/api/pods/p1", `{"display_name":"One",`+sent, http.StatusOK), nil, nil)
 	b.sb.quotaCPUs, b.sb.quotaMemMB = 1.5, 768
 	all(1.5, 768.0)
 }

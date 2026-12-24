@@ -1363,6 +1363,7 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		return
 	}
 	req := body.Pod
+	req.QuotaCPUCap, req.QuotaMemoryCapMB = 0, 0 // the server's to say
 	if req.Privileged && !u.IsAdmin() {
 		writeError(w, http.StatusForbidden, "only admins may create privileged Pods")
 		return
