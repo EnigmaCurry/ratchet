@@ -101,13 +101,20 @@ type failingClearStore struct {
 	*store.SQLiteStore
 	fail     atomic.Bool
 	failEdit atomic.Bool // EditPod does
+	failLate atomic.Bool // EditPod does, when it has called edit
 }
 
 func (s *failingClearStore) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
 	if s.failEdit.Load() {
 		return before, after, errors.New("disk is full")
 	}
-	return s.SQLiteStore.EditPod(ctx, id, edit)
+	return s.SQLiteStore.EditPod(ctx, id, func(cur model.Pod) (model.PodChange, error) {
+		change, err := edit(cur)
+		if s.failLate.Load() {
+			err = errors.Join(err, errors.New("disk is full"))
+		}
+		return change, err
+	})
 }
 
 func (s *failingClearStore) ClearPodBootFiles(ctx context.Context, podID string) error {

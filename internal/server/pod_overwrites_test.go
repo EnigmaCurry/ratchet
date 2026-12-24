@@ -735,6 +735,50 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 	}
 }
 
+// TestRefusedFirewallIsForgotten: one that the store did not save is not waited for. One that
+// was stored before it, and fails, still goes back.
+func TestRefusedFirewallIsForgotten(t *testing.T) {
+	for path, body := range firewallPaths {
+		for _, mode := range []string{"offline", "standard"} { // the stored one, and another
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			sb := &firewallHook{bootFakeSandbox: b.sb}
+			b.serveWith(b.fst, sb)
+			sb.hook = func(context.Context, model.Pod) error {
+				b.fst.failLate.Store(true)
+				b.do("owner", "PUT", path, fmt.Sprintf(body, mode), 500)
+				b.fst.failLate.Store(false)
+				return errors.New("no engine")
+			}
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, 500)
+			b.firewallIs(path+" "+mode, "strict")
+			if n := b.srv.OpenFirewallWrites(); n != 0 {
+				t.Errorf("%s %s: %d open", path, mode, n)
+			}
+		}
+	}
+}
+
+// limitsNotApplied is a sandbox whose engine does not take the limits that it stored.
+type limitsNotApplied struct{ *bootFakeSandbox }
+
+func (f *limitsNotApplied) ChangePodLimits(ctx context.Context, pod model.Pod, save func(context.Context) (model.Pod, error)) (model.Pod, error) {
+	pod, err := save(ctx)
+	return pod, errors.Join(err, model.ErrLimitsNotApplied)
+}
+
+// TestStoredFirewallIsNotWaitedFor: a policy that is stored and stays is no open one, also if
+// its request ends before it is applied.
+func TestStoredFirewallIsNotWaitedFor(t *testing.T) {
+	b := newBootAPI(t)
+	b.serveWith(b.fst, &limitsNotApplied{b.sb})
+	b.do("owner", "PUT", "/api/pods/p1", `{"cpu_limit":2,"egress_policy":{"mode":"offline"}}`, 500)
+	b.firewallIs("limits not applied", "offline")
+	if n := b.srv.OpenFirewallWrites(); n != 0 {
+		t.Errorf("%d open", n)
+	}
+}
+
 // TestFailedFirewallNamesWhatWasSaved: the answer says that the other settings are saved, if
 // the request had any, and what became of the policy. The sandbox is told when it went back.
 func TestFailedFirewallNamesWhatWasSaved(t *testing.T) {
