@@ -89,20 +89,26 @@ func (e *Engine) recoverStrandedForClaimedBot(ctx context.Context, botID string)
 	e.recoverMu.Lock()
 	defer e.recoverMu.Unlock()
 
-	events, err := e.deps.Store.ListProcessingMailboxEventsByPod(ctx, bot.PodID)
-	if err != nil {
-		return
+	if botEvs := e.processingEventsOf(ctx, botID, bot.PodID); len(botEvs) > 0 {
+		_, _ = e.recoverClaimedBotLocked(ctx, botID, botEvs)
 	}
-	var botEvs []model.MailboxEvent
+}
+
+// processingEventsOf returns botID's events in status "processing". Only while
+// e.running[botID] is held do they belong to an interrupted turn: otherwise a live one
+// may be working on them.
+func (e *Engine) processingEventsOf(ctx context.Context, botID, podID string) []model.MailboxEvent {
+	events, err := e.deps.Store.ListProcessingMailboxEventsByPod(ctx, podID)
+	if err != nil {
+		return nil
+	}
+	var out []model.MailboxEvent
 	for _, ev := range events {
 		if ev.BotID == botID {
-			botEvs = append(botEvs, ev)
+			out = append(out, ev)
 		}
 	}
-	if len(botEvs) == 0 {
-		return
-	}
-	_, _ = e.recoverClaimedBotLocked(ctx, botID, botEvs)
+	return out
 }
 
 func hasBotEvent(events []model.MailboxEvent, botID string) bool {
@@ -163,6 +169,13 @@ func (e *Engine) recoverOneBotLocked(ctx context.Context, botID string, evs []mo
 			}
 		}
 	}()
+
+	// evs was read before the claim: a live turn that was working on them may have ended
+	// in between, and is not to be recovered. What came in since the claim was not woken for.
+	if evs = e.processingEventsOf(ctx, botID, evs[0].PodID); len(evs) == 0 {
+		wakeIfPendingOnRelease = true
+		return
+	}
 
 	shouldWake, allowPendingWake := e.recoverClaimedBotLocked(ctx, botID, evs)
 	wakeIfPendingOnRelease = allowPendingWake

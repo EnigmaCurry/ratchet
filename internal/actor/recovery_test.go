@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1182,6 +1184,91 @@ func TestRecoveryConcurrentUnlockAndSendUserMessageRace(t *testing.T) {
 			t.Fatalf("iter %d: expected 0 processing rows remaining, got %+v", iter, procLeft)
 		}
 		cancel()
+	}
+}
+
+// processingListStore calls onList between the reading and the return of each list of
+// the events being processed.
+type processingListStore struct {
+	*store.SQLiteStore
+	onList func(call int)
+	calls  atomic.Int32
+}
+
+func (s *processingListStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
+	evs, err := s.SQLiteStore.ListProcessingMailboxEventsByPod(ctx, podID)
+	s.onList(int(s.calls.Add(1)))
+	return evs, err
+}
+
+// A Pod is unlocked a second time while a turn runs, and the turn ends after recovery
+// listed its event and before it claimed the bot: there is nothing to recover. A message
+// that comes in while recovery has the bot is answered all the same.
+func TestRecoveryLeavesTurnThatEndedMeanwhile(t *testing.T) {
+	h := newRealRecoveryHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	pod, err := h.st.CreatePod(ctx, model.Pod{ID: "pod-live", Slug: "live"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{ID: "bot-live", PodID: pod.ID, Name: "b", Model: "live-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.llm.byModel["live-model"] = []model.ChatResponse{{Content: "reply 1"}, {Content: "reply 2"}}
+	inTurn, finish := make(chan struct{}), make(chan struct{})
+	h.llm.onCall = func(call int, _ model.ChatRequest) {
+		if call == 1 {
+			close(inTurn)
+			<-finish
+		}
+	}
+
+	eng := h.newEngine()
+	st := &processingListStore{SQLiteStore: h.st, onList: func(int) {}}
+	eng.deps.Store = st
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); eng.Wait() }()
+	idle := func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !eng.running[bot.ID]
+	}
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "first message"); err != nil {
+		t.Fatal(err)
+	}
+	<-inTurn
+	st.calls.Store(0)
+	st.onList = func(call int) {
+		switch call {
+		case 1:
+			close(finish)
+			waitFor(t, idle, "the turn to end")
+		case 2:
+			if idle() {
+				t.Error("recovery reads the events again without having claimed the bot")
+			}
+			if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "second message"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	eng.RecoverPodInterruptedTurns(ctx, pod.ID)
+	waitFor(t, func() bool { return idle() && h.llm.requestCount() >= 2 }, "the second message to be answered")
+
+	msgs, err := h.st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range msgs {
+		got = append(got, m.Role+" "+m.EventType)
+	}
+	want := []string{"user user_message", "assistant assistant_reply", "user user_message", "assistant assistant_reply"}
+	if !slices.Equal(got, want) {
+		t.Errorf("messages %q, want %q", got, want)
 	}
 }
 
