@@ -988,3 +988,66 @@ func TestStoredFirewallHolds(t *testing.T) {
 		offline("after that", true)
 	}
 }
+
+// TestUnreadFirewallIsWarnedAbout: while the stored policy was never read, each use of the
+// Pod goes by the caller's and says so in the log, with the Pod's name, also if the request
+// was given up. Once it was read, that one holds.
+func TestUnreadFirewallIsWarnedAbout(t *testing.T) {
+	ctx := context.Background()
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("a")
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	stored, broken := pod, errors.New("the disk is full")
+	stored.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+	logged := captureLog(t)
+	warned := func(what string, want int) {
+		t.Helper()
+		n := 0
+		for line := range strings.Lines(logged()) {
+			if strings.Contains(line, "[WARN]") && strings.Contains(line, `"`+podKey(pod)+`"`) && strings.Contains(line, "can be older than it") && strings.Contains(line, broken.Error()) {
+				n++
+			}
+		}
+		if n != want {
+			t.Errorf("%s: %d warnings, want %d:\n%s", what, n, want, logged())
+		}
+	}
+	mode := func(what string, internal bool) {
+		t.Helper()
+		if n, err := m.docker.InspectNetwork(ctx, PodNetworkName(pod)); err != nil || n.Internal != internal {
+			t.Errorf("%s: network %+v, %v; want internal %v", what, n, err, internal)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		warned("a use", i)
+		mode("a use", false)
+	}
+	if _, _, err := m.ApplyPodFirewall(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	warned("a change", 3)
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, _ = m.ApplyPodFirewall(gone, pod)
+	warned("a change that was given up", 4)
+
+	failure := broken
+	broken = nil
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	mode("read at last", true)
+	broken = failure
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	mode("unreadable again", true)
+	warned("unreadable again", 4)
+	if !strings.Contains(logged(), "the one read last is used") {
+		t.Errorf("not said:\n%s", logged())
+	}
+}

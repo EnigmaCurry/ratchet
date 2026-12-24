@@ -498,8 +498,10 @@ func (m *SandboxManager) withStoredFirewallLocked(ctx context.Context, ps *podSt
 	stored, err := lookup(ctx, pod.ID)
 	if err == nil {
 		ps.firewall = &stored.EgressPolicy
-	} else if ctx.Err() == nil {
-		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read: %v", podKey(pod), err)
+	} else if ps.firewall != nil {
+		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, so the one read last is used: %v", podKey(pod), err)
+	} else {
+		log.Printf("ratchet [WARN] Pod %q: its stored firewall policy could not be read, now or before, so one is used that can be older than it: %v", podKey(pod), err)
 	}
 	if ps.firewall != nil {
 		pod.EgressPolicy = *ps.firewall
