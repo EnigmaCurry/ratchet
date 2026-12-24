@@ -557,6 +557,17 @@ function gitAsks(args, ends) {
   return n === null ? null : n + 1;
 }
 
+// gitCutWordAsks reports whether no subcommand of git that can run begins with cut, the
+// word a wildcard stands in: git reb*, git stash dr*.
+function gitCutWordAsks(args, cut) {
+  if (cut === "" || cut.startsWith("-")) return false;
+  const { at } = globalOptionsAsk(GLOBAL_OPTIONS.git, args, false);
+  const path = args.slice(at);
+  if (at > args.length || path.length > 1 || (path.length && path[0].startsWith("-"))) return false;
+  const known = Object.keys(OPTION_TABLES).filter((k) => k.startsWith(["git", ...path, ""].join(" ")));
+  return (path.length === 0 || known.length > 0) && !known.some((k) => k.startsWith(["git", ...path, cut].join(" ")));
+}
+
 // gitConfigAsks is checkGitConfigShape in Go: it runs with one --get NAME or --list, and
 // the options first.
 function gitConfigAsks(args, ends) {
@@ -639,7 +650,7 @@ function wordsAsk(prog, args, ends) {
 // Nobody reads the words of sed and find here, nor the tests of test and [.
 function alwaysAsks(pattern) {
   const words = (ruleStart(pattern, true) ?? "").split(" ");
-  words.pop(); // what stands directly in front of the first wildcard
+  const cut = words.pop(); // what stands directly in front of the first wildcard
   if (!words.length) return "";
   const prog = usualProgramName(words[0].replace(/^.*\//, ""));
   const args = words.slice(1);
@@ -651,7 +662,7 @@ function alwaysAsks(pattern) {
   }
   const usual = PROGRAM_ALIASES[prog] || prog;
   const n = wordsAsk(usual, args, ruleStart(pattern) === null);
-  if (n === null) return "";
+  if (n === null) return usual === "git" && gitCutWordAsks(args, cut) ? `${[prog, ...args, cut].join(" ")}*` : "";
   const what = [prog, ...args.slice(0, n)].map((w) => w || "''").join(" ");
   if (wordsAsk(usual, args.slice(0, n), true) === null) return `${what} with more words behind it`; // git stash -- runs alone
   return wordsAsk(usual, args, false) === null ? `${what} alone` : what; // python3 a.py runs
