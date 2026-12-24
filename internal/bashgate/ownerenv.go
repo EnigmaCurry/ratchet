@@ -156,7 +156,9 @@ func namesInSSH(value string) []string {
 	for _, q := range quotedPart.FindAllString(value, -1) {
 		q = q[1 : len(q)-1]
 		names = append(names, namesInSSHWords([]string{"", q}, false)...)
-		names = append(names, namesInSSHWords(shellWords(q), false)...) // sh -c 'ssh -F "my cfg"'
+		for _, join := range []bool{true, false} {
+			names = append(names, namesInSSHWords(slices.Concat(shellCommands(q, join)...), false)...) // sh -c 'ssh -F "my cfg"'
+		}
 	}
 	return names
 }
@@ -166,6 +168,15 @@ func namesInSSH(value string) []string {
 func namesInSSHCommand(s string, depth int) []string {
 	words := shellWords(s)
 	names := namesInSSHWords(words, false)
+	if strings.Contains(s, "\\\n") { // the line goes on; read as two lines too, which only finds more
+		split := slices.Concat(shellCommands(s, false)...)
+		names = append(names, namesInSSHWords(split, false)...)
+		for _, w := range split {
+			if !slices.Contains(words, w) {
+				words = append(words, w)
+			}
+		}
+	}
 	for _, w := range words {
 		if depth > 1 && strings.ContainsFunc(w, unicode.IsSpace) {
 			names = append(names, namesInSSHCommand(w, depth-1)...)
@@ -218,10 +229,11 @@ func namesInSSHWords(words []string, flat bool) []string {
 }
 
 // shellWords splits s as a shell does, without expanding anything. An operator ends a word.
-func shellWords(s string) []string { return slices.Concat(shellCommands(s)...) }
+func shellWords(s string) []string { return slices.Concat(shellCommands(s, true)...) }
 
-// shellCommands is the same with the words of each command for themselves.
-func shellCommands(s string) [][]string {
+// shellCommands is the same with the words of each command for themselves. With join a
+// backslash at the end of a line and the end of the line are nothing, as in a shell.
+func shellCommands(s string, join bool) [][]string {
 	var commands [][]string
 	var words []string
 	var word strings.Builder
@@ -236,7 +248,7 @@ func shellCommands(s string) [][]string {
 	}
 	for _, r := range s {
 		switch {
-		case escaped && r == '\n':
+		case escaped && join && r == '\n':
 			escaped = false // the line goes on
 		case escaped:
 			in = true

@@ -59,7 +59,7 @@ func untold(name string) bool {
 // untoldSSHName returns the first word of a command in the shell's language that names a
 // file in such a way, or "". What names no file (-l "$USER", -W %h:%p) does not count.
 func untoldSSHName(command string, depth int) string {
-	for _, words := range shellCommands(command) {
+	for _, words := range shellCommands(command, true) {
 		if name := untoldInWords(words, depth); name != "" {
 			return name
 		}

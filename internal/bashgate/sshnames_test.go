@@ -25,7 +25,7 @@ var untoldSSHValues = []string{
 	"ssh -F conf*", "ssh -i /workspace/k?y", "ssh -F /workspace/[c]fg", "ssh -vFcf*", "ssh -o IdentityFile=k*", "/workspace/s*h -v", "bash -c 'ssh -F {a,b}'", "bash -c 'ssh -F c{1..3}'",
 	// a variable
 	"ssh -F $CONF", `ssh -F "$CONF"`, "ssh -i ${KEY}", "ssh -F $HOMEDIR/cfg", "ssh -F $PWDX/cfg", "ssh -F a$PWD/cfg", "ssh -F $PWD-x/cfg", "ssh -F $HOME/$X", "ssh -F ${HOME:-/a}/cfg", "$WRAP", "$DIR/ssh -v",
-	"ssh $OPTIONS", "ssh -$X", "ssh -v$X", "ssh -o $X", "ssh -o$X", `ssh -o "$K=/a"`, "ssh -o Identity$X=a", "ssh -o UserKnownHostsFile=$H", `ssh -o "UserKnownHostsFile a $H"`, "ssh -F $(cat f)", "ssh -F `cat f`", `ssh -F "$(cat f)"`,
+	"ssh $OPTIONS", "ssh -$X", "ssh -$OPTIONS", "ssh -v$X", "ssh -o $X", "ssh -o$X", `ssh -o "$K=/a"`, "ssh -o Identity$X=a", "ssh -o UserKnownHostsFile=$H", `ssh -o "UserKnownHostsFile a $H"`, "ssh -F $(cat f)", "ssh -F `cat f`", `ssh -F "$(cat f)"`,
 	"exec ssh -F $X", "A=1 ssh -F $X", "SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/s ssh", "sh -c 'ssh -F $1'", `sh -c 'ssh -F "$1" "$@"'`, "ssh -L $D/s:h:22", "ssh -F ~bob/cfg", "ssh -i", "ssh -F a -vo", "ssh 2>>$LOG", "true; ssh -F $X", "true\nssh -F $X", "wrap -x $X", "ssh -F $PWD/a -i $X",
 	`ssh -o ProxyCommand="ssh -F $X h"`, "ssh -o 'ProxyCommand=nc -x $X %h'", `ssh -o "LocalCommand sh $X"`, `ssh -o "KnownHostsCommand=/a/%H"`,
 	// a token
