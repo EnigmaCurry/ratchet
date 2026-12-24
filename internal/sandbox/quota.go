@@ -40,6 +40,10 @@ type runningPodUsage struct {
 	memoryMB      int64
 }
 
+// podContainerLabel has a Pod container's podResourceKey, by which it is known although
+// someone gave it another name.
+const podContainerLabel = "ratchet.pod-container"
+
 // podResourceKey returns the globally unique Docker/Podman resource suffix for
 // a Pod. When OwnerUserID is set alongside an ID, an 8-hex hash of pod.ID is
 // appended so multiple tenants can use the same Pod slug (e.g. "webapp")
@@ -140,9 +144,9 @@ const countTimeout = 30 * time.Second
 
 // CountRunningPods enters the Pods whose containers already run in runningPods,
 // once in the life of the manager. The first start with a quota to check waits for
-// it, and fails if it does; the next one tries again. Containers are matched by the
-// exact names of our Pods, less those labelled for another instance, so one from
-// before the instance label counts too.
+// it, and fails if it does; the next one tries again. Containers are matched by
+// podContainerLabel, or by the exact names of our Pods, so one from before the label
+// counts too, less those labelled for another instance.
 func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
 	m.runningMu.Lock()
 	list, counting := m.podLister, m.counting
@@ -169,13 +173,16 @@ func (m *SandboxManager) CountRunningPods(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	running := map[string]string{} // ids by name
+	running := map[string]string{} // ids by the name they have, or were made with
 	for _, c := range containers {
+		if m.foreignResource(kindPodContainer, c.ID, c.Labels) != nil {
+			continue
+		}
 		for _, name := range c.Names {
-			name = strings.TrimPrefix(name, "/")
-			if m.foreignResource(kindPodContainer, name, c.Labels) == nil {
-				running[name] = c.ID
-			}
+			running[strings.TrimPrefix(name, "/")] = c.ID
+		}
+		if key := c.Labels[podContainerLabel]; key != "" && running["ratchet-pod-"+key] == "" {
+			running["ratchet-pod-"+key] = c.ID // someone renamed it
 		}
 	}
 	m.runningMu.Lock()
@@ -224,7 +231,11 @@ func (m *SandboxManager) adoptLocked(ctx context.Context, ps *podState) {
 	if !ok || ps.containerID != "" {
 		return
 	}
-	if insp, err := m.inspectPodContainer(ctx, u.pod); err == nil {
+	insp, err := m.inspectPodContainer(ctx, u.pod)
+	if errors.Is(err, ErrNotFound) && u.containerID != "" {
+		insp, err = m.docker.InspectContainer(ctx, u.containerID) // someone renamed it
+	}
+	if err == nil {
 		ps.seePod(u.pod)
 		ps.containerID = insp.ID
 		m.recordRunningContainer(ps.pod, insp)

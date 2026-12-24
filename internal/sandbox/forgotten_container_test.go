@@ -330,3 +330,48 @@ func TestFailedDropOfAnUntrackedContainer(t *testing.T) {
 		}
 	}
 }
+
+// TestContainerRenamedBeforeTheCount: someone gave a Pod's container another name while
+// Ratchet did not run. It is found by its label, counts, and is reaped when idle.
+func TestContainerRenamedBeforeTheCount(t *testing.T) {
+	ctx := context.Background()
+	b := newLimitsBench(t)
+	b.quota = UserQuota{MaxRunningPods: 1}
+	b.start(b.a)
+	renameOutside(b.f, b.a, "mine")
+	b.m = b.restartedManager()
+	if err := b.m.EnsurePodResources(ctx, b.b); !errors.Is(err, model.ErrUserQuotaExceeded) {
+		t.Errorf("another start: %v, want ErrUserQuotaExceeded", err)
+	}
+	b.m.reapPass(ctx) // sees it idle
+	idleFor(b.m.getPodState(podKey(b.a)), time.Hour)
+	b.m.reapPass(ctx)
+	if n := podContainers(b.f); n != 0 {
+		t.Errorf("%d containers run after the reaper, want 0", n)
+	}
+	b.start(b.b)
+}
+
+// TestLabelledContainerOfAnotherInstanceIsNotCounted: the label alone makes none ours.
+func TestLabelledContainerOfAnotherInstanceIsNotCounted(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "ours" })
+	pod := testPod("a")
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.containers[PodContainerName(pod)].labels[InstanceLabel] = "theirs"
+	f.mu.Unlock()
+	renameOutside(f, pod, "mine")
+	next, err := NewManager(m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.SetPodLister(func(context.Context) ([]model.Pod, error) { return []model.Pod{pod}, nil })
+	if err := next.CountRunningPods(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(next.runningPods) != 0 {
+		t.Errorf("counted: %v", next.runningPods)
+	}
+}

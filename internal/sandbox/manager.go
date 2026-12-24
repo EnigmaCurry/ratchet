@@ -913,7 +913,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		WorkingDir: workDir,
 		Cmd:        podIdleCmd(),
 		User:       sandboxUserSpec,
-		Labels:     map[string]string{podHardeningLabel: hardening.Label},
+		Labels:     map[string]string{podHardeningLabel: hardening.Label, podContainerLabel: podResourceKey(pod)},
 		HostConfig: HostConfig{
 			Init:        rt.UseInit(),
 			NetworkMode: podNetMode,
