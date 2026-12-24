@@ -247,7 +247,7 @@ func SSHWriteNote(env map[string]string) string {
 		advice := "write the path out and put double quotes around other variables; $HOME, $PWD and ~ can stay"
 		switch {
 		case nameLeavesLink(c.untold):
-			why, advice = fmt.Sprintf("names a file with a .. below /proc or /dev, which can lead anywhere (%s)", shorten(c.untold, 60)), "write the path out without the .."
+			why, advice = fmt.Sprintf("names a file with a .. below /proc or /dev, which can lead anywhere (%s)", shorten(c.untold, 60)), "write out the path that it leads to"
 		case c.runs:
 			why, advice = "runs a command in $(…) or backquotes, and the gate cannot tell what that gives to ssh", "write what it gives into the value"
 		case c.inText:
