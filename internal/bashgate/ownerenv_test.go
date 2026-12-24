@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,6 +53,23 @@ func TestPythonModulesCount(t *testing.T) {
 	}
 }
 
+// TestPythonModules: every module that the python3 of this machine calls its own counts.
+func TestPythonModules(t *testing.T) {
+	out, err := exec.Command("python3", "-I", "-c", "import sys; print(*sys.stdlib_module_names)").Output()
+	if err != nil {
+		t.Skipf("no python3 (3.10 or later): %v", err)
+	}
+	names := strings.Fields(string(out))
+	if len(names) < 200 {
+		t.Fatalf("only %d modules", len(names))
+	}
+	for _, name := range names {
+		if !pythonModules[name] {
+			t.Errorf("%s is missing", name)
+		}
+	}
+}
+
 func TestOwnerSettingValues(t *testing.T) {
 	for _, c := range []struct {
 		name, value, cmd string
@@ -99,6 +117,12 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"PYTHONPATH", "/workspace/src", "echo x > src/json.txt", ActionAllow},
 		{"PYTHONPATH", "/workspace/src", "echo x > src/app/json.py", ActionAllow},
 		{"PYTHONPATH", "/workspace/src", "echo x > src/test/test_a.py", ActionAllow},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_colorize.py", ActionAsk},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_weakrefset.py", ActionAsk},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_py_warnings.py", ActionAsk},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_pyrepl/__init__.py", ActionAsk},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_sysconfigdata__linux_x86_64-linux-gnu.py", ActionAsk},
+		{"PYTHONPATH", "/workspace/src", "echo x > src/_version.py", ActionAllow},
 		{"PYTHONPATH", "/workspace/m.zip", "echo x > m.zip", ActionAsk},
 		{"PYTHONPATH", "src", "echo x > sub/src/json.py", ActionAsk},
 		{"PYTHONPATH", ".", "echo x > sub/json.py", ActionAsk},
