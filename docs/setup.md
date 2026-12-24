@@ -626,6 +626,73 @@ Quadlet units whatever data directory `.env` names; the data is kept.
 
 `just help` lists every recipe.
 
+## Left-over Pod resources
+
+Since 2026-12-14 (commit `6b76ed1`) the container, network and workspace volume
+of a Pod that has an owner are named `ratchet-{pod,net,ws}-<slug>-<hash>`, where
+the hash is the first 8 hex digits of the SHA-256 of the Pod's id. Before, they
+were named `ratchet-{pod,net,ws}-<slug>`. A Pod created before the upgrade got a
+new, empty workspace volume by it if its creator was on record. The old volume
+was kept, but Ratchet does not list, use or delete it, and an old container that
+was running then keeps running, uncounted by any quota. (A Pod without an owner
+still uses the old name: that one is not left over.)
+
+`ratchet doctor` reports these, as `pod-orphans` lines: a running left-over
+container as `WARN`, everything else as `INFO`. It only lists and inspects, and
+never fails for it. With Compose:
+
+```bash
+docker compose -f deploy/docker-compose.yml exec -T ratchet /usr/local/bin/ratchet doctor
+```
+
+It reports a resource with the old name of a Pod in the database if it also
+looks as Ratchet made it then: a volume without Ratchet's labels, a network
+labelled `ratchet.pod=<slug>`, a container in the network `ratchet-net-<slug>`.
+It also reports those whose name has the hash of a Pod with an earlier slug, and
+those labelled with this instance's id whose Pod is not in the database. It
+leaves out what is labelled for another instance, and an unlabelled volume of a
+Pod that has since been deleted, as nothing tells whose that was. Another
+Ratchet on the same engine may have made an unlabelled one with the same slug:
+look inside before you conclude that it is yours.
+
+To check a host by hand (use `podman` for `docker` on Podman, as the user that
+runs Ratchet):
+
+```bash
+docker ps -a --filter name=ratchet-pod-
+docker network ls --filter name=ratchet-net-
+docker volume ls --filter name=ratchet-ws-
+printf %s '<pod id>' | sha256sum | cut -c1-8   # the hash of a Pod
+```
+
+**There is no automatic migration.** A Pod used since the upgrade has newer files
+in its new volume, so neither volume can simply replace the other, and Ratchet
+cannot tell which files you want. To get files back from an old volume, run
+these commands yourself (Ratchet runs none of them). The example is a Pod
+`infra` whose hash is `f64551fc`:
+
+```bash
+docker stop ratchet-pod-infra            # only if the old container still runs
+docker volume inspect ratchet-ws-infra   # must exist: `run -v` would create it
+docker run --rm --network none --user 0:0 --entrypoint tar \
+  -v ratchet-ws-infra:/old:ro ratchet-sandbox:latest -C /old -cf - . > infra-old.tar
+tar -tvf infra-old.tar | less            # look at what there is
+
+# With the Pod running, unpack beside its present files, in a new directory:
+docker exec -i -u 1000:1000 ratchet-pod-infra-f64551fc \
+  sh -c 'mkdir /workspace/old-files && tar -C /workspace/old-files -xf -' < infra-old.tar
+```
+
+Then move what you need inside the Pod. The old volume of an encrypted Pod holds
+only ciphertext, which this copies but does not decrypt. Keep the old volume until
+you have checked the copy; then remove the old container, network and volume with
+`docker rm`, `docker network rm` and `docker volume rm`, by their exact names.
+
+`just destroy` and `just reset` do not do that for you: they
+(`deploy/lib/pod-resources.sh`) find unlabelled resources by the present names of
+the Pods only, so those with an old name stay on the host. Run `ratchet doctor`
+before them, as they delete the database it compares with.
+
 ## Optional services
 
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU
