@@ -144,7 +144,7 @@ func namesInSSH(value string) []string {
 			w = w[at+len("file="):]
 		} else if strings.HasPrefix(w, "-") {
 			w = strings.TrimLeft(w[1:], sshFlags)
-			if w == "" || !strings.Contains(sshFiles+"o", w[:1]) {
+			if w == "" || !strings.Contains(sshFiles, w[:1]) {
 				continue
 			}
 			w = w[1:]
