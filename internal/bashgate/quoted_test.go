@@ -36,6 +36,27 @@ func TestQuotedCommands(t *testing.T) {
 	}
 }
 
+// TestTypedCommands: the rules editor lists each command of a text as it was typed.
+func TestTypedCommands(t *testing.T) {
+	for cmd, want := range map[string][]string{
+		`echo a >f ; git status`:                            {`echo a >f`, `git status`},
+		"FOO='a b' make x  2>&1 | cat -n&":                  {`FOO='a b' make x  2>&1`, `cat -n`},
+		`>f echo é "$X" 2>/dev/null&& ! ls`:                 {`>f echo é "$X" 2>/dev/null`, `! ls`},
+		"cat <<E | sort > /dev/null; ls\nhi $X\nE\n":        {"cat <<E", "sort > /dev/null", "ls"},
+		`echo "x $(FOO=1 cat 'a b' </dev/null) y"; ls`:      {`FOO=1 cat 'a b' </dev/null`, `echo "x $(FOO=1 cat 'a b' </dev/null) y"`, `ls`},
+		`if true; then echo x >>f; fi; export A="b c"`:      {`true`, `echo x >>f`, `export A="b c"`},
+		"echo a \\\n b >f; ( ls -l; ); { pwd; } >/dev/null": {"echo a \\\n b >f", "ls -l", "pwd"},
+	} {
+		var got []string
+		for _, c := range ParseCommand(cmd).Commands {
+			got = append(got, c.Typed)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %s\n%q, want\n%q", cmd, ParseCommand(cmd).OpaqueReason, got, want)
+		}
+	}
+}
+
 // TestQuotedReadsBack: the text is the same command for the gate.
 func TestQuotedReadsBack(t *testing.T) {
 	file, err := os.ReadFile(filepath.Join("testdata", "commands.tsv"))
@@ -49,6 +70,12 @@ func TestQuotedReadsBack(t *testing.T) {
 	tried := 0
 	for _, cmd := range append(cmds, `echo "$X" '$X' \$X ''`, `echo ~ '~' ~/x "~/x" a\ b "a\\b" 'a\b'`, `ls {a,b} "{a,b}" \{a,b}`, `echo "a b"*'c d'?`) {
 		for _, c := range ParseCommand(cmd).Commands {
+			if !strings.Contains(cmd, c.Typed) || c.Typed == "" {
+				t.Errorf("%s: %q was not typed", cmd, c.Typed)
+			}
+			if typed := ParseCommand(c.Typed).Commands; len(typed) > 0 && !strings.Contains(c.Typed, "<<") && !slices.Equal(typed[len(typed)-1].Argv, c.Argv) {
+				t.Errorf("%s: %q reads as %q, not %q", cmd, c.Typed, typed[len(typed)-1].Argv, c.Argv)
+			}
 			again := ParseCommand(c.Quoted).Commands
 			if len(again) == 0 {
 				continue // asks alone, as `cat | cmd` can without its pipe
@@ -66,7 +93,8 @@ func TestQuotedReadsBack(t *testing.T) {
 }
 
 // TestDecisionShowsNoMoreThanBefore: what a viewer of the Pod gets has nothing of the
-// Env, and the new field nothing that argv does not have.
+// Env. The text of a command (Typed) goes to the one who sent it to be tested, and is not
+// stored; quoted has nothing that argv does not have.
 func TestDecisionShowsNoMoreThanBefore(t *testing.T) {
 	d := judgeIn(t, `KEY=typed1 echo "$SECRET" ~/x "$HOME/y" "$(printf typed2)"; ls "$SECRET" > typed3`, "",
 		map[string]string{"SECRET": "hunter2", "HOME": "/workspace/hunter3"}, map[string]string{"OTHER": "hunter4"})
@@ -87,5 +115,8 @@ func TestDecisionShowsNoMoreThanBefore(t *testing.T) {
 	}
 	if !strings.Contains(string(all), `"quoted":"echo \"$SECRET\" ~/x \"$HOME/y\" \"$(...)\""`) {
 		t.Errorf("quoted is missing: %s", all)
+	}
+	if !strings.Contains(string(all), `"typed":"ls \"$SECRET\" \u003e typed3"`) {
+		t.Errorf("typed is missing: %s", all)
 	}
 }

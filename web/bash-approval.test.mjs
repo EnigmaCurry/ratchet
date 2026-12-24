@@ -274,6 +274,10 @@ test("the test box shows several commands with their quotes", () => {
   assert.match(several, /Why <code[^>]*>x<\/code>/);
   // One command stands there as it was typed.
   assert.match(renderTestedCommandsHTML([ev("rm a b", "rm 'a b'")], 'X=1 rm "a b"'), />X=1 rm "a b"<\/code>/);
+  // So does each of several, from a server that sends it.
+  const typed = renderTestedCommandsHTML([{ ...ev("echo a", "echo a"), command: { raw: "echo a", quoted: "echo a", typed: "X=1 echo a >f<b>" } }, ev("git status", "git status")], "X=1 echo a >f<b> ; git status");
+  assert.match(typed, />X=1 echo a &gt;f&lt;b&gt;<\/code>/);
+  assert.match(typed, />git status<\/code>/);
   assert.equal(renderTestedCommandsHTML([], "x"), "");
   assert.equal(renderTestedCommandsHTML(undefined, "x"), "");
   assert.match(extractAppFunction(appJS, "testPodBashApprovalCommand"), /renderTestedCommandsHTML\(dec\.evaluations, cmd, esc\)/);

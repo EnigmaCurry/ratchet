@@ -347,6 +347,7 @@ func (p *astExtractor) recordExecutedCommand(words []parsedWord, hasSlash, isInt
 
 func (p *astExtractor) emitCommand(words []parsedWord, hasDynamicHdoc bool) {
 	sc := buildSimpleCommand(words, hasDynamicHdoc, p.redirWords, p.paths().home)
+	sc.Typed = p.typed
 	sc.shape = p.shape
 	sc.writes = asksAlone(sc.Program, words)
 	p.commands = append(p.commands, sc)

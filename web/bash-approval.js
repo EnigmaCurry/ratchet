@@ -131,11 +131,11 @@ export function reasonHTML(parts, text, esc = defaultEsc) {
 }
 
 // renderTestedCommandsHTML lists the commands that the "Test a Command" box found in a
-// text. One alone is shown as typed; of several, the words as the gate read them, with
-// their quotes (command.quoted).
+// text, as typed. (command.quoted, the words as the gate read them, is for a server
+// that does not send command.typed.)
 export function renderTestedCommandsHTML(evaluations, typed, esc = defaultEsc) {
   if (!Array.isArray(evaluations) || !evaluations.length) return "";
-  const text = ({ command }) => (evaluations.length === 1 && typed) || (command && command.quoted) || "";
+  const text = ({ command }) => (evaluations.length === 1 && typed) || (command && (command.typed || command.quoted)) || "";
   return `<ul class="pod-ba-test-evals">${evaluations
     .map(
       (ev) =>
