@@ -433,6 +433,22 @@ func fixedText(parts []TmplAtom) bool {
 	return true
 }
 
+// cdTargets returns the words of a cd that can be the folder, and whether there is none:
+// not the options -L, -P, -e and -@, also several in one word, and nothing in front of a --.
+func cdTargets(words []parsedWord) (targets []parsedWord, none bool) {
+	for i, w := range words[1:] {
+		if isFixedWord(w) && w.text == "--" {
+			targets = append(targets, words[i+2:]...)
+			return targets, len(targets) == 0
+		}
+		if isFixedWord(w) && len(w.text) > 1 && w.text[0] == '-' && strings.Trim(w.text[1:], "LPe@") == "" {
+			continue
+		}
+		targets = append(targets, w)
+	}
+	return targets, len(targets) == 0
+}
+
 // noteCd records a change of folder.
 func (p *astExtractor) noteCd(words []parsedWord) {
 	if p.loopDepth > 0 {
@@ -445,11 +461,24 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	if len(words) == 2 && !words[1].dynamic && words[1].text == "-" {
 		return // back to a folder that is in the list already
 	}
+	targets, noTarget := cdTargets(words)
+	if noTarget {
+		p.dirs.add(p.paths().home)
+	}
 	target, relative, ok := "", false, false
 	if len(words) == 2 {
 		target, relative, ok = p.fixedPath(words[1])
 	}
 	if !ok || strings.HasPrefix(target, "-") {
+		for _, w := range targets { // cd -P /proc
+			if to, relative, ok := p.fixedPath(w); ok && !relative {
+				p.dirs.add(path.Clean(to))
+			} else if ok {
+				for _, d := range slices.Clone(p.dirs.known) {
+					p.dirs.add(path.Join(d, to))
+				}
+			}
+		}
 		for _, w := range words[1:] {
 			stars := withStars(w)
 			for _, text := range []string{w.text, stars} {

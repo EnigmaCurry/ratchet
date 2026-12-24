@@ -1,6 +1,9 @@
 package bashgate
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestThroughProc(t *testing.T) {
 	for p, want := range map[string]string{
@@ -25,6 +28,23 @@ func TestWritesThroughProc(t *testing.T) {
 		if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAsk || !d.Opaque {
 			t.Errorf("%q runs", cmd)
 		}
+	}
+	for _, option := range []string{"-P", "-L", "-e", "-@", "-PL", "-Pe", "-P -L", "--", "-P --", "-LPe@ --"} {
+		for _, cmd := range []string{"cd %s /proc/self/root/usr/local/bin; echo x > git", "cd %s /proc; echo x > self/root/usr/local/bin/git", "cd %s /usr/local/bin && echo x > git", "cd ~/.local && cd %s /proc/self/cwd/bin && echo x > git", "cd ~/.local; cd %s bin; echo x > git", "cd %s; echo x > .local/bin/git", "for i in 1 2; do echo x > self/root/bin/git; cd %s /proc; done"} {
+			cmd = strings.Replace(cmd, "%s", option, 1)
+			if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAsk || !d.Opaque {
+				t.Errorf("%q runs", cmd)
+			}
+		}
+		for _, cmd := range []string{"cd %s /proc/self/cwd/a && make", "cd %s /workspace/a && echo x > b", "cd %s a; echo x > /dev/null", "cd %s /proc && cat cpuinfo > /workspace/a"} {
+			cmd = strings.Replace(cmd, "%s", option, 1)
+			if d := judgeAllowed(t, cmd, nil, nil); d.Action != ActionAllow {
+				t.Errorf("%q asks: %s", cmd, d.Reason)
+			}
+		}
+	}
+	if d := judgeAllowed(t, "cd ~/.local/bin; cd -- -P; echo x > ../git", nil, nil); d.Action != ActionAsk {
+		t.Error("the folder -P is read as an option")
 	}
 	if d := judgeAllowed(t, "echo x > /proc/self/root/dev/null", map[string]string{sshVariable: "ssh -F $X"}, nil); d.Action != ActionAsk {
 		t.Error("/dev/null under another name is no longer asked for")
