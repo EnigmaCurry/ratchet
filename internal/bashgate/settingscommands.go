@@ -15,14 +15,15 @@ import (
 // covers the whole call. npm, pnpm, yarn and git ask for every form that writes
 // their settings already (commandTables, checkGitConfigShape).
 //
-// The rules editor does not know these commands yet: its list WRITER_COMMANDS has to
-// get them, so that it marks a rule such as `mise trust *`, which does not cover them.
+// The rules editor marks a rule such as `mise trust *`, which does not cover them
+// (SETTINGS_COMMANDS in web/bash-approval.js, compared by a test).
 // ---------------------------------------------------------------------------
 
 // settingsCommand says which subcommands of a program change settings.
 type settingsCommand struct {
 	writes string // always, one or more words each
 	bare   string // those of writes that only show something when nothing stands behind them
+	some   string // those of writes of which other forms change nothing either, see changesNothing
 	config string // unless what stands behind them only reads:
 	reads  string // one of these words, and anything behind it
 	name   bool   // or the name of one setting
@@ -47,6 +48,7 @@ var settingsCommands = map[string]settingsCommand{
 			eachOf("plugins plugin plugin-list p", "install i a add link ln update up upgrade") + ", " + eachOf("tasks task t", "add edit set rm remove") + ", " +
 			eachOf("backends backend backend-list b", "switch") + ", installs select, packslip forget",
 		bare:   "set ev env-vars global local l vars",
+		some:   "use u unuse rm remove trust vars",
 		config: "config, cfg, toml, settings, alias, aliases, a, tool-alias, shell-alias", reads: "ls list get explain help", name: true,
 		flags:  "-q --quiet -v --verbose -y --yes --debug --trace --raw --locked --silent -J --json --no-header --truncate --no-truncate --tracked-configs -a --all -l --local -T --toml --json-extended",
 		values: "-C --cd -E --env -j --jobs --log-level -p --tool",
@@ -186,7 +188,7 @@ func (c settingsCommand) changesNothing(sub string, args []parsedWord) bool {
 	switch {
 	case c.asksForHelp(args), len(args) == 0 && hasField(c.bare, sub):
 		return true
-	case c.bare == "" || !hasField("use u unuse rm remove trust vars", sub): // of mise, which alone has them
+	case !hasField(c.some, sub): // mise alone has them
 		return false
 	case sub == "vars":
 		return len(args) == 1 && hasField("ls list", args[0].text)

@@ -54,9 +54,10 @@ func TestZZMarkFuzz(t *testing.T) {
 			heavy = append(heavy, p)
 		}
 	}
-	for p := range readFirstWords() {
+	for _, p := range webTabledPrograms() {
 		heavy = append(heavy, p, p, p+"3", p+"-1.2")
 	}
+	tableWords := webVocabulary()
 	var pats, from []string
 	try := func(cmd string) {
 		p := ParseCommand(cmd)
@@ -87,6 +88,7 @@ func TestZZMarkFuzz(t *testing.T) {
 			try(n + a)
 		}
 	}
+	tabled := webTabledPrograms()
 	rounds := 250000
 	if testing.Short() {
 		rounds = 40000
@@ -95,6 +97,18 @@ func TestZZMarkFuzz(t *testing.T) {
 		c := heavy[r.Intn(len(heavy))]
 		for k := r.Intn(5); k >= 0; k-- {
 			c += " " + vocab[r.Intn(len(vocab))]
+		}
+		try(c)
+		c = tabled[r.Intn(len(tabled))]
+		if r.Intn(2) == 0 {
+			c = "git"
+		}
+		for k := r.Intn(4); k >= 0; k-- {
+			w := tableWords[r.Intn(len(tableWords))]
+			if ParseCommand(c+" "+w).Opaque && r.Intn(5) > 0 {
+				continue
+			}
+			c += " " + w
 		}
 		try(c)
 	}

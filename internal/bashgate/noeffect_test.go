@@ -2,7 +2,6 @@ package bashgate
 
 import (
 	"encoding/json"
-	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -40,54 +39,6 @@ func alwaysAskCommands() []string {
 	return slices.Compact(names)
 }
 
-// readFirstWords are the words that do not always ask behind a program.
-func readFirstWords() map[string]string {
-	words := map[string]string{}
-	var git []string
-	for sub, spec := range gitSubcommandAllowLists {
-		if spec.bare != nil || len(spec.actions) > 0 {
-			git = append(git, sub)
-		}
-	}
-	slices.Sort(git)
-	words["git"] = strings.Join(git, " ")
-	words["hub"] = words["git"]
-	for prog, table := range commandTables {
-		words[prog] = table.subs
-	}
-	for _, prog := range strings.Fields(whitelistedInterpreters) {
-		words[prog] = "--version -V --help"
-	}
-	return words
-}
-
-// readGitActions are the action words of the git subcommands that need one. Where it
-// can be missing, the list begins with "-" and the options that can stand there.
-func readGitActions() map[string]string {
-	actions := map[string]string{}
-	for sub, spec := range gitSubcommandAllowLists {
-		if len(spec.actions) == 0 {
-			continue
-		}
-		words := slices.Sorted(maps.Keys(spec.actions))
-		if spec.bare != nil {
-			options := []string{"-"}
-			for _, c := range spec.bare.shortNoArg {
-				options = append(options, "-"+string(c))
-			}
-			for _, long := range slices.Sorted(maps.Keys(spec.bare.longNoArg)) {
-				options = append(options, "--"+strings.TrimPrefix(long, "--"))
-			}
-			if s := spec.bare; s.shortReqArg+s.shortOptArg != "" || len(s.longReqArg)+len(s.longOptArg) > 0 {
-				panic("git " + sub + ": the rules editor knows no options with a value here")
-			}
-			words = append(options, words...)
-		}
-		actions[sub] = strings.Join(words, " ")
-	}
-	return actions
-}
-
 // jsConstant reads a constant of the rules editor.
 func jsConstant(t *testing.T, name string, value any) {
 	t.Helper()
@@ -113,27 +64,6 @@ func TestNoEffectRulesParityWithWeb(t *testing.T) {
 		out, _ := json.Marshal(want)
 		t.Errorf("ALWAYS_ASK_COMMANDS must be\n%s", out)
 	}
-	read := map[string]string{}
-	jsConstant(t, "READ_FIRST_WORDS", &read)
-	if want := readFirstWords(); len(read) != len(want) || func() bool {
-		for k, v := range want {
-			if read[k] != v {
-				return true
-			}
-		}
-		return false
-	}() {
-		out, _ := json.Marshal(want)
-		t.Errorf("READ_FIRST_WORDS must be\n%s", out)
-	}
-
-	actions := map[string]string{}
-	jsConstant(t, "READ_GIT_ACTIONS", &actions)
-	if want := readGitActions(); !maps.Equal(actions, want) {
-		out, _ := json.Marshal(want)
-		t.Errorf("READ_GIT_ACTIONS must be\n%s", out)
-	}
-
 	// Everything on the list asks in every form, and its rules are marked.
 	var marked []string
 	for _, cmd := range append(alwaysAskCommands(), "git rebase", "git init", "git submodule", "git merge", "git stash drop", "git stash clear", "git stash -u", "git stash -v", "git stash --porcelain", "git remote -u", "git remote -vu", "git remote --porcelain", "git worktree -v", "git remote add", "git worktree add", "hub stash drop", "npm exec", "npm x", "pnpm dlx", "yarn dlx", "yarn exec", "python3 -c", "python3 -m", "python3.13 -m", "node -e", "node22 --eval", "perl -e",

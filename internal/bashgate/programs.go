@@ -19,16 +19,12 @@ import (
 // programAliases are other names of programs that the gate treats specially.
 // Such a command is read as if it had the usual name.
 var programAliases = map[string]string{
-	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar", "podman-remote": "podman",
+	"hub": "git", "slogin": "ssh", "wget2": "wget", "rsync-ssl": "rsync", "ptar": "tar", "podman-remote": "podman", "bundler": "bundle",
 	// GNU programs under the names they have next to others
 	"gcp": "cp", "gmv": "mv", "gln": "ln", "grm": "rm", "ginstall": "install", "gtee": "tee", "gdd": "dd", "gtruncate": "truncate", "gpatch": "patch", "gtar": "tar", "glink": "link",
 	"gsort": "sort", "gshuf": "shuf", "gsplit": "split", "gcsplit": "csplit", "guniq": "uniq", "gfind": "find", "gtouch": "touch", "gchmod": "chmod",
 	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
 }
-
-// newAliases are more of them, which the rules editor does not have yet
-// (web/bash-approval.js). They belong into programAliases.
-var newAliases = map[string]string{"bundler": "bundle"}
 
 // likeRm are programs that delete, with the option of rm they come down to.
 var likeRm = map[string]string{"unlink": "", "gunlink": "", "shred": "-r", "gshred": "-r", "rimraf": "-r"}
@@ -99,7 +95,7 @@ func listedAs(prog string) string {
 func isListed(prog string) bool {
 	_, alias := programAliases[prog]
 	_, rm := likeRm[prog]
-	return alias || newAliases[prog] != "" || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
+	return alias || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
 		isSettingsReader(prog) ||
 		programClassOf(prog) != classPlain
 }
@@ -121,10 +117,8 @@ func usualName(prog string) (name, option string) {
 	if option, ok := likeRm[prog]; ok {
 		return "rm", option
 	}
-	for _, aliases := range []map[string]string{programAliases, newAliases} {
-		if name, ok := aliases[prog]; ok {
-			return name, ""
-		}
+	if name, ok := programAliases[prog]; ok {
+		return name, ""
 	}
 	return prog, ""
 }

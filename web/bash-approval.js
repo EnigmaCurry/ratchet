@@ -184,23 +184,23 @@ export function retiredRuleInfo(rule) {
 export const WRITER_COMMANDS = Object.freeze([
   "7z", "7za", "7zr", "7zz", "ar", "babeljs", "bdftopcf", "bsdcpio", "bsdtar", "bsdunzip", "bunzip2", "bzexe", "bzip2", "bzip2recover", "c_rehash", "captoinfo", "cargo install", "cp", "cpio", "cpp",
   "csplit", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert", "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs",
-  "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp", "gcsplit",
-  "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio", "git clone",
-  "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip", "h2ph", "h2xs",
-  "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install", "json5",
-  "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch", "pax", "pigz",
-  "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib", "rclone",
-  "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "ssh-keygen", "streamzip", "strip", "systemd-creds", "tar", "tee",
-  "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database", "wcurl", "wget",
-  "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
+  "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "ed", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp",
+  "gcsplit", "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio",
+  "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip",
+  "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install",
+  "json5", "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch",
+  "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib",
+  "rclone", "rcp", "rename", "rename.ul", "rpcgen", "rsync", "rsync-ssl", "rtmon", "savelog", "scp", "sftp", "split", "split-logfile", "sponge", "ssh-keygen", "streamzip", "strip", "systemd-creds",
+  "tar", "tee", "terser", "tic", "truncate", "ucf", "ucfr", "ucs2any", "uncompress", "unlz4", "unlzma", "unpigz", "unrar", "unxz", "unzip", "unzstd", "update-alternatives", "update-mime-database",
+  "wcurl", "wget", "wget2", "xkbcomp", "xkbprint", "xsubpp", "xz", "zforce", "zic", "zip", "zipcloak", "zipnote", "zipsplit", "znew", "zstd", "zstdcat", "zstdmt",
 ]);
 
 // Programs of which only some forms do that (formCommandNames in Go, compared by a
 // test).
 export const FORM_COMMANDS = Object.freeze([
-  "ab", "apt", "apt-get", "bzless", "cargo", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip", "journalctl",
-  "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless", "yarn", "zless",
-  "zstdless", "zstless",
+  "ab", "apt", "apt-get", "bzless", "cargo", "crontab", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip",
+  "journalctl", "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless",
+  "yarn", "zless", "zstdless", "zstless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
@@ -249,62 +249,130 @@ export const FORM_READS = Object.freeze({
 // with a subcommand (alwaysAskCommands in Go, compared by a test).
 export const ALWAYS_ASK_COMMANDS = Object.freeze([
   ".", "Xvfb", "aarch64", "add-shell", "addgroup", "adduser", "agetty", "alias", "apt-cdrom", "arborist", "arch-chroot", "arm64", "armv7l", "armv8l", "arpd", "ash", "awk", "babeljs-7-node",
-  "babeljs-node", "bash", "bashbug", "bg", "bind", "blkdiscard", "blkzone", "blockdev", "break", "bridge", "builtin", "bundle e", "bundle ex", "bundle exe", "bundle exec", "bunx", "busctl",
-  "busybox", "bwrap", "caller", "capsh", "catatonit", "chage", "chcon", "chcpu", "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt", "chsh", "command", "compgen", "complete",
-  "compopt", "continue", "corepack", "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper", "deb-systemd-invoke", "debconf",
-  "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec", "dirmngr", "dirs", "disown", "doas",
-  "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree", "dpkg-maintscript-helper", "dpkg-preconfigure", "dpkg-reconfigure", "dpkg-statoverride",
-  "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc", "fcgistarter", "fg", "fish", "flock", "fsck",
-  "fsfreeze", "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gnice", "gnohup", "gocryptfs", "gocryptfs-xray", "gosu",
-  "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm", "gprofng", "gprofng-archive",
-  "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd", "groupdel", "groupmod", "grpck", "grpconv", "grpunconv", "gstdbuf", "gtime", "gtimeout",
-  "gxargs", "gyp", "hash", "help", "history", "hostnamectl", "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d", "ionice", "istanbul", "jobs",
-  "kernel-install", "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup", "lto-dump", "ltrace",
-  "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch", "mise x", "mkfs", "mkhomedir_helper", "mksh", "mkswap", "mount",
-  "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft", "nice", "node-gyp", "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl", "nvim", "nyc",
-  "pam-auth-update", "pam_namespace_helper", "pam_timestamp_check", "parallel", "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry", "pinentry-curses",
-  "pipesz", "pipx run", "pivot_root", "pkexec", "pnpx", "podman unshare", "podman-remote unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd", "pwck", "pwconv",
-  "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell", "rmt", "rmt-tar", "rnano", "rotatelogs", "rrsync",
-  "rtcwake", "run-parts", "run0", "runcon", "runuser", "rustup run", "rview", "scalar", "script", "scriptlive", "sdiff", "select-editor", "sensible-browser", "sensible-editor", "sensible-pager",
-  "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv", "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh", "socat-chain.sh", "socat-mux.sh",
-  "source", "ssh-add", "ssh-agent", "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su", "su-exec", "sudo", "sulogin", "suspend", "swaplabel", "swapoff", "swapon",
-  "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext", "systemd-firstboot", "systemd-inhibit", "systemd-machine-id-setup", "systemd-mount", "systemd-notify", "systemd-run",
-  "systemd-socket-activate", "systemd-stdio-bridge", "systemd-sysext", "systemd-sysusers", "systemd-tmpfiles", "systemd-tty-ask-password-agent", "systemd-umount", "tape", "taskset", "tc", "tcsh",
-  "time", "timedatectl", "timeout", "times", "tini", "tini-static", "tipc", "tmux", "toybox", "trap", "type", "typeset", "uclampset", "ulimit", "umask", "umount", "unalias", "uname26", "unbuffer",
-  "unix_chkpwd", "unix_update", "unset", "unshare", "unzipsfx", "update-ca-certificates", "update-fonts-alias", "update-fonts-dir", "update-fonts-scale", "update-passwd", "update-rc.d",
-  "update-shells", "useradd", "userdel", "usermod", "uv run", "uv tool run", "uv tool uvx", "uv uvx", "uvx", "valgrind", "varlinkctl", "vdpa", "vi", "view", "vigr", "vim", "vim.tiny", "vipw", "wait",
-  "watch", "wipefs", "x86_64", "xargs", "xkbevd", "xvfb-run", "zramctl", "zsh",
+  "babeljs-node", "bash", "bashbug", "bg", "bind", "blkdiscard", "blkzone", "blockdev", "break", "bridge", "builtin", "bundle e", "bundle ex", "bundle exe", "bundle exec", "bundler e", "bundler ex",
+  "bundler exe", "bundler exec", "bunx", "busctl", "busybox", "bwrap", "caller", "capsh", "catatonit", "chage", "chcon", "chcpu", "chfn", "chgpasswd", "chmem", "choom", "chpasswd", "chroot", "chrt",
+  "chsh", "command", "compgen", "complete", "compopt", "continue", "corepack", "coresched", "coreutils", "cpan", "csh", "dash", "dbus-launch", "dbus-run-session", "dcb", "deb-systemd-helper",
+  "deb-systemd-invoke", "debconf", "debconf-apt-progress", "debconf-communicate", "debconf-set-selections", "declare", "delgroup", "deluser", "deno", "devlink", "diff3", "direnv exec", "dirmngr",
+  "dirs", "disown", "doas", "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree", "dpkg-maintscript-helper", "dpkg-preconfigure",
+  "dpkg-reconfigure", "dpkg-statoverride", "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc",
+  "fcgistarter", "fg", "fish", "flock", "fsck", "fsfreeze", "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gnice",
+  "gnohup", "gocryptfs", "gocryptfs-xray", "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm",
+  "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd", "groupdel", "groupmod", "grpck", "grpconv", "grpunconv",
+  "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help", "history", "hostnamectl", "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d",
+  "ionice", "istanbul", "jobs", "kernel-install", "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup",
+  "lto-dump", "ltrace", "make-first-existing-target", "mapfile", "mawk", "mise edit", "mise en", "mise exec", "mise tool-stub", "mise w", "mise watch", "mise x", "mkfs", "mkhomedir_helper", "mksh",
+  "mkswap", "mount", "mount.fuse", "mount.fuse3", "nano", "nawk", "networkctl", "newgrp", "newusers", "nft", "nice", "node-gyp", "nohup", "npm-arborist", "npx", "nsenter", "nsupdate", "numactl",
+  "nvim", "nyc", "pam-auth-update", "pam_namespace_helper", "pam_timestamp_check", "parallel", "partx", "passwd", "pdb", "pdm run", "perf", "perlbug", "perldoc", "perlthanks", "pico", "pinentry",
+  "pinentry-curses", "pipesz", "pipx run", "pivot_root", "pkexec", "pnpx", "podman unshare", "podman-remote unshare", "poetry run", "poetry shell", "popd", "prlimit", "proot", "prove", "pushd",
+  "pwck", "pwconv", "pwhistory_helper", "pwunconv", "pydoc", "ratchet-chromium", "rbash", "rdma", "read", "readarray", "readonly", "readprofile", "remove-shell", "rmt", "rmt-tar", "rnano",
+  "rotatelogs", "rrsync", "rtcwake", "run-parts", "run0", "runcon", "runuser", "rustup run", "rview", "scalar", "script", "scriptlive", "sdiff", "select-editor", "sensible-browser",
+  "sensible-editor", "sensible-pager", "sensible-terminal", "service", "set", "setarch", "setcap", "setpriv", "setsid", "sg", "sh", "shadowconfig", "shift", "shopt", "socat", "socat-broker.sh",
+  "socat-chain.sh", "socat-mux.sh", "source", "ssh-add", "ssh-agent", "ssh-argv0", "ssh-copy-id", "sshd", "start-stop-daemon", "stdbuf", "strace", "su", "su-exec", "sudo", "sulogin", "suspend",
+  "swaplabel", "swapoff", "swapon", "switch_root", "sysctl", "systemctl", "systemd-cat", "systemd-confext", "systemd-firstboot", "systemd-inhibit", "systemd-machine-id-setup", "systemd-mount",
+  "systemd-notify", "systemd-run", "systemd-socket-activate", "systemd-stdio-bridge", "systemd-sysext", "systemd-sysusers", "systemd-tmpfiles", "systemd-tty-ask-password-agent", "systemd-umount",
+  "tape", "taskset", "tc", "tcsh", "time", "timedatectl", "timeout", "times", "tini", "tini-static", "tipc", "tmux", "toybox", "trap", "type", "typeset", "uclampset", "ulimit", "umask", "umount",
+  "unalias", "uname26", "unbuffer", "unix_chkpwd", "unix_update", "unset", "unshare", "unzipsfx", "update-ca-certificates", "update-fonts-alias", "update-fonts-dir", "update-fonts-scale",
+  "update-passwd", "update-rc.d", "update-shells", "useradd", "userdel", "usermod", "uv run", "uv tool run", "uv tool uvx", "uv uvx", "uvx", "valgrind", "varlinkctl", "vdpa", "vi", "view", "vigr",
+  "vim", "vim.tiny", "vipw", "wait", "watch", "wipefs", "x86_64", "xargs", "xkbevd", "xvfb-run", "zramctl", "zsh",
 ]);
 
-// The only words that do not always ask behind these programs: subcommands, and
-// for interpreters options in the place of the script (readFirstWords in Go,
-// compared by a test). READ_GIT_ACTIONS has the second word of those subcommands of
-// git that need one; behind a "-" stand the options they take without one (readGitActions in Go).
-export const READ_GIT_ACTIONS = Object.freeze({
-  "remote": "- -v --verbose get-url show",
-  "stash": "- list pop push show",
-  "worktree": "list",
+// Other names of programs (programAliases in Go, compared by a test like all the
+// tables below: TestTablesParityWithWeb says what they must be).
+export const PROGRAM_ALIASES = Object.freeze({
+  "bundler": "bundle", "gchmod": "chmod", "gchroot": "chroot", "gcp": "cp", "gcsplit": "csplit", "gdd": "dd", "genv": "env", "gfind": "find", "ginstall": "install", "glink": "link", "gln": "ln",
+  "gmv": "mv", "gnice": "nice", "gnohup": "nohup", "gpatch": "patch", "grm": "rm", "gshuf": "shuf", "gsort": "sort", "gsplit": "split", "gstdbuf": "stdbuf", "gtar": "tar", "gtee": "tee",
+  "gtime": "time", "gtimeout": "timeout", "gtouch": "touch", "gtruncate": "truncate", "guniq": "uniq", "gxargs": "xargs", "hub": "git", "podman-remote": "podman", "ptar": "tar",
+  "rsync-ssl": "rsync", "slogin": "ssh", "wget2": "wget",
 });
-export const READ_FIRST_WORDS = Object.freeze({
-  "bun": "--version -V --help",
-  "git": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
-  "hub": "add blame branch checkout clone commit config describe diff fetch grep log ls-files ls-remote pull push remote restore rev-parse show stash status switch tag worktree",
-  "js": "--version -V --help",
-  "lua": "--version -V --help",
-  "luajit": "--version -V --help",
-  "node": "--version -V --help",
-  "nodejs": "--version -V --help",
-  "npm": "test t tst run run-script start stop restart rum urn i in ins inst insta instal install isnt isnta isntal isntall add ci ic clean-install install-clean isntall-clean it install-test cit un unlink remove rm r uninstall up upgrade update udpate link ln ls list la ll explain why query outdated view info show v search s se find audit fund prune dedupe ddp rebuild rb pack publish version verison diff doctor ping root prefix whoami sbom help get",
-  "perl": "--version -V --help",
-  "php": "--version -V --help",
-  "pnpm": "test t tst run run-script start stop restart build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help",
-  "pypy": "--version -V --help",
-  "pypy3": "--version -V --help",
-  "python": "--version -V --help",
-  "python2": "--version -V --help",
-  "python3": "--version -V --help",
-  "ruby": "--version -V --help",
-  "yarn": "test t tst run run-script start stop restart build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help",
+
+// The options that the gate knows of the programs it reads option by option: without a
+// value, with one, and with one that can only be joined. The other fields say what else
+// it asks for; optionsAsk reads them. A git command that is not here always asks.
+export const OPTION_TABLES = Object.freeze({
+  "curl": {"none": "-s --silent -S --show-error -L --location -f --fail -I --head -i --include -v --verbose --version --help", "value": "-o --output -X --request -H --header -d --data -w --write-out", "check": "--write-out -w"},
+  "git add": {"none": "-A --all -n --dry-run -v --verbose"},
+  "git blame": {"none": "-w", "value": "-L"},
+  "git branch": {"none": "-a --all -r --remotes -v --verbose -l --list --show-current --no-color", "needs": "-l --list"},
+  "git checkout": {"none": "-q --quiet", "value": "-b"},
+  "git clone": {"none": "-q --quiet -v --verbose", "strict": true, "repo": true},
+  "git commit": {"none": "-a --all -q --quiet", "value": "-m --message"},
+  "git config": {"none": "--get --get-all -l --list --global --local --system"},
+  "git describe": {"none": "--tags --always", "optional": "--dirty --abbrev"},
+  "git diff": {"none": "--staged --cached --shortstat --numstat --name-only --name-status -w --check --no-color", "optional": "--stat -U --unified -M"},
+  "git fetch": {"none": "--all --dry-run -q --quiet -v --verbose", "strict": true, "repo": true},
+  "git grep": {"none": "-n --line-number -i --ignore-case -l --files-with-matches -c --count -w --word-regexp -v --invert-match -E --extended-regexp -F --fixed-strings", "value": "-e"},
+  "git log": {"none": "--oneline --name-only --name-status -p --patch --graph --no-color --all --reverse --no-merges --first-parent --follow", "value": "-n --max-count --grep --author --since --until -S", "optional": "--stat --decorate --format --pretty", "countDash": true},
+  "git ls-files": {"none": "-c --cached -m --modified -d --deleted -o --others --exclude-standard"},
+  "git ls-remote": {"none": "--heads --tags -q --quiet", "strict": true, "repo": true},
+  "git pull": {"none": "--rebase -q --quiet -v --verbose", "strict": true, "repo": true},
+  "git push": {"none": "-u --set-upstream -n --dry-run -q --quiet -v --verbose -f --force --force-if-includes -d --delete --mirror --prune", "optional": "--force-with-lease", "strict": true, "repo": true},
+  "git remote": {"none": "-v --verbose", "noOperands": true},
+  "git remote get-url": {"none": "--all --push", "strict": true, "repo": true},
+  "git remote show": {"strict": true, "repo": true},
+  "git restore": {"none": "-S --staged -W --worktree", "value": "--source"},
+  "git rev-parse": {"none": "--verify --show-toplevel --git-dir --is-inside-work-tree", "optional": "--short --abbrev-ref"},
+  "git show": {"none": "--name-only --name-status --oneline -s --no-patch --no-color", "optional": "--stat --format --pretty"},
+  "git stash": {"noOperands": true},
+  "git stash list": {"none": "--oneline", "noOperands": true},
+  "git stash pop": {"none": "-q --quiet"},
+  "git stash push": {"none": "-q --quiet", "value": "-m --message"},
+  "git stash show": {"none": "-p --patch --name-only", "optional": "--stat"},
+  "git status": {"none": "-s --short -b --branch", "optional": "--porcelain"},
+  "git switch": {"none": "-q --quiet", "value": "-c --create"},
+  "git tag": {"none": "-l --list", "value": "--sort", "optional": "-n", "needs": "-l --list"},
+  "git worktree list": {"none": "--porcelain -v --verbose", "noOperands": true},
+  "rsync": {"none": "-a --archive -v --verbose -z --compress -n --dry-run -q --quiet --progress --stats --version --help", "value": "--exclude", "strict": true},
+  "scp": {"none": "-r -q -v", "strict": true},
+  "sftp": {"none": "-q -v", "strict": true},
+  "ssh": {"none": "-q -v -V", "value": "-p", "strict": true, "stopAfter": 2},
+  "tar": {"none": "-c --create -x --extract -t --list -v --verbose -z --gzip --version --help", "value": "-f --file -C --directory --strip-components", "legacyFirst": true},
+  "wget": {"none": "-q --quiet -c --continue -S --server-response --spider --version --help", "value": "-O --output-document -P --directory-prefix"},
+});
+
+// The same for the options in front of the subcommand.
+export const GLOBAL_OPTIONS = Object.freeze({
+  "doctl": {"value": "--context -o --output"},
+  "git": {"none": "-P --no-pager", "value": "-C"},
+  "kubectl": {"value": "-n --namespace --context --cluster"},
+  "terraform": {"optional": "-chdir"},
+});
+
+// The options and subcommands of npm, pnpm and yarn. Any other one asks.
+export const COMMAND_TABLES = Object.freeze({
+  "npm": {"flags": "-s --silent -q --quiet -d --verbose -f --force -g --global --offline --prefer-offline --no-audit --no-fund --no-progress --no-color --legacy-peer-deps --if-present --json -ws --workspaces --include-workspace-root -v --version -h --help -D --save-dev -P --save-prod -O --save-optional -E --save-exact -S --save --no-save --production --package-lock-only --no-package-lock --ignore-scripts --dry-run --strict-peer-deps --foreground-scripts --no-git-tag-version -a --all -l --long -p --parseable -y --yes", "scripts": "", "subs": "test t tst run run-script start stop restart rum urn i in ins inst insta instal install isnt isnta isntal isntall add ci ic clean-install install-clean isntall-clean it install-test cit un unlink remove rm r uninstall up upgrade update udpate link ln ls list la ll explain why query outdated view info show v search s se find audit fund prune dedupe ddp rebuild rb pack publish version verison diff doctor ping root prefix whoami sbom help get", "values": "-C --prefix -w --workspace --loglevel --registry --omit --include --depth --tag --access --audit-level -m --message"},
+  "pnpm": {"flags": "-r --recursive -s --silent -w --workspace-root --offline --prefer-offline --frozen-lockfile --no-frozen-lockfile -v --version -h --help -D --save-dev -P --save-prod -O --save-optional -E --save-exact --prod --dev --no-optional --ignore-scripts --if-present --parallel --stream --no-bail -L --latest -g --global --json --long --parseable --dry-run", "scripts": "test start stop restart build dev lint", "subs": "test t tst run run-script start stop restart build dev lint install i add remove rm un uninstall update up upgrade list ls ll la outdated audit why licenses prune dedupe rebuild rb link ln unlink store pack publish fetch import help", "values": "-C --dir -F --filter --depth --registry --tag --access"},
+  "yarn": {"flags": "-s --silent --offline --prefer-offline --frozen-lockfile --immutable -v --version -h --help -D --dev -P --peer -O --optional -E --exact -T --tilde -C --caret --production --ignore-scripts --json --latest --check-files --non-interactive --no-progress --verbose -A --all", "scripts": "test start stop restart build dev lint", "subs": "test t tst run run-script start stop restart build dev lint install add remove upgrade up list info outdated audit why licenses dedupe link unlink pack publish version help", "values": "--cwd --pattern --depth --registry --tag --access"},
+});
+
+// Programs that run only as INTERPRETER FILE; those withCommands need a file with a dot
+// or a slash in its name.
+export const INTERPRETERS = Object.freeze({
+  "all": "python python2 python3 pypy pypy3 node nodejs js bun perl ruby php lua luajit", "withCommands": "bun js node nodejs",
+});
+
+// Every other SCHEME:// in the address of a repository runs a program.
+export const GIT_URL_SCHEMES = Object.freeze([
+  "file", "git", "git+ssh", "http", "https", "ssh", "ssh+git",
+]);
+
+// Subcommands that change the settings of later commands. An exact rule covers them, one
+// with a wildcard does not. Behind those of config the words in reads (or one name) only
+// show something, and so do those of some in some of their forms.
+export const SETTINGS_COMMANDS = Object.freeze({
+  "asdf": {"writes": "set, global, local, plugin add, plugin update, plugin-add, plugin-update"},
+  "aws": {"config": "configure", "reads": "list get list-profiles help", "flags": "--debug --no-paginate --no-verify-ssl --no-sign-request --no-cli-pager", "values": "--profile --region --output --query --endpoint-url --color --ca-bundle --cli-read-timeout --cli-connect-timeout --cli-binary-format"},
+  "bundle": {"writes": "pl i, pl in, pl ins, pl inst, pl insta, pl instal, pl install, plu i, plu in, plu ins, plu inst, plu insta, plu instal, plu install, plug i, plug in, plug ins, plug inst, plug insta, plug instal, plug install, plugi i, plugi in, plugi ins, plugi inst, plugi insta, plugi instal, plugi install, plugin i, plugin in, plugin ins, plugin inst, plugin insta, plugin instal, plugin install", "config": "co, con, conf, confi, config", "reads": "list get", "name": true, "flags": "--local --global --parseable --no-color -V --verbose", "values": "-r --retry", "help": "-h --help"},
+  "composer": {"config": "con, conf, confi, config, g con, g conf, g confi, g config, gl con, gl conf, gl confi, gl config, glo con, glo conf, glo confi, glo config, glob con, glob conf, glob confi, glob config, globa con, globa conf, globa confi, globa config, global con, global conf, global confi, global config", "name": true, "flags": "-q --quiet -v -vv -vvv --verbose -n --no-interaction --ansi --no-ansi --no-plugins --no-scripts --no-cache --profile -l --list -g --global --absolute --source", "values": "-d --working-dir -f --file", "help": "-h --help"},
+  "direnv": {"writes": "allow, permit, grant, edit"},
+  "gem": {"config": "so, sou, sour, sourc, source, sources", "flags": "-l --list", "help": "-h --help"},
+  "gh": {"writes": "auth setup-git, auth login", "help": "--help"},
+  "go": {"writes": "env", "some": "env"},
+  "helm": {"writes": "plugin install, plugin add", "help": "-h --help"},
+  "mise": {"writes": "use, u, unuse, rm, remove, set, ev, env-vars, unset, trust, untrust, link, ln, global, local, l, generate, gen, g, bootstrap, bs, dotfiles, dot, sync, implode, vars, plugins install, plugins i, plugins a, plugins add, plugins link, plugins ln, plugins update, plugins up, plugins upgrade, plugin install, plugin i, plugin a, plugin add, plugin link, plugin ln, plugin update, plugin up, plugin upgrade, plugin-list install, plugin-list i, plugin-list a, plugin-list add, plugin-list link, plugin-list ln, plugin-list update, plugin-list up, plugin-list upgrade, p install, p i, p a, p add, p link, p ln, p update, p up, p upgrade, tasks add, tasks edit, tasks set, tasks rm, tasks remove, task add, task edit, task set, task rm, task remove, t add, t edit, t set, t rm, t remove, backends switch, backend switch, backend-list switch, b switch, installs select, packslip forget", "bare": "set ev env-vars global local l vars", "some": "use u unuse rm remove trust vars", "config": "config, cfg, toml, settings, alias, aliases, a, tool-alias, shell-alias", "reads": "ls list get explain help", "name": true, "flags": "-q --quiet -v --verbose -y --yes --debug --trace --raw --locked --silent -J --json --no-header --truncate --no-truncate --tracked-configs -a --all -l --local -T --toml --json-extended", "values": "-C --cd -E --env -j --jobs --log-level -p --tool", "help": "-h --help"},
+  "pdm": {"writes": "plugin add, self add", "config": "config", "name": true, "flags": "-l --local -q --quiet -v --verbose", "help": "-h --help"},
+  "pip": {"config": "config", "reads": "list get debug", "flags": "--user --global --site -v --verbose -q --quiet --isolated --no-input --no-color", "help": "-h --help"},
+  "poetry": {"writes": "self add", "config": "config", "name": true, "flags": "-q --quiet -v -vv -vvv --verbose -n --no-interaction --ansi --no-ansi --no-plugins --no-cache --list --local", "values": "-C --directory -P --project", "help": "-h --help"},
+  "rustup": {"writes": "default, set, override set, override add, override unset, override remove, toolchain link", "bare": "default", "help": "-h --help"},
 });
 
 // ruleStart returns the text of an allow rule in front of its first wildcard, or
@@ -365,7 +433,7 @@ export const OTHER_SPELLINGS = Object.freeze([
 const otherSpellings = OTHER_SPELLINGS.map((s) => new RegExp(s));
 
 // usualProgramName leaves out a target, a variant and a version, like usualName in Go.
-const listedNames = new Set([...WRITER_COMMANDS, ...FORM_COMMANDS, ...ALWAYS_ASK_COMMANDS, ...Object.keys(READ_FIRST_WORDS)].map((c) => c.split(" ")[0]));
+const listedNames = new Set([...WRITER_COMMANDS, ...FORM_COMMANDS, ...ALWAYS_ASK_COMMANDS, ...INTERPRETERS.all.split(" "), ...[PROGRAM_ALIASES, OPTION_TABLES, GLOBAL_OPTIONS, COMMAND_TABLES, SETTINGS_COMMANDS].flatMap(Object.keys)].map((c) => c.split(" ")[0]));
 function usualProgramName(name) {
   const names = [name];
   for (let i = 0; i < names.length; i++) {
@@ -378,9 +446,191 @@ function usualProgramName(name) {
   return /^(.+-)?ar(-[0-9][0-9.]*)?$/.test(name) ? "ar" : name;
 }
 
+const hasWord = (list, word) => word !== "" && (list || "").split(" ").includes(word);
+
+// repositoryAsks is like repositoryReason in Go: NAME:: and an unknown SCHEME:// run a
+// program.
+function repositoryAsks(address) {
+  const m = /^([a-z0-9][a-z0-9+.-]*):(:|\/\/)/i.exec(address);
+  return m !== null && (m[2] === ":" || !GIT_URL_SCHEMES.includes(m[1]));
+}
+
+// The readers below return how many of the words decide that a command asks, whatever
+// stands behind them, or null when it can run. ends says that nothing stands behind.
+
+// optionsAsk is checkOptionAllowList in Go.
+function optionsAsk(table, args, ends) {
+  const seen = new Set();
+  let operands = 0;
+  const anyOperandAsks = () => Boolean(table.noOperands || (table.needs && !table.needs.split(" ").some((o) => seen.has(o))));
+  const operandAsks = (word) => {
+    const first = operands++ === 0;
+    if (table.strict && word.startsWith("-")) return true;
+    if (table.repo && first && repositoryAsks(word)) return true;
+    return anyOperandAsks();
+  };
+  // Only curl has options whose value counts: a format can name a file (curlWriteOutReason).
+  const valueAsks = (option, value) => hasWord(table.check, option) && /^@|output\{/i.test(value);
+  const nextAsks = (option, i) => (i < args.length ? /^-./.test(args[i]) || valueAsks(option, args[i]) : ends);
+  const stopped = () => table.stopAfter && operands >= table.stopAfter;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      if (table.stopAfter && operands > 0) return null;
+      for (i++; i < args.length && !stopped(); i++) if (operandAsks(args[i])) return i + 1;
+      return !ends && anyOperandAsks() ? i : null; // the word behind it
+    }
+    if (table.legacyFirst && i === 0 && a !== "" && !a.startsWith("-")) {
+      const letters = [...a];
+      if (letters.some((c) => !hasWord(table.none, `-${c}`) && !hasWord(table.value, `-${c}`))) return 1;
+      for (const c of letters.filter((l) => hasWord(table.value, `-${l}`))) {
+        if (nextAsks(`-${c}`, ++i)) return Math.min(i + 1, args.length);
+      }
+    } else if (!a.startsWith("-") || a === "-") {
+      if (operandAsks(a)) return i + 1;
+      if (stopped()) return null;
+    } else if (table.countDash && /^-[0-9]+$/.test(a)) {
+      continue;
+    } else if (a.startsWith("--")) {
+      const option = a.split("=")[0];
+      const joined = option !== a;
+      seen.add(option);
+      if (hasWord(table.value, option)) {
+        if (joined ? valueAsks(option, a.slice(option.length + 1)) : nextAsks(option, ++i)) return Math.min(i + 1, args.length);
+      } else if (!hasWord(table.optional, option) && (joined || !hasWord(table.none, option))) {
+        return i + 1;
+      }
+    } else {
+      const letters = [...a.slice(1)];
+      for (let at = 0; at < letters.length; at++) {
+        const option = `-${letters[at]}`;
+        seen.add(option);
+        if (hasWord(table.none, option)) continue;
+        if (hasWord(table.value, option)) {
+          const value = letters.slice(at + 1).join("");
+          if (value ? valueAsks(option, value) : nextAsks(option, ++i)) return Math.min(i + 1, args.length);
+        } else if (!hasWord(table.optional, option)) {
+          return i + 1;
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+// globalOptionsAsk is normalizeCLIGlobalFlags in Go. at is the place of the subcommand.
+function globalOptionsAsk(table, args, ends) {
+  let i = 0;
+  for (; i < args.length && /^-./.test(args[i]); i++) {
+    const option = args[i].split("=")[0];
+    if (option !== args[i]) {
+      if (!hasWord(table.value, option) && !hasWord(table.optional, option)) return { asks: i + 1 };
+    } else if (hasWord(table.value, option)) {
+      if (++i < args.length ? args[i].startsWith("-") : ends) return { asks: Math.min(i + 1, args.length) };
+    } else if (!hasWord(table.none, option)) {
+      return { asks: i + 1 };
+    }
+  }
+  return { asks: null, at: i };
+}
+
+// gitAsks is checkGitPostSubcommand in Go, for the words from the subcommand on.
+function gitAsks(args, ends) {
+  if (!args.length) return null;
+  const [sub, ...rest] = args;
+  const actions = Object.keys(OPTION_TABLES).filter((k) => k.startsWith(`git ${sub} `));
+  const bare = Object.hasOwn(OPTION_TABLES, `git ${sub}`) ? OPTION_TABLES[`git ${sub}`] : null;
+  if (!bare && !actions.length) return 1;
+  if (actions.length && rest.length && !rest[0].startsWith("-")) {
+    if (!actions.includes(`git ${sub} ${rest[0]}`)) return 2;
+    const n = optionsAsk(OPTION_TABLES[`git ${sub} ${rest[0]}`], rest.slice(1), ends);
+    return n === null ? null : n + 2;
+  }
+  if (!bare) return rest.length ? 2 : ends ? 1 : null;
+  const n = optionsAsk(bare, rest, ends) ?? (sub === "config" ? gitConfigAsks(rest, ends) : null);
+  return n === null ? null : n + 1;
+}
+
+// gitConfigAsks is checkGitConfigShape in Go: it runs with one --get NAME or --list, and
+// the options first.
+function gitConfigAsks(args, ends) {
+  let reads = 0;
+  let lists = 0;
+  let i = 0;
+  for (; i < args.length && args[i].startsWith("-"); i++) {
+    if (["--get", "--get-all"].includes(args[i])) reads++;
+    else if (["--list", "-l"].includes(args[i])) lists++;
+    else if (!["--global", "--local", "--system"].includes(args[i])) return i + 1;
+    if (reads + lists > 1) return i + 1;
+  }
+  const names = args.length - i;
+  if (names === 0) return ends && !lists ? args.length : null;
+  return reads === 1 && names === 1 && ends ? null : i + 1;
+}
+
+// packageCommandAsks is commandTable.read in Go.
+function packageCommandAsks(table, args) {
+  let sub = "";
+  let script = false;
+  let dashes = false;
+  let behindOption = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--" && !dashes) {
+      dashes = true;
+      behindOption = false;
+      continue;
+    }
+    if (/^-./.test(a) || (a === "-" && dashes)) {
+      if (dashes) continue; // only an exact rule covers it: needsExactRule
+      const option = a.split("=")[0];
+      if (hasWord(table.values, option)) {
+        if (option === a && ++i < args.length && args[i].startsWith("-")) return i + 1;
+      } else if (!hasWord(table.flags, a)) {
+        return i + 1;
+      }
+      behindOption = true;
+      continue;
+    }
+    if (behindOption && ["true", "false", "null"].includes(a)) return i + 1;
+    behindOption = false;
+    if (sub === "") {
+      if (!hasWord(table.subs, a)) return i + 1;
+      sub = a;
+    } else if (["run", "run-script", "rum", "urn"].includes(sub) && !script) {
+      script = true;
+      if (a === "env" || (table.scripts && !hasWord(table.scripts, a))) return i + 1;
+    }
+  }
+  return null;
+}
+
+// wordsAsk asks the reader of a program.
+function wordsAsk(prog, args, ends) {
+  const [first] = args;
+  if (/^git-./.test(prog)) return 0;
+  if (["exit", "return"].includes(prog)) return args.length && (!/^[0-9]+$/.test(first) || args.length > 1 || !ends) ? 1 : null;
+  if (prog === "printf") return args.length ? (first.startsWith("-") ? 1 : null) : ends ? 0 : null;
+  const info = ends && args.length === 1 && ["--version", "-V", "--help"].includes(first);
+  if (hasWord(INTERPRETERS.all, prog)) {
+    if (!args.length) return ends ? 0 : null;
+    return !info && (first === "" || first.startsWith("-") || (hasWord(INTERPRETERS.withCommands, prog) && !/[./]/.test(first))) ? 1 : null;
+  }
+  if (Object.hasOwn(COMMAND_TABLES, prog)) return packageCommandAsks(COMMAND_TABLES[prog], args);
+  if (Object.hasOwn(GLOBAL_OPTIONS, prog) && !info) {
+    const { asks, at } = globalOptionsAsk(GLOBAL_OPTIONS[prog], args, ends);
+    if (asks !== null || prog !== "git") return asks;
+    const n = gitAsks(args.slice(at), ends);
+    return n === null ? null : n + at;
+  }
+  return Object.hasOwn(OPTION_TABLES, prog) ? optionsAsk(OPTION_TABLES[prog], args, ends) : null;
+}
+
 // alwaysAsks returns the part of an allow rule that makes every command it matches
 // ask, or "". Only whole words count: "pipx run*" also matches "pipx runpip". When
 // in doubt it returns "", because a missing mark does less harm than a wrong one.
+// Nobody reads the words of sed and find here, nor the tests of test and [.
 function alwaysAsks(pattern) {
   const words = (ruleStart(pattern, true) ?? "").split(" ");
   words.pop(); // what stands directly in front of the first wildcard
@@ -391,29 +641,27 @@ function alwaysAsks(pattern) {
     const [name, ...path] = command.split(" ");
     if (name !== prog) continue;
     if (!path.length) return prog;
-    // Like reachesSubcommand in Go.
-    let at = 0;
-    let options = false;
-    for (const a of args) {
-      if (a === path[at]) at++;
-      else if (a.startsWith("-") && a !== "-") options = true;
-      else if (!options && a !== "" && a !== "-") break;
-      if (at === path.length) return command;
-    }
+    if (reachesSubcommand(args, path)) return command;
   }
-  if (!Object.hasOwn(READ_FIRST_WORDS, prog) || !args[0]) return "";
-  const read = READ_FIRST_WORDS[prog].split(" ");
-  if (["git", "hub"].includes(prog) && Object.hasOwn(READ_GIT_ACTIONS, args[0]) && args.length > 1) {
-    const actions = READ_GIT_ACTIONS[args[0]].split(" ");
-    const word = args[1];
-    let known = actions.includes(word);
-    if (word.startsWith("-") && actions.includes("-")) {
-      known = word === "-" || word === "--" || (word.startsWith("--") ? actions.some((a) => a.startsWith(word.split("=")[0])) : [...word.slice(1)].every((c) => actions.includes(`-${c}`)));
-    }
-    return known ? "" : `${prog} ${args[0]} ${word}`;
+  const usual = PROGRAM_ALIASES[prog] || prog;
+  const n = wordsAsk(usual, args, ruleStart(pattern) === null);
+  if (n === null) return "";
+  const what = [prog, ...args.slice(0, n)].map((w) => w || "''").join(" ");
+  return wordsAsk(usual, args.slice(0, n), true) === null ? `${what} with more words behind it` : what; // git stash -- runs alone
+}
+
+// reachesSubcommand is like the function of that name in Go: true when the words have
+// the subcommand, false when no word behind them can make it so, null when one can.
+function reachesSubcommand(args, path) {
+  let at = 0;
+  let options = false;
+  for (const a of args) {
+    if (a === path[at]) at++;
+    else if (/^-./.test(a)) options = true;
+    else if (!options && a !== "" && a !== "-") return false;
+    if (at === path.length) return true;
   }
-  if (args[0].startsWith("-") !== read[0].startsWith("-") || read.includes(args[0])) return "";
-  return `${prog} ${args[0]}`;
+  return null;
 }
 
 // noEffectRuleNote explains an allow rule that can only match commands which ask
@@ -487,6 +735,76 @@ function needsExactRule(prog, args) {
   return false;
 }
 
+const settingsPrograms = [...Object.keys(SETTINGS_COMMANDS), ...Object.keys(PROGRAM_ALIASES).filter((a) => Object.hasOwn(SETTINGS_COMMANDS, PROGRAM_ALIASES[a]))];
+
+// settingsNoteName says whether a rule that begins with these words matches a command
+// that changes settings (changesSettings in Go): null for no, or what to call the
+// command, and whether all the rule matches are such. partial is what stands directly in
+// front of the wildcard.
+function settingsNoteName(prog, args, partial) {
+  const name = PROGRAM_ALIASES[prog] || prog;
+  if (!Object.hasOwn(SETTINGS_COMMANDS, name)) return null;
+  const c = SETTINGS_COMMANDS[name];
+  let words = args.map((a) => (a.startsWith("-") ? a : a.toLowerCase()));
+  if (name === "rustup") {
+    if (words[0]?.startsWith("+")) words = words.slice(1);
+    else if (!words.length && partial.startsWith("+")) return { name: prog, all: false };
+  }
+  let found = null;
+  for (const [subs, changes] of [[c.writes, settingsWritten], [c.config, settingsConfigured]]) {
+    for (const sub of subs ? subs.split(", ") : []) {
+      const path = sub.split(" ");
+      const reaches = reachesSubcommand(words, path);
+      if (reaches) {
+        // Any of the words that can be the subcommand counts, as in Go.
+        if (words.some((w, i) => w === path.at(-1) && changes(c, sub, words.slice(i + 1)))) return { name: `${prog} ${sub}`, all: true };
+        found = found && found.name !== prog ? found : { name: `${prog} ${sub}`, all: false };
+      } else if (reaches === null && !found && wordCanBecome(words, path, partial.toLowerCase())) {
+        found = { name: prog, all: false };
+      }
+    }
+  }
+  return found;
+}
+
+// wordCanBecome: the last word, of which only the beginning is known, can be the next one
+// of path or one in front of it.
+function wordCanBecome(words, path, partial) {
+  if (partial === "" || partial.startsWith("-") || words.some((w) => /^-./.test(w))) return true;
+  return path[words.filter((w) => w !== "" && w !== "-").length].startsWith(partial);
+}
+
+// settingsWritten: a command with these words behind the subcommand changes settings,
+// whatever else stands there.
+function settingsWritten(c, sub, rest) {
+  if (hasWord(c.some, sub)) return false;
+  return rest.length ? !hasWord(c.help, rest[0]) : !c.help && !hasWord(c.bare, sub);
+}
+
+// settingsConfigured is the same for config: onlyReads in Go is false.
+function settingsConfigured(c, sub, rest) {
+  if (hasWord(c.help, rest[0] || "")) return false;
+  if (rest.length === 1 && !rest[0].startsWith("-")) return false; // --help can follow
+  if (rest.length > 1 && !rest[0].startsWith("-") && hasWord(c.help, rest[1])) return false;
+  let names = 0;
+  for (let i = 0; i < rest.length; i++) {
+    const option = rest[i].split("=")[0];
+    if (names === 0 && hasWord(c.reads, rest[i])) return false;
+    if (rest[i].startsWith("-")) {
+      if (hasWord(c.values, option)) {
+        if (option === rest[i] && ++i < rest.length && rest[i].startsWith("-")) return true;
+      } else if (!hasWord(c.flags, option)) {
+        return true;
+      }
+    } else if (!c.name || names > 0 || rest[i].includes("=")) {
+      return true;
+    } else {
+      names++;
+    }
+  }
+  return false;
+}
+
 // writerRuleNote explains an allow rule with a wildcard that matches commands which
 // can write files or start a program: for those the gate wants a rule without
 // wildcards.
@@ -505,16 +823,19 @@ export function writerRuleNote(rule) {
     start = start.replace(/^(git|hub|go|cargo|kubectl) (?:(?:-[Ccn]|--context|--cluster|--namespace) [^ ]*(?: |$)|[-+][^ ]*(?: |$)| )+/, "$1 ");
   }
   if (/^(gh|docker|podman) /.test(start)) start = start.replace(/ (?:(?:-R|--repo|-H|--host|-c|--context|--config|-l|--log-level|--connection|--url|--root) [^ ]*|-[^ ]*)(?= |$)/g, "");
-  const strong = "Does not apply to commands that can write files or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
+  const [, ...behind] = start.split(" ");
+  const settings = prog ? settingsNoteName(prog, behind.slice(0, -1), behind.at(-1) ?? "") : null;
+  const strong = "Does not apply to commands that can write files, change settings or start another program (such as cp or docker run): only an exact rule for the whole command, without wildcards, does.";
   const broad = "Covers every command that begins like this, not only the one you may have in mind. It does not apply to those that can write files or start another program (such as cp or docker run): they need an exact rule for the whole command, without wildcards. No rule can allow a command that always asks (such as npx or git stash drop).";
   const weak = (name) => `Does not apply to every form of ${name}: one that can write files, change settings or start another program needs an exact rule for the whole command, without wildcards.`;
   const begins = (name) => start.startsWith(`${name} `);
-  if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args))) return strong;
+  if (WRITER_COMMANDS.some(begins) || (prog && needsExactRule(prog, args)) || settings?.all) return strong;
   if (/^cargo (?:[^ -][^ ]* )*-- /.test(start)) return null; // the rest is for the program that cargo runs
   const form = FORM_COMMANDS.find(begins);
   if (form) return weak(form);
+  if (settings && settings.name !== prog) return weak(settings.name);
   if (WRITER_COMMANDS.some(reaches)) return broad;
-  const part = FORM_COMMANDS.find(reaches);
+  const part = settings?.name || FORM_COMMANDS.find(reaches) || (prog ? "" : settingsPrograms.find(reaches));
   return part ? weak(part) : null;
 }
 
@@ -1160,7 +1481,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below, and so are many, but not all, <code>allow</code> rules that have no effect because their commands always ask. Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch. It also holds the Pod's startup files: <code>/workspace/etc/bootstrap.sh</code> and the autostart services of <code>/workspace/etc/services.toml</code> run at Pod start only with the content the owner approved. A changed file is not run and waits for approval (<b>Startup files</b> in the Container tab). What those files call or load is not checked. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). So do commands that change the settings of later ones (<code>mise trust</code>, <code>pip config set</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below, and so are <code>allow</code> rules that have no effect because their commands always ask (except for <code>sed</code>, <code>find</code> and <code>test</code>). Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch. It also holds the Pod's startup files: <code>/workspace/etc/bootstrap.sh</code> and the autostart services of <code>/workspace/etc/services.toml</code> run at Pod start only with the content the owner approved. A changed file is not run and waits for approval (<b>Startup files</b> in the Container tab). What those files call or load is not checked. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">

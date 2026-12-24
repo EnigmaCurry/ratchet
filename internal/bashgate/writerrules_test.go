@@ -21,7 +21,7 @@ import (
 // formCommandNames are the beginnings of commands that need an exact rule in some
 // of their forms only.
 func formCommandNames() []string {
-	names := []string{"cargo", "ip", "kubectl", "sqlite3"}
+	names := []string{"cargo", "crontab", "ip", "kubectl", "sqlite3"}
 	add := func(prog string) {
 		names = append(names, prog)
 		for alias, of := range programAliases {
@@ -117,6 +117,7 @@ func writerCommandNames() []string {
 	for prog := range fileWriters {
 		add(prog)
 	}
+	names = append(names, "ed", "sponge")
 	for _, table := range []map[string]string{writingSubcommands, hiddenSubcommands} {
 		for prog, subs := range table {
 			for _, sub := range strings.Split(subs, ", ") {
@@ -247,7 +248,7 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	examples := append(slices.Clone(writerCommands), startingForms...)
+	examples := append(append(slices.Clone(writerCommands), startingForms...), settingsWrites...)
 	var patterns []string
 	var marked []bool
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -356,6 +357,12 @@ func TestStrongRuleNote(t *testing.T) {
 	}
 	for _, list := range formOptions() {
 		vocab = append(vocab, strings.Fields(list)...)
+	}
+	for prog := range webSettingsCommands() {
+		forms[prog] = true
+	}
+	for _, cmd := range append(slices.Clone(settingsWrites), settingsReads...) {
+		vocab = append(vocab, strings.Fields(cmd)[1:]...)
 	}
 	progs := slices.Sorted(maps.Keys(forms))
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
