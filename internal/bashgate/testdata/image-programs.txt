@@ -1,13 +1,19 @@
 # The programs on the PATH of the sandbox image, one name per line, for
 # TestProgramInventoryIsComplete. To make it again, in the new image, with bash:
-#   IFS=:; for d in $PATH; do ls "$d"; done | sort -u
+#   (IFS=:; for d in $PATH; do for f in "$d"/*; do [[ -f $f && -x $f ]] && echo "${f##*/}"; done; done) | sort -u
+# (Files only: /usr/bin/X11 is a link to the folder itself.)
 # Then review the new names, put them into programs.tsv, and write down the hash
 # that TestImageListingIsForThisDockerfile prints.
 #
 # These names were read from the layers of localhost/ratchet-sandbox:latest
-# (arm64, built 2026-12-21).
+# (arm64, built 2026-12-21) and from an amd64 image built from the Dockerfile on
+# 2026-12-24. Those that only the second has are marked amd64; the names with aarch64
+# in them are only in the first.
 #
 # dockerfile: f7c822877ab943807e0ef70d100da22ad84d504bd9dcb5332e90007d50b5f2bb
+#
+# In the Dockerfile, but not in that image, which is older: written down from
+# memory of the packages gawk and bsdextrautils, not read from an image.
 7z
 7za
 7zr
@@ -135,12 +141,17 @@ cksum
 clear
 clear_console
 cmp
+col
+colcrt
+colrm
+column
 comm
 corelist
 corepack
 cp
 cpan
 cpan5.40-aarch64-linux-gnu
+cpan5.40-x86_64-linux-gnu	amd64
 cpp
 cpp-14
 csplit
@@ -269,6 +280,8 @@ fusermount
 fusermount3
 g++
 g++-14
+gawk
+gawkbug
 gcc
 gcc-14
 gcc-ar
@@ -336,8 +349,10 @@ h2ph
 h2xs
 handlebars
 hardlink
+hd
 head
 helpztags
+hexdump
 host
 hostid
 hostname
@@ -347,6 +362,7 @@ htdbm
 htdigest
 htpasswd
 httxt2dbm
+i386	amd64
 iconv
 iconvconfig
 id
@@ -406,6 +422,7 @@ login
 loginctl
 logname
 logresolve
+look
 losetup
 ls
 lsblk
@@ -502,6 +519,7 @@ pdb3.13
 peekfd
 perl
 perl5.40-aarch64-linux-gnu
+perl5.40-x86_64-linux-gnu	amd64
 perl5.40.1
 perlbug
 perldoc
@@ -566,6 +584,7 @@ qrcode-terminal
 qt-faststart
 ranlib
 ratchet-chromium
+ratchet-mcp
 rbash
 rdma
 readelf
@@ -751,6 +770,7 @@ ucfq
 ucfr
 uclampset
 ucs2any
+ul
 umount
 uname
 uncompress
@@ -804,6 +824,43 @@ which.debianutils
 who
 whoami
 wipefs
+x86_64	amd64
+x86_64-linux-gnu-addr2line	amd64
+x86_64-linux-gnu-ar	amd64
+x86_64-linux-gnu-as	amd64
+x86_64-linux-gnu-c++filt	amd64
+x86_64-linux-gnu-cpp	amd64
+x86_64-linux-gnu-cpp-14	amd64
+x86_64-linux-gnu-elfedit	amd64
+x86_64-linux-gnu-g++	amd64
+x86_64-linux-gnu-g++-14	amd64
+x86_64-linux-gnu-gcc	amd64
+x86_64-linux-gnu-gcc-14	amd64
+x86_64-linux-gnu-gcc-ar	amd64
+x86_64-linux-gnu-gcc-ar-14	amd64
+x86_64-linux-gnu-gcc-nm	amd64
+x86_64-linux-gnu-gcc-nm-14	amd64
+x86_64-linux-gnu-gcc-ranlib	amd64
+x86_64-linux-gnu-gcc-ranlib-14	amd64
+x86_64-linux-gnu-gcov	amd64
+x86_64-linux-gnu-gcov-14	amd64
+x86_64-linux-gnu-gcov-dump	amd64
+x86_64-linux-gnu-gcov-dump-14	amd64
+x86_64-linux-gnu-gcov-tool	amd64
+x86_64-linux-gnu-gcov-tool-14	amd64
+x86_64-linux-gnu-gprof	amd64
+x86_64-linux-gnu-ld	amd64
+x86_64-linux-gnu-ld.bfd	amd64
+x86_64-linux-gnu-lto-dump	amd64
+x86_64-linux-gnu-lto-dump-14	amd64
+x86_64-linux-gnu-nm	amd64
+x86_64-linux-gnu-objcopy	amd64
+x86_64-linux-gnu-objdump	amd64
+x86_64-linux-gnu-ranlib	amd64
+x86_64-linux-gnu-readelf	amd64
+x86_64-linux-gnu-size	amd64
+x86_64-linux-gnu-strings	amd64
+x86_64-linux-gnu-strip	amd64
 xargs
 xkbbell
 xkbcomp
@@ -849,20 +906,3 @@ zstdcat
 zstdgrep
 zstdless
 zstdmt
-#
-# In the Dockerfile, but not in that image, which is older: written down from
-# memory of the packages gawk and bsdextrautils, not read from an image.
-gawk
-gawkbug
-igawk
-col
-colcrt
-colrm
-column
-hd
-hexdump
-look
-ul
-write
-write.ul
-ratchet-mcp
