@@ -202,8 +202,7 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 				return false, false
 			}
 		}
-		e.markMailboxEventsDone(ctx, evs)
-		return false, false
+		return e.recoveryReadFailed(ctx, model.Pod{ID: evs[0].PodID}, model.Bot{ID: botID}, evs, berr)
 	}
 
 	podID := bot.PodID
@@ -212,8 +211,7 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 	}
 	pod, perr := e.deps.Store.GetPod(ctx, podID)
 	if perr != nil {
-		e.markMailboxEventsDone(ctx, evs)
-		return false, false
+		return e.recoveryReadFailed(ctx, model.Pod{ID: podID}, bot, evs, perr)
 	}
 	if e.isPodLocked(pod) {
 		return false, false
@@ -416,6 +414,18 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 	e.recordLog("warn", "actor", pod, bot, "Recovered interrupted turn after daemon restart",
 		fmt.Sprintf("synthesized_tool_results=%d, mailbox_events=%d", len(dangling), len(evs)))
 	return true, false
+}
+
+// recoveryReadFailed gives the events up if their bot or Pod is gone, and leaves them for
+// a later recovery if it could only not be read. It returns what recoverClaimedBotLocked
+// does.
+func (e *Engine) recoveryReadFailed(ctx context.Context, pod model.Pod, bot model.Bot, evs []model.MailboxEvent, err error) (bool, bool) {
+	if errors.Is(err, model.ErrNotFound) {
+		e.markMailboxEventsDone(ctx, evs)
+		return false, false
+	}
+	e.recordLog("error", "actor", pod, bot, "Failed to read the bot or its Pod during restart recovery", err.Error())
+	return false, true
 }
 
 func (e *Engine) tryClaimBot(botID string) bool {

@@ -1693,3 +1693,78 @@ func TestMidStreamIdempotentWebhookDuringNonToolReplyAndPostRecoveryDedup(t *tes
 		t.Fatalf("expected post-recovery deduplicated replay not to wake LLM again, got %d total calls", got)
 	}
 }
+
+// failingReadStore lets the GetBot or GetPod fail that brings its counter to 0.
+type failingReadStore struct {
+	*store.SQLiteStore
+	bot, pod atomic.Int32
+	err      error
+}
+
+func (s *failingReadStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if s.bot.Add(-1) == 0 {
+		return model.Bot{}, s.err
+	}
+	return s.SQLiteStore.GetBot(ctx, id)
+}
+
+func (s *failingReadStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	if s.pod.Add(-1) == 0 {
+		return model.Pod{}, s.err
+	}
+	return s.SQLiteStore.GetPod(ctx, id)
+}
+
+// An interrupted turn is given up only if its bot or Pod is gone. If one could not be
+// read, the next recovery finds the turn.
+func TestRecoveryKeepsTurnIfReadFails(t *testing.T) {
+	broken := errors.New("disk I/O error")
+	for _, c := range []struct {
+		name     string
+		bot, pod int32
+		err      error
+		kept     bool
+	}{
+		{"bot not read", 1, 0, broken, true},
+		{"Pod not read", 0, 2, broken, true}, // the first is by RecoverPodInterruptedTurns
+		{"bot gone", 1, 0, store.ErrNotFound, false},
+		{"Pod gone", 0, 2, store.ErrNotFound, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, bot := newArchiveHarness(t)
+			eng := h.newEngine()
+			st := &failingReadStore{SQLiteStore: h.st, err: c.err}
+			eng.deps.Store = st
+			startEngine(t, eng)
+			payload, _ := json.Marshal(inboxPayload{Content: "work", AlreadyAppended: true})
+			ev, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload, Status: model.MailboxProcessing})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.bot.Store(c.bot)
+			st.pod.Store(c.pod)
+			eng.RecoverPodInterruptedTurns(ctx, bot.PodID)
+			evs, err := h.st.ListProcessingMailboxEvents(ctx)
+			if err != nil || (len(evs) == 1 && evs[0].ID == ev.ID) != c.kept {
+				t.Errorf("after the failed read: %d events in progress, %v; kept should be %v", len(evs), err, c.kept)
+			}
+			logged := false
+			for _, l := range h.logs.List() {
+				logged = logged || l.Level == "error" && l.Details == broken.Error()
+			}
+			if logged != c.kept {
+				t.Errorf("logged = %v, want %v", logged, c.kept)
+			}
+			eng.RecoverPodInterruptedTurns(ctx, bot.PodID)
+			waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the bot to be idle")
+			want := 0
+			if c.kept {
+				want = 1
+			}
+			if n := h.llm.requestCount(); n != want {
+				t.Errorf("%d turns after the next recovery, want %d", n, want)
+			}
+		})
+	}
+}
