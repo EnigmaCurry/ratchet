@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -167,7 +168,9 @@ func manyWordsCalls(t *testing.T, cmds []string) [][]string {
 	}
 	dir, folder := t.TempDir(), t.TempDir()
 	out, _ := os.Create(dir + "/out")
-	cmd := exec.Command("bash", "-c", limitBash+"exec 9>&3 3>&-; . /dev/stdin", "x", folder)
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer stop()
+	cmd := exec.CommandContext(ctx, "bash", "-c", limitBash+"exec 9>&3 3>&-; . /dev/stdin", "x", folder)
 	cmd.Stdin, cmd.Env = &in, []string{"HOME=/h", "PATH=/nonexistent"}
 	cmd.ExtraFiles = []*os.File{out}
 	if err := cmd.Run(); err != nil {

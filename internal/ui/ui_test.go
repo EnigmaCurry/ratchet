@@ -4128,6 +4128,7 @@ const sandbox = {
   renderPodExtraPackagesSection: () => '<div data-mock-packages="1"></div>',
   renderPodFirewallSection: () => '<div data-mock-firewall="1"></div>',
   renderSandboxImageField: () => '<div data-mock-sandbox-image="1"></div>',
+  bashWritesNoteHTML: () => '',
   sandboxImageRequestValue: (raw, o) => (o && o.admin ? String(raw || "").trim() : ""),
   podSlugProblem: () => "", // web/podslug.js (covered by web/podslug.test.mjs)
   limitHint: () => "", stepFor: (value, step) => step, // web/podlimits.js (covered by web/podlimits.test.mjs)

@@ -8,8 +8,8 @@
 #                     an exact rule can allow most of those too
 #        asks         always asks, for another reason (shells, editors, system administration)
 # from:  image        found in localhost/ratchet-sandbox (arm64, built 2026-12-21)
-#        Dockerfile   installed by deploy/sandbox/Dockerfile, which is newer than that image; names from memory
-#        amd64        the arm64 name with the other target
+#        Dockerfile   not in that image, which is older than deploy/sandbox/Dockerfile, but in the amd64 one built 2026-12-24
+#        amd64        only in the amd64 image: the arm64 name with the other target, and with its class
 # name	class	package	from	note
 7z	writer	7zip	image
 7za	writer	7zip	image
@@ -312,7 +312,7 @@ git-upload-pack	asks	git	image
 gmake	plain	make	image	builds: runs what the project says; --eval takes commands from the command line
 gocryptfs	starter	gocryptfs	image
 gocryptfs-xray	asks	gocryptfs	image
-gp-archive	writer	binutils	image
+gp-archive	starter	binutils	image	a link to gprofng-archive
 gp-collect-app	starter	binutils	image
 gp-display-html	starter	binutils	image
 gp-display-src	starter	binutils	image
@@ -363,7 +363,6 @@ i386	starter	util-linux	amd64
 iconv	tabled	libc-bin	image	writes with an output option
 iconvconfig	writer	libc-bin	image
 id	plain	coreutils	image
-igawk	asks	gawk	Dockerfile
 infocmp	plain	ncurses-bin	image
 infotocap	writer	ncurses-bin	image
 inotifywait	tabled	inotify-tools	image	-o names an output file
@@ -822,8 +821,6 @@ which.debianutils	plain	debianutils	image
 who	plain	coreutils	image
 whoami	plain	coreutils	image
 wipefs	asks	util-linux	image
-write	plain	bsdextrautils	Dockerfile
-write.ul	plain	bsdextrautils	Dockerfile
 x86_64	starter	util-linux	amd64
 x86_64-linux-gnu-addr2line	plain	binutils-x86-64-linux-gnu	amd64
 x86_64-linux-gnu-ar	writer	binutils-x86-64-linux-gnu	amd64

@@ -125,6 +125,32 @@ run	go vet ./... && go test ./...
 run	go mod tidy
 run	gofmt -l .
 run	gofmt -w internal/x.go
+run	yq .a cfg
+run	make -j$(nproc)
+run	make -j"$(nproc)" test
+run	make -j$N test
+run	make "$TARGET"
+run	make -C "$D" all
+run	make PREFIX=/opt install
+run	make HOME=/x
+ask	make -j $((N+1))
+run	just $X
+ask	npm run $S
+run	npm test -- PWD=1
+ask	cargo build -j$N
+run	cargo build -j "$N"
+run	ninja -j$N
+ask	xargs -P$N make
+run	go test -run $X ./...
+run	git log --grep=HOME=
+run	rg HOME= .
+run	cmake -DHOME=/x .
+run	pytest -k "$K"
+run	mvn -T$N test
+run	./gradlew $T
+ask	yq -i .a=1 cfg
+run	xxd a.bin
+ask	xxd a.bin cfg
 run	CGO_ENABLED=0 go build -o bin/x ./cmd/x
 ask	GOOS=linux GOARCH=arm64 go build ./...
 ask	GOFLAGS=-mod=mod go test ./...

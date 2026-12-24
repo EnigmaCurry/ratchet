@@ -186,7 +186,7 @@ export const WRITER_COMMANDS = Object.freeze([
   "csplit", "dd", "debconf-copydb", "dpkg", "dpkg-deb", "dpkg-distaddfile", "dpkg-divert", "dpkg-genbuildinfo", "dpkg-genchanges", "dpkg-gencontrol", "dpkg-gensymbols", "dpkg-mergechangelogs",
   "dpkg-name", "dpkg-shlibdeps", "dpkg-source", "dpkg-split", "ed", "elfedit", "enc2xs", "fallocate", "ffmpeg", "ffprobe", "file-rename", "fonttosfnt", "gcc-ranlib", "gcov", "gcov-tool", "gcp",
   "gcsplit", "gdd", "gencat", "gh alias", "gh config set", "gh ext", "gh extension", "gh extensions", "gh gist clone", "gh release download", "gh repo clone", "gh run download", "ginstall", "gio",
-  "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gp-archive", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip",
+  "git clone", "git init", "git submodule", "git worktree", "glink", "gln", "gmv", "go install", "gpatch", "gpgtar", "gsplit", "gtar", "gtee", "gtruncate", "gunzip", "gzexe", "gzip",
   "h2ph", "h2xs", "handlebars", "hardlink", "helpztags", "htdbm", "htdigest", "htpasswd", "httxt2dbm", "hub clone", "hub init", "hub submodule", "hub worktree", "iconvconfig", "infotocap", "install",
   "json5", "kubectl cp", "ldconfig", "lesskey", "libnetcfg", "link", "ln", "localedef", "lz4", "lz4c", "lz4cat", "lzma", "mkfontdir", "mkfontscale", "mv", "objcopy", "p7zip", "pacote", "patch",
   "pax", "pigz", "pl2pm", "pod2html", "pod2man", "pod2text", "pod2usage", "podchecker", "prename", "ptar", "ptargrep", "ptx", "py3clean", "py3compile", "pygettext", "pzstd", "qt-faststart", "ranlib",
@@ -198,9 +198,9 @@ export const WRITER_COMMANDS = Object.freeze([
 // Programs of which only some forms do that (formCommandNames in Go, compared by a
 // test).
 export const FORM_COMMANDS = Object.freeze([
-  "ab", "apt", "apt-get", "bzless", "cargo", "crontab", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv", "inotifywait", "ip",
-  "journalctl", "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss", "tree", "uniq", "xzless",
-  "yarn", "zless", "zstdless", "zstless",
+  "ab", "apt", "apt-get", "bzless", "cargo", "crontab", "curl", "docker", "eslint", "fd", "fdfind", "file", "fsnotifywait", "gprof", "gshuf", "gsort", "guniq", "iconv",
+  "inotifywait", "ip", "journalctl", "kubectl", "less", "lz4less", "lzless", "npm", "openssl", "pager", "pnpm", "podman", "podman-remote", "rg", "setterm", "shuf", "sort", "sqlite3", "ss",
+  "tree", "uniq", "xxd", "xzless", "yarn", "yq", "zless", "zstdless", "zstless",
 ]);
 
 // Options that make a form of these programs one of those (formOptions in Go,
@@ -221,6 +221,7 @@ export const FORM_OPTIONS = Object.freeze({
   "setterm": "-dump --dump -append --append",
   "ss": "-D -K --diag --kill",
   "tree": "-o -R --output",
+  "yq": "-i -s --inplace --in-place --split-exp --split-exp-file",
 });
 
 // The other way around: a form of these programs is one of those unless its options
@@ -229,7 +230,7 @@ export const FORM_READS = Object.freeze({
   "apt": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "list search show policy depends rdepends madison help", "values": "-t --target-release"},
   "apt-get": {"flags": "-a --all-versions -q -qq --quiet -n --names-only -f --full --installed --upgradable --upgradeable --manual-installed --no-all-versions -i --important --recurse -v --version -h --help", "subs": "indextargets help", "values": "-t --target-release"},
   "bzless": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
-  "docker": {"flags": "-D --debug -v --version --help", "letters": "adfilnpqstv", "options": "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type --follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human --time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform --driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw", "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect", "values": "-c --context -l --log-level"},
+  "docker": {"flags": "-D --debug -v --version --help", "letters": "adfilnpqstv", "options": "--help --all --filter --format --last --latest --no-trunc --quiet --size --sort --noheading --pod --digests --history --type --follow --since --until --tail --timestamps --details --names --stream --no-stream --no-reset --interval --limit --human --time --timeout --signal --ignore --force --volumes --link --depend --no-prune --all-tags --platform --driver --subnet --gateway --ip-range --internal --attachable --ipv6 --label --alias --ip --verbose --no-resolve --raw", "own": {"config inspect": "--pretty", "history": "-H", "image history": "-H", "image list": "--tree", "image ls": "--tree", "images": "--tree", "node inspect": "--pretty", "service inspect": "--pretty", "service logs": "--no-task-ids"}, "paths": "help, version, info, events, search, ps, images, logs, inspect, pull, stop, restart, kill, pause, unpause, wait, rm, rmi, tag, rename, top, stats, port, diff, history, container ls, container list, container ps, container logs, container inspect, container stop, container restart, container kill, container pause, container unpause, container wait, container rm, container rename, container top, container stats, container port, container diff, container prune, image ls, image list, image inspect, image history, image pull, image rm, image tag, image prune, network ls, network list, network inspect, network create, network connect, network disconnect, network rm, network prune, volume ls, volume list, volume inspect, volume create, volume rm, volume prune, system df, system info, system events, system prune, secret ls, secret inspect, push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect, container remove, image remove, network remove, volume remove, secret list, checkpoint ls, checkpoint list, buildx ls, buildx du, buildx version", "values": "-l --log-level"},
   "ip": {"actions": "show list lst sh ls help get", "flags": "-4 -6 -s -stats -statistics -d -details -j -json -p -pretty -o -oneline -br -brief -c -color -h -human -r -resolve -t -timestamp -V -Version --version -help", "subs": "a ad addr address l link r ro rou route ru rule n neigh neighbor neighbour maddr mroute tunnel tunnels netns help", "values": ""},
   "less": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
   "lz4less": {"words": "^(?:--?|-[aeEFgGiIJKLmMnNqQrRsSVwWX]+|-[bhjxyz]-?[0-9]+|--(?:chop-long-lines|help|ignore-case|line-numbers|no-init|no-lessopen|quit-at-eof|quit-if-one-screen|squeeze-blank-lines|status-column|use-color|version|wordwrap)|\\+\\+?(?:[0-9]+[gG%]?|[GF]))$"},
@@ -256,7 +257,7 @@ export const ALWAYS_ASK_COMMANDS = Object.freeze([
   "dirs", "disown", "doas", "dotnet exec", "dpkg-architecture --command", "dpkg-architecture -c", "dpkg-buildpackage", "dpkg-buildtree", "dpkg-maintscript-helper", "dpkg-preconfigure",
   "dpkg-reconfigure", "dpkg-statoverride", "dpkg-trigger", "dumb-init", "editor", "enable", "env", "eval", "ex", "exec", "expiry", "faillock", "fakechroot", "fakeroot", "faketime", "fc",
   "fcgistarter", "fg", "fish", "flock", "fsck", "fsfreeze", "fstab-decode", "fstrim", "fusermount", "fusermount3", "gawk", "gawkbug", "gchroot", "gdb", "genl", "genv", "getopts", "getty", "gnice",
-  "gnohup", "gocryptfs", "gocryptfs-xray", "gosu", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm",
+  "gnohup", "gocryptfs", "gocryptfs-xray", "gosu", "gp-archive", "gp-collect-app", "gp-display-html", "gp-display-src", "gp-display-text", "gpasswd", "gpg", "gpg-agent", "gpg-connect-agent", "gpgconf", "gpgsm",
   "gprofng", "gprofng-archive", "gprofng-collect-app", "gprofng-display-html", "gprofng-display-src", "gprofng-display-text", "groupadd", "groupdel", "groupmod", "grpck", "grpconv", "grpunconv",
   "gstdbuf", "gtime", "gtimeout", "gxargs", "gyp", "hash", "help", "history", "hostnamectl", "htcacheclean", "i386", "i486", "i586", "i686", "igawk", "installkernel", "instmodsh", "invoke-rc.d",
   "ionice", "istanbul", "jobs", "kernel-install", "kill", "killall5", "ksh", "ld.so", "ldattach", "let", "linux32", "linux64", "local", "localectl", "login", "loginctl", "logout", "losetup",
@@ -697,10 +698,11 @@ export function noEffectRuleNote(rule) {
 }
 
 // hasUnlistedOption is like subcommandForms.reads in Go.
-function hasUnlistedOption(read, args) {
+function hasUnlistedOption(read, sub, args) {
   if (!read.options) return false;
-  const options = read.options.split(" ");
-  const bundle = new RegExp(`^-[${read.letters}]+([0-9=]|$)`);
+  const own = read.own && Object.hasOwn(read.own, sub) ? read.own[sub].split(" ") : []; // of this subcommand only
+  const options = [...read.options.split(" "), ...own];
+  const bundle = new RegExp(`^-[${read.letters}${own.filter((o) => o.length === 2).map((o) => o[1]).join("")}]+([0-9=]|$)`);
   return args.some((a) => a.length > 1 && a.startsWith("-") && !(a.startsWith("--") ? options.includes(a.split("=")[0]) : bundle.test(a)));
 }
 
@@ -720,9 +722,9 @@ function listedSubcommand(read, args) {
   }
   if (i >= args.length) return null;
   const paths = read.paths.split(", ");
-  if (paths.includes(args[i])) return !hasUnlistedOption(read, args.slice(i + 1));
+  if (paths.includes(args[i])) return !hasUnlistedOption(read, args[i], args.slice(i + 1));
   if (args[i] === "" || !paths.some((p) => p.startsWith(`${args[i]} `))) return false;
-  return i + 1 < args.length ? paths.includes(`${args[i]} ${args[i + 1]}`) && !hasUnlistedOption(read, args.slice(i + 2)) : null;
+  return i + 1 < args.length ? paths.includes(`${args[i]} ${args[i + 1]}`) && !hasUnlistedOption(read, `${args[i]} ${args[i + 1]}`, args.slice(i + 2)) : null;
 }
 
 // needsExactRule reports whether every command that begins with these words is a form
@@ -1482,6 +1484,13 @@ export function renderBashApprovalRuleRowHTML(rule, idx, total, opts = {}) {
     <button type="button" class="icon-btn danger pod-ba-remove" data-action="pod-ba-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
     <div class="pod-ba-rule-note small" id="${noteId}" aria-live="polite" aria-atomic="true">${note}</div>
   </div>`;
+}
+
+// bashWritesNoteHTML says below the Env of a Pod or a bot why every write of a file asks.
+// The server finds that out and writes the text (bash_writes_note), as the gate does.
+export function bashWritesNoteHTML(record, esc = defaultEsc) {
+  const note = String((record && record.bash_writes_note) || "");
+  return note ? `<div class="vault-warn-inline" data-bash-writes-note="1" style="margin-top:6px"><span>⚠ ${esc(note)}</span></div>` : "";
 }
 
 export function renderPodBashApprovalSectionHTML(pod, opts = {}) {

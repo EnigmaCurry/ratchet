@@ -105,13 +105,17 @@ var gitHookNames = map[string]bool{
 
 // gatePaths are the folders of the Pod whose command is judged.
 type gatePaths struct {
-	home     string
-	dirs     []string // on PATH, absolute and clean
-	relative []string // PATH entries that count from the current folder, "." included
-	below    []string // PATH folders below a home folder, without it
-	settings []string // folders whose files decide what programs run
-	owner    []ownerPlace
-	vars     map[string]string
+	home        string
+	dirs        []string // on PATH, absolute and clean
+	relative    []string // PATH entries that count from the current folder, "." included
+	below       []string // PATH folders below a home folder, without it
+	settings    []string // folders whose files decide what programs run
+	owner       []ownerPlace
+	anyFile     bool     // the owner's Env names a file that cannot be told, so every write asks
+	sshReads    []string // variables that an owner's GIT_SSH_COMMAND reads
+	sshReadsAny bool
+	sshReadsOld bool // OLDPWD, which cd sets
+	vars        map[string]string
 }
 
 var defaultPaths = newGatePaths(model.PodPathsFor(nil, nil))
@@ -472,6 +476,10 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 		return
 	}
 	file := word(w.text)
+	if p.paths().anyFile && (relative || countsAsPlace(ownerPlace{path: path.Clean(target)})) {
+		p.failOpaque(say("writes to %s; %s", file, anyFileReason))
+		return
+	}
 	wait := func(n neighbour, reason cardtext.Format) {
 		p.waitFor(n, "", func(other cardtext.Text) cardtext.Text { return reason.With(file, other) })
 	}
@@ -564,7 +572,7 @@ var fileWriters = func() map[string]bool {
 		"curl wget wcurl scp rcp rsync sftp rclone",
 		"tar bsdtar cpio bsdcpio pax ar ffmpeg ffprobe unzip bsdunzip zip 7z 7za 7zr 7zz p7zip unrar dpkg dpkg-deb gpgtar",
 		"gzip gunzip uncompress gzexe pigz unpigz bzip2 bunzip2 bzexe xz unxz lzma unlzma zstd unzstd zstdmt zstdcat pzstd lz4 lz4c lz4cat unlz4",
-		"split csplit ptx cpp objcopy strip elfedit ranlib gcc-ranlib gcov gcov-tool gp-archive rpcgen gencat hardlink",
+		"split csplit ptx cpp objcopy strip elfedit ranlib gcc-ranlib gcov gcov-tool rpcgen gencat hardlink",
 		"dpkg-divert dpkg-split dpkg-distaddfile dpkg-genbuildinfo dpkg-genchanges dpkg-gencontrol dpkg-gensymbols dpkg-mergechangelogs dpkg-name dpkg-shlibdeps dpkg-source update-alternatives debconf-copydb ucf ucfr",
 		"bzip2recover znew zforce zipcloak zipnote zipsplit streamzip ptargrep pacote",
 		"captoinfo infotocap tic iconvconfig ldconfig localedef zic lesskey c_rehash ssh-keygen systemd-creds rtmon update-mime-database",
@@ -825,6 +833,19 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 		p.waitFor(nextToChmod, prog, func(other cardtext.Text) cardtext.Text {
 			return say("makes an empty file and runs %s; in a folder the shell looks for programs in, an empty program does nothing and reports success", other)
 		})
+	}
+	if p.paths().anyFile {
+		how := writesFiles(prog, words)
+		switch prog {
+		case "curl":
+			how = hasOutputForm(prog, words, transportOptionAllowLists[prog])
+		case "touch":
+			how = say("touch, which makes files")
+		}
+		if how != none {
+			p.failOpaque(say("runs %s; %s", how, anyFileReason))
+			return
+		}
 	}
 	if how := writesFiles(prog, words); how != none {
 		p.waitFor(nextToTabled, prog, func(other cardtext.Text) cardtext.Text {

@@ -245,7 +245,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pod.Locked = s.isPodLocked(pod)
-			s.decoratePodSandboxImage(&pod)
+			s.decoratePod(&pod)
 			writeJSON(w, http.StatusCreated, pod)
 			return
 		}

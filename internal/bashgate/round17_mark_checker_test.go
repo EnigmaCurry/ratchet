@@ -35,6 +35,7 @@ func TestRound16NoEffectMarkIsTrue(t *testing.T) {
 
 // A rule marked "Has no effect" must not free any command on a timer.
 func TestZZMarkFuzz(t *testing.T) {
+	t.Parallel()
 	ls, _ := os.ReadDir("/usr/bin")
 	var names []string
 	for _, e := range ls {
@@ -92,6 +93,8 @@ func TestZZMarkFuzz(t *testing.T) {
 	rounds := 250000
 	if testing.Short() {
 		rounds = 40000
+	} else if raceDetector {
+		rounds = 80000
 	}
 	for i := 0; i < rounds; i++ {
 		c := heavy[r.Intn(len(heavy))]

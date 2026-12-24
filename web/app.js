@@ -24,6 +24,7 @@ import {
   visibleText,
   hasHiddenChars,
   renderPodBashApprovalSectionHTML,
+  bashWritesNoteHTML,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
@@ -19340,7 +19341,7 @@ function openPodModal(existing, opts = {}) {
               )
             : field(
                 "Environment variables",
-                `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`,
+                `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>${bashWritesNoteHTML(p, esc)}`,
                 p.encrypted
                   ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
                   : "One KEY=VALUE per line"
@@ -23131,7 +23132,7 @@ function openBotModal(existing, podId, opts = {}) {
               )
             : field(
                 "Environment variables",
-                `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>`,
+                `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>${bashWritesNoteHTML(b, esc)}`,
                 pod && pod.encrypted
                   ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
                   : "One KEY=VALUE per line"

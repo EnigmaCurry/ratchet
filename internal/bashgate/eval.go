@@ -878,6 +878,9 @@ func (p *astExtractor) checkWordIter(loop *syntax.WordIter) {
 		p.failOpaque(say("loop variable %s modifies an execution-affecting environment variable", word(loop.Name.Value)))
 		return
 	}
+	if p.checkSteersSSH(loop.Name.Value); p.opaque {
+		return
+	}
 	open := false
 	for _, item := range loop.Items {
 		w := p.extractWord(item, wordPosArg)
@@ -1112,6 +1115,9 @@ func (p *astExtractor) checkAssign(a *syntax.Assign, allowNaked bool) (parsedWor
 		p.failOpaque(say("sets execution-affecting environment variable %s", word(varName)))
 		return parsedWord{}, false
 	}
+	if p.checkSteersSSH(varName); p.opaque {
+		return parsedWord{}, false
+	}
 	if a.Naked {
 		return staticWord(varName), true
 	}
@@ -1223,6 +1229,9 @@ func (p *astExtractor) checkCallExpr(ce *syntax.CallExpr, hasPipeOrStdin, hasDyn
 		words = append(words, w)
 	}
 
+	if p.checkVariablesInWords(words); p.opaque {
+		return
+	}
 	p.shape = shape
 	p.inspectCommand(words, hasPipeOrStdin, hasDynHdoc)
 }
@@ -1466,7 +1475,7 @@ func (p *astExtractor) extractWord(w *syntax.Word, pos wordPosition) parsedWord 
 
 	if hasBrace {
 		if at := rangeAcrossCases(w.Parts); at != "" {
-			p.failOpaque(say("uses a range between a small and a capital letter (%s), which has a backslash and a backquote in it that can make bash run what is quoted behind it; write the words out", word(at)))
+			p.failOpaque(say("uses a range between a small and a capital letter (%s), which can have a backslash and a backquote in it, and these can make bash run what is quoted behind it; write the words out", word(at)))
 			return parsedWord{}
 		}
 		if text := textB.String(); expandsBraces(text) && dollarBeforeText(w.Parts) {
@@ -1633,8 +1642,10 @@ var (
 func rangeAcrossCases(parts []syntax.WordPart) string {
 	for _, part := range parts {
 		if lit, ok := part.(*syntax.Lit); ok {
-			if at := acrossCaseRange.FindString(escapedChar.ReplaceAllString(lit.Value, "\x00")); at != "" {
-				return at
+			// As long as the text, so that the place is the same.
+			plain := escapedChar.ReplaceAllStringFunc(lit.Value, func(c string) string { return strings.Repeat("\x00", len(c)) })
+			if at := acrossCaseRange.FindStringIndex(plain); at != nil {
+				return lit.Value[at[0]:at[1]]
 			}
 		}
 	}

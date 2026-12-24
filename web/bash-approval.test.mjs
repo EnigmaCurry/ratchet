@@ -18,6 +18,7 @@ import {
   formatWakeSourceBadge,
   renderBashApprovalCardHTML,
   renderPodBashApprovalSectionHTML,
+  bashWritesNoteHTML,
   renderBashApprovalDecisionRowHTML,
   renderBashApprovalRuleNoteHTML,
   renderBashApprovalRuleRowHTML,
@@ -235,6 +236,16 @@ test("a mode the owner chose is sent, also when the page knows it already", () =
   // The dialog says when the owner chose one.
   assert.match(appJS, /modeSel\.addEventListener\("change", \(\) => \{\s*modeSel\.dataset\.chosen = "1";/);
   assert.match(appJS, /bashApprovalPolicyToSave\(baCheck\.policy, [^;]*, baModeSel\.dataset\.chosen === "1" /);
+});
+
+test("the note that every write asks is the server's text, below the Env of a Pod and of a bot", () => {
+  assert.equal(bashWritesNoteHTML({ env: { GIT_SSH_COMMAND: "ssh -F $X" } }), "");
+  assert.equal(bashWritesNoteHTML(null), "");
+  const html = bashWritesNoteHTML({ bash_writes_note: "asks because of <b>%h" });
+  assert.match(html, /data-bash-writes-note/);
+  assert.match(html, /asks because of &lt;b&gt;%h/);
+  const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  for (const record of ["p", "b"]) assert.ok(app.includes(`objToKV(${record}.env || {}))}</textarea>\${bashWritesNoteHTML(${record}, esc)}`));
 });
 
 test("renderPodBashApprovalSectionHTML redacts locked Pod and exposes starter preset + tester", () => {

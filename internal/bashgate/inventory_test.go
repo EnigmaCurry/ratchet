@@ -92,6 +92,31 @@ func starterRulesBelow(allow string) []model.BashApprovalRule {
 	return append([]model.BashApprovalRule{{Action: model.BashApprovalActionAllow, Pattern: allow}}, StarterPresetRules()...)
 }
 
+// TestCrossToolClasses: a program with a target in front of its name has the class of the
+// one without, for both targets.
+func TestCrossToolClasses(t *testing.T) {
+	known := programInventory(t)
+	n := 0
+	for name, class := range known {
+		for _, target := range []string{"x86_64-linux-gnu-", "aarch64-linux-gnu-"} {
+			plain, ok := strings.CutPrefix(name, target)
+			if !ok {
+				continue
+			}
+			n++
+			if got, ok := known[plain]; ok && got != class {
+				t.Errorf("%s: %s, but %s is %s", name, class, plain, got)
+			}
+			if other := map[bool]string{true: "aarch64-linux-gnu-", false: "x86_64-linux-gnu-"}[target[0] == 'x'] + plain; known[other] != class {
+				t.Errorf("%s: %s, but %s is %q", name, class, other, known[other])
+			}
+		}
+	}
+	if n != 72 || known["gp-archive"] != known["gprofng-archive"] {
+		t.Errorf("%d names with a target; gp-archive is %s, gprofng-archive %s", n, known["gp-archive"], known["gprofng-archive"])
+	}
+}
+
 // TestProgramInventoryIsComplete holds the names in testdata/image-programs.txt, or
 // in the file that RATCHET_PROGRAM_LISTING names, against the inventory.
 func TestProgramInventoryIsComplete(t *testing.T) {
@@ -107,8 +132,9 @@ func TestProgramInventoryIsComplete(t *testing.T) {
 	var missing []string
 	n := 0
 	for _, line := range strings.Split(string(raw), "\n") {
-		name := filepath.Base(strings.TrimSpace(line))
-		if name == "." || strings.HasPrefix(line, "#") {
+		name, _, _ := strings.Cut(line, "\t") // behind it stands where the name is from
+		name = filepath.Base(strings.TrimSpace(name))
+		if name == "." || strings.HasPrefix(line, "#") || name == "X11" { // no program: a link to /usr/bin itself, which ls shows
 			continue
 		}
 		n++

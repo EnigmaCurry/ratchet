@@ -73,6 +73,8 @@ mark	npm run *	npm run lint -- --fix
 -	FOO=1 make *
 -	X=cp make *
 mark	tree *	tree -o f
+mark	yq *	yq -i .a=1 f
+mark	xxd *	xxd a b
 mark	openssl *	openssl rand -out f 8
 mark	ffmpeg *	ffmpeg -i a b
 mark	gh *	gh repo clone o/r
@@ -119,6 +121,15 @@ mark	gh alias *	gh alias set a '!x'
 mark	docker ps *	docker ps -H h
 mark	docker --context x logs *	docker --context x logs --frob c
 mark	docker container ls *	docker container ls --frob
+mark	docker -c x ps *	docker -c x ps -a
+mark	docker --context=x *	docker --context=x ps
+mark	docker images -H *	docker images -H a
+mark	docker ps --tree *	docker ps --tree a
+mark	docker compose ls *	docker compose ls -a
+mark	docker buildx ls --builder *	docker buildx ls --builder a
+mark	docker history -H *	docker history -H --frob
+mark	docker images --tree *	docker images --tree -H
+mark	docker volume remove *	docker volume remove --frob a
 mark	docker start *	docker start -ai c
 mark	openssl cms *	openssl cms -sign -signer s
 mark	zless *	zless -o m a

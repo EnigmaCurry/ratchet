@@ -1,6 +1,7 @@
 package bashgate
 
 import (
+	"context"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -184,6 +185,7 @@ func TestG9SB_GrammarDifferential(t *testing.T) {
 // folder with hostile file names; the arguments rm really got must not hold a
 // recursive or --force option, unless every target is one name below /tmp.
 func TestG9SB_RmOracle(t *testing.T) {
+	t.Parallel()
 	frag := []string{"-r", "-R", "-rf", "-f", "-v", "-i", "-d", "-vr", "-If", "--recursive", "--rec", "--r", "--force", "--fo", "--verbose", "--", "-", "a", "x.log", "./a", "./*.log", "*.log", "*", "./*", "?", "??", "???", "./?*", "[-a]*", "-*", "--*", "./-*", "[a]*", "a*", "a?-r*", "a*b.log", "./[a]*", "a\\ *", "'a '*", "./a\" -r\"*", "'-r'", "\"-\"r", "\\-r", "-'r'f", "-\\r", "-[r]", "-[r]f", "-?", "{-r,a}", "a{,-r}", "~", "~/*", "$HOME/*", "\"$HOME\"/*", "$PWD/*", "..", "../x", "./..", "/tmp/a", "/tmp/a*", "/tmp/a/b", "/tmp/a/", "/tmp/a\\ b", "/tmp/*", "/tmp/./a", "/tmp//a", "/tmp/a/..", "/tmp/.", "/var/tmp/a", "2>/dev/null", ">f", "''", "\"\"", "$X", "\"$X\"", "--preserve-root", "--one-file-system", "--interactive=never", "-rf/tmp/x", "\\\n", "+r", "é*", "[!-]*", "[!a]*", "./{a,b}", "*-r*", "./*' '*", "./*\\ -r*"}
 	names := []string{"-rf", "-r", "--recursive", "a -r b.log", "a", "ab", "x.log", "-r.log", "a -rf", "é", "-v", "a b.log"}
 	root := t.TempDir()
@@ -220,10 +222,12 @@ func TestG9SB_RmOracle(t *testing.T) {
 				if d.Action != ActionAllow || dup || tooManyWords(s) {
 					continue
 				}
-				c := exec.Command("/bin/bash", "-c", limitBash+strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
+				ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+				c := exec.CommandContext(ctx, "/bin/bash", "-c", limitBash+strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
 				c.Dir = cwd
 				c.Env = []string{"PATH=" + bin, "HOME=" + cwd, "LC_ALL=C.UTF-8"}
 				out, _ := c.Output()
+				stop()
 				rec, force, plain, tmpOnly := false, false, false, true
 				refused := false // rm stops at an option it does not know and deletes nothing
 				for _, a := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {

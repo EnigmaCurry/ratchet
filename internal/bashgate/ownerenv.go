@@ -60,8 +60,12 @@ type ownerPlace struct {
 	path string // clean
 }
 
+var folderStart = regexp.MustCompile(`\$(?:PWD|\{PWD\})/+`)
+
 func (g *gatePaths) addOwnerSettings(env podEnvs) {
 	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home, "${PWD}/", "", "$PWD/", "") // bash expands BASH_ENV
+	g.addSSHCommand(env.pod[sshVariable])
+	g.addSSHCommand(env.bot[sshVariable])
 	for _, vars := range []map[string]string{env.pod, env.bot} {
 		for name, value := range vars {
 			if up := strings.ToUpper(name); strings.HasPrefix(up, "NPM_CONFIG_") {
@@ -71,15 +75,28 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			if !ok || value == "" {
 				continue
 			}
+			written := value
 			value = home.Replace(value)
-			places := []string{value}
+			// $PWD//a and $PWD/$HOME/a are not below /, as what is left without $PWD/ would be.
+			below := func(s string) string { return home.Replace(folderStart.ReplaceAllString(s, "./")) }
+			places := []string{value, below(written)}
 			switch kind {
 			case envFiles, envModules:
-				places = strings.Split(value, ":")
+				places = append(strings.Split(value, ":"), strings.Split(below(written), ":")...)
 			case envCommand:
-				places = pathsInCommand(value)
+				places = append(pathsInCommand(value), pathsInCommand(below(written))...)
 				if name == "GIT_SSH_COMMAND" {
-					places = append(places, namesInSSH(value)...)
+					// A \$HOME is only one for the command in quotes, so not before they are read.
+					for _, p := range append(namesInSSH(written), namesInSSH(value)...) {
+						q := home.Replace(p)
+						places = append(places, q, below(p))
+						if !strings.HasPrefix(q, "/") {
+							places = append(places, "./"+q) // -F "~/$HOME/a" and "$PWD/~/a" name a folder ~
+						}
+						if strings.HasPrefix(p, "~/") || strings.Contains(p, "$") {
+							places = append(places, "./"+p) // ssh takes -F '~/a' and '$HOME/a' as they stand
+						}
+					}
 				}
 			}
 			for _, p := range places {
@@ -93,8 +110,10 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 				for strings.HasPrefix(p, "../") {
 					p = p[len("../"):]
 				}
-				if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
-					g.owner = append(g.owner, place)
+				for _, p := range []string{p, strings.ReplaceAll(p, "%%", "%")} { // ssh writes a % so
+					if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
+						g.owner = append(g.owner, place)
+					}
 				}
 			}
 		}
@@ -142,11 +161,13 @@ var sshSetting = regexp.MustCompile(`(?s)^[\s"']*([A-Za-z0-9]+)["']?\s*=?\s*(.*)
 func namesInSSH(value string) []string {
 	flat := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
 	names := namesInSSHWords(flat, true)
-	names = append(names, namesInSSHCommand(value, 4)...)
+	names = append(names, namesInSSHCommand(value, sshDepth)...)
 	for _, q := range quotedPart.FindAllString(value, -1) {
 		q = q[1 : len(q)-1]
 		names = append(names, namesInSSHWords([]string{"", q}, false)...)
-		names = append(names, namesInSSHWords(shellWords(q), false)...) // sh -c 'ssh -F "my cfg"'
+		for _, join := range []bool{true, false} {
+			names = append(names, namesInSSHWords(wordTexts(shellCommands(q, join)), false)...) // sh -c 'ssh -F "my cfg"'
+		}
 	}
 	return names
 }
@@ -156,6 +177,15 @@ func namesInSSH(value string) []string {
 func namesInSSHCommand(s string, depth int) []string {
 	words := shellWords(s)
 	names := namesInSSHWords(words, false)
+	if strings.Contains(s, "\\\n") { // the line goes on; read as two lines too, which only finds more
+		split := wordTexts(shellCommands(s, false))
+		names = append(names, namesInSSHWords(split, false)...)
+		for _, w := range split {
+			if !slices.Contains(words, w) {
+				words = append(words, w)
+			}
+		}
+	}
 	for _, w := range words {
 		if depth > 1 && strings.ContainsFunc(w, unicode.IsSpace) {
 			names = append(names, namesInSSHCommand(w, depth-1)...)
@@ -207,44 +237,95 @@ func namesInSSHWords(words []string, flat bool) []string {
 	return names
 }
 
+// shellWord is a word with the names of the variables that a shell puts into it.
+type shellWord struct {
+	text   string   // with the variables as they stand
+	split  []string // without quotes, so that the text can become several words; "?" for $(...) and other forms
+	quoted []string // in double quotes
+}
+
 // shellWords splits s as a shell does, without expanding anything. An operator ends a word.
-func shellWords(s string) []string {
-	var words []string
-	var word strings.Builder
+func shellWords(s string) []string { return wordTexts(shellCommands(s, true)) }
+
+func wordTexts(commands [][]shellWord) []string {
+	var texts []string
+	for _, words := range commands {
+		for _, w := range words {
+			texts = append(texts, w.text)
+		}
+	}
+	return texts
+}
+
+// shellCommands is the same with the words of each command for themselves. With join a
+// backslash at the end of a line and the end of the line are nothing, as in a shell.
+func shellCommands(s string, join bool) [][]shellWord {
+	var commands [][]shellWord
+	var words []shellWord
+	var word shellWord
+	var text strings.Builder
 	var quote rune
 	in, escaped := false, false
 	end := func() {
 		if in {
-			words = append(words, word.String())
+			word.text = text.String()
+			words = append(words, word)
 		}
-		word.Reset()
-		in = false
+		text.Reset()
+		in, word = false, shellWord{}
 	}
-	for _, r := range s {
-		switch {
-		case escaped:
-			if quote == '"' && !strings.ContainsRune("\"\\$`", r) {
-				word.WriteByte('\\')
+	for i, r := range s {
+		if (r == '$' || r == '`') && !escaped && quote != '\'' {
+			if name := expansion(s[i:]); name != "" && quote == '"' {
+				word.quoted = append(word.quoted, name)
+			} else if name != "" {
+				word.split = append(word.split, name)
 			}
-			word.WriteRune(r)
+		}
+		switch {
+		case escaped && join && r == '\n':
+			escaped = false // the line goes on
+		case escaped:
+			in = true
+			if quote == '"' && !strings.ContainsRune("\"\\$`", r) {
+				text.WriteByte('\\')
+			}
+			text.WriteRune(r)
 			escaped = false
 		case r == '\\' && quote != '\'':
-			in, escaped = true, true
+			escaped = true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote != 0:
-			word.WriteRune(r)
+			text.WriteRune(r)
 		case r == '"' || r == '\'':
 			in, quote = true, r
 		case unicode.IsSpace(r) || strings.ContainsRune(";|&<>()", r):
 			end()
+			if r == '\n' || !unicode.IsSpace(r) {
+				commands, words = append(commands, words), nil
+			}
 		default:
 			in = true
-			word.WriteRune(r)
+			text.WriteRune(r)
 		}
 	}
 	end()
-	return words
+	return append(commands, words)
+}
+
+var plainExpansion = regexp.MustCompile(`^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})`)
+
+// expansion names the variable that s begins with, "?" for any other form that a shell
+// replaces, and "" for a $ that stays.
+func expansion(s string) string {
+	if m := plainExpansion.FindStringSubmatch(s); m != nil {
+		return m[1] + m[2]
+	}
+	if s[0] == '`' || len(s) > 1 && strings.IndexByte("{(@*#?$!-0123456789", s[1]) >= 0 {
+		return "?"
+	}
+	return ""
 }
 
 // countsAsPlace leaves out what names no file of its own, such as /dev/null. In

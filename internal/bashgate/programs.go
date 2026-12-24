@@ -176,7 +176,7 @@ var alwaysOpaqueLists = []struct {
 		ld.so fstab-decode run-parts arch-chroot faketime unbuffer xvfb-run
 		systemd-cat systemd-inhibit systemd-socket-activate
 		npx uvx bunx pnpx corepack nyc istanbul prove valgrind gdb perf make-first-existing-target
-		gprofng gprofng-archive gprofng-collect-app gprofng-display-html gprofng-display-src gprofng-display-text gp-collect-app gp-display-html gp-display-src gp-display-text
+		gprofng gprofng-archive gprofng-collect-app gprofng-display-html gprofng-display-src gprofng-display-text gp-archive gp-collect-app gp-display-html gp-display-src gp-display-text
 		login newgrp sulogin scriptlive tmux socat socat-broker.sh socat-chain.sh socat-mux.sh ssh-argv0 ssh-copy-id rrsync varlinkctl systemd-notify
 		debconf debconf-apt-progress dpkg-buildpackage dpkg-maintscript-helper diff3 sdiff fcgistarter rotatelogs gocryptfs gpg-agent gpg-connect-agent mount.fuse mount.fuse3`},
 }
