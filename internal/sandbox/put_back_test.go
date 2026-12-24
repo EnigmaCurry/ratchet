@@ -681,6 +681,56 @@ func TestStartWithStoredLimits(t *testing.T) {
 		b.reap(old)
 		b.has("as changed", now, 0.75, 300)
 	})
+	t.Run("a late change is open", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.start(old)
+		limit := reapRemoveTimeout
+		t.Cleanup(func() { reapRemoveTimeout = limit })
+		reapRemoveTimeout = 100 * time.Millisecond
+		_, land := b.lateEngine(false)
+		if _, err := b.change(old, 0.75, 300); err == nil {
+			t.Fatal("the change was not given up")
+		}
+		reapRemoveTimeout = limit
+		b.stored(now)
+		cid := containerOf(b.m, b.a)
+		b.m.EndTurn(b.a.ID)
+		b.reap(old)
+		if got := containerOf(b.m, b.a); got == "" || got != cid {
+			t.Errorf("container %q was replaced by %q while the engine works on it", cid, got)
+		}
+		land()
+		b.answered(b.a)
+		b.reap(old)
+		b.has("answered", now, 0.5, 256)
+	})
+	t.Run("the start fails and leaves the container", func(t *testing.T) {
+		b, old, now := begin(t)
+		b.m.SetPodLookup(broken)
+		b.f.mu.Lock()
+		b.f.requestHook = func(method, path string) int {
+			b.f.mu.Lock()
+			defer b.f.mu.Unlock()
+			c := b.f.containers[PodContainerName(b.a)]
+			if c == nil || (method != http.MethodDelete && path != "/containers/"+c.id+"/start") {
+				return 0
+			}
+			c.running = true
+			return http.StatusInternalServerError
+		}
+		b.f.mu.Unlock()
+		if err := b.m.EnsurePodResources(context.Background(), old); err == nil {
+			t.Fatal("the start did not fail")
+		}
+		b.f.mu.Lock()
+		b.f.requestHook = nil
+		b.f.mu.Unlock()
+		b.has("left", now, 1, 512)
+		b.stored(now)
+		b.reap(old)
+		b.has("known", now, 0.5, 256)
+	})
 	t.Run("the limit is gone", func(t *testing.T) {
 		b, old, _ := begin(t)
 		b.m.SetPodLookup(broken)
@@ -805,6 +855,30 @@ func TestOldLimitsArePutBackLater(t *testing.T) {
 		if updates != 1 {
 			t.Errorf("asked %d times, want once", updates)
 		}
+	})
+	t.Run("others were to be put back before", func(t *testing.T) {
+		b := newLimitsBench(t)
+		b.quota = UserQuota{}
+		b.a = withLimits(b.a, 0, 0)
+		b.start(b.a)
+		b.landsLate(b.a, 0.25, 128)
+		b.reap(b.a)
+		wait := updateSlotWait
+		t.Cleanup(func() { updateSlotWait = wait })
+		updateSlotWait = time.Millisecond
+		notStored(t, b, func() {
+			for range maxOpenUpdates {
+				b.m.docker.updates <- struct{}{}
+			}
+		})
+		for range maxOpenUpdates {
+			<-b.m.docker.updates
+		}
+		b.has("not put back yet", b.a, 1.5, 700)
+		b.m.EndTurn(b.a.ID)
+		b.m.EndTurn(b.a.ID)
+		b.start(b.a)
+		b.has("what it had at first", b.a, 0, 0)
 	})
 	t.Run("it had none", func(t *testing.T) {
 		logged := captureLog(t)
