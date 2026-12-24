@@ -127,14 +127,15 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 		{"all, over a stored all", "all", policy("all"), files, "all", true, ""},
 		{"off, over a stored all", "all", policy("off"), files, "all", true, `made in approval mode "off", but the Pod already had another one when this import began, and keeps it. The Pod is in approval mode "all"`},
 		{"never set, over a stored all", "all", `{"pod":{}}`, files, "all", true, `made in approval mode "off"`},
-		{"all, over a stored off", "off", policy("all"), files, "off", false, ""},
-		{"all, over stored rules", "rules", policy("all"), files, "rules", false, ""},
+		{"all, over a stored off", "off", policy("all"), files, "off", false, `made in approval mode "all", but the Pod is in mode "off" and keeps it: the startup files`},
+		{"all, over stored rules", "rules", policy("all"), files, "rules", false, `made in approval mode "all", but the Pod is in mode "rules" and keeps it: the startup files`},
 		{"off", "", policy("off"), files, "off", false, ""},
 		{"rules", "", policy("rules"), files, "rules", false, ""},
 		{"never set", "", `{"pod":{}}`, files, "", false, ""},
 		{"unknown", "", "", files, "all", true, "it has no Pod settings"},
 		{"unknown, only services", "", "", map[string]string{"etc/services.toml": importedServices}, "all", true, "it has no Pod settings"},
-		{"unknown, over a stored off", "off", "", files, "off", false, ""},
+		{"unknown, over a stored off", "off", "", files, "off", false, `is not known (it has no Pod settings), but the Pod is in mode "off" and keeps it: the startup files`},
+		{"unknown, over stored rules", "rules", "", files, "rules", false, `is not known (it has no Pod settings), but the Pod is in mode "rules" and keeps it: the startup files`},
 		{"unknown, nothing to run", "", "", map[string]string{"a.txt": "a"}, "", false, ""},
 	} {
 		t.Run(c.what, func(t *testing.T) {

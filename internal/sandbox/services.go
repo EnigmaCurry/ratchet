@@ -190,11 +190,11 @@ func (l podLock) Unlock() { <-l }
 
 type podServices struct {
 	mu podLock
-	// modeGen counts the changes from and to mode "all". Not under mu, which can
+	// modeGen is a new number of serviceSupervisor.modeGens at each change from and
+	// to mode "all". Not under mu, which can
 	// be busy for long: an approval must end with the mode whatever happens.
 	modeGen atomic.Int64
-	// modeAt is when that was last, in Unix nanoseconds; 0 for not since Ratchet
-	// started.
+	// modeAt is when that was last, in Unix nanoseconds, or serviceSupervisor.since.
 	modeAt atomic.Int64
 	pod    model.Pod
 	cid    string // container the run states belong to ("" = none)
@@ -249,6 +249,12 @@ type serviceSupervisor struct {
 
 	mu   sync.Mutex
 	pods map[string]*podServices
+	// since is when Ratchet started or last forgot a Pod, in Unix nanoseconds: the
+	// mode of a Pod not in pods may have changed until then. Under mu.
+	since int64
+	// modeGens is the last podServices.modeGen given out: none comes twice, also
+	// not for a Pod that was forgotten.
+	modeGens atomic.Int64
 
 	bootMu  sync.Mutex
 	pending map[string]string // pod key -> container id booted, not yet autostarted
@@ -266,6 +272,7 @@ func newServiceSupervisor(rt svcRuntime) *serviceSupervisor {
 		rt:       rt,
 		now:      time.Now,
 		pods:     map[string]*podServices{},
+		since:    time.Now().UnixNano(),
 		pending:  map[string]string{},
 		inflight: map[string]bool{},
 	}
@@ -278,6 +285,8 @@ func (sv *serviceSupervisor) get(pod model.Pod) *podServices {
 	p, ok := sv.pods[k]
 	if !ok {
 		p = &podServices{mu: newPodLock(), svcs: map[string]*svcState{}}
+		p.modeAt.Store(sv.since)
+		p.modeGen.Store(sv.modeGens.Add(1))
 		sv.pods[k] = p
 	}
 	return p
@@ -287,6 +296,7 @@ func (sv *serviceSupervisor) forget(pod model.Pod) {
 	k := podKey(pod)
 	sv.mu.Lock()
 	delete(sv.pods, k)
+	sv.since = max(sv.since, sv.now().UnixNano())
 	sv.mu.Unlock()
 	sv.bootMu.Lock()
 	delete(sv.pending, k)

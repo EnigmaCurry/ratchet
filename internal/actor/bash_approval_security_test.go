@@ -750,6 +750,11 @@ func TestSecurityPodServicesGatedInModeAll(t *testing.T) {
 		servicesTOML: "[[service]]\nname = \"demo\"\ncommand = \"sleep 30\"\nautostart = true\n",
 	}
 	h.engine.deps.Sandbox = svcSB
+	// No two looks at the clock agree: the time of the decision is not that of the run.
+	h.engine.SetClock(func() time.Time {
+		h.advance(time.Second)
+		return h.curNow()
+	})
 	ctx := context.Background()
 
 	pol := model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll}

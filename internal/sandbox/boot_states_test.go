@@ -364,16 +364,13 @@ func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, reload := range []bool{true, false} {
-		for _, before := range []bool{true, false} {
+		for _, after := range []time.Duration{-time.Second, 0, time.Second} {
 			c := newStateCase(t)
 			c.g.gated = true
 			c.h.rt.setConfig("c1", file)
 			c.modeOffAndOn()
-			at := c.h.now.Add(time.Second)
-			if before {
-				at = c.h.now.Add(-time.Second)
-			}
-			ctx := podsvc.WithApprovalTime(context.Background(), at)
+			ctx := podsvc.WithApprovalTime(context.Background(), c.h.now.Add(after))
+			c.h.now = c.h.now.Add(2 * time.Second)
 			if reload {
 				_, err = c.h.sv.ReloadWithConfig(ctx, c.h.pod, cfg)
 			} else {
@@ -385,9 +382,104 @@ func TestAnApprovalFromBeforeAModeChangeApprovesNoRestart(t *testing.T) {
 			c.h.advance(time.Minute)
 			c.exit("c1")
 			c.waitLong()
-			if want := map[bool]int{true: 1, false: 2}[before]; len(c.log.cmds) != want {
-				t.Errorf("reload %v, approved before the change %v: launched %q, want %d", reload, before, c.log.cmds, want)
+			if want := map[bool]int{true: 2, false: 1}[after > 0]; len(c.log.cmds) != want {
+				t.Errorf("reload %v, approved %v after the change: launched %q, want %d", reload, after, c.log.cmds, want)
 			}
+		}
+	}
+}
+
+// TestAnApprovalFromBeforeARestartApprovesNoRestart: whether the mode went off and
+// on since is not known after a restart of Ratchet, or with a new workspace.
+func TestAnApprovalFromBeforeARestartApprovesNoRestart(t *testing.T) {
+	file := webFile("good", "always")
+	cfg, err := podsvc.ParseContext(context.Background(), []byte(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, forget := range map[string]func(c *stateCase){
+		"restart":       (*stateCase).restartRatchet,
+		"new workspace": func(c *stateCase) { c.h.sv.forget(c.h.pod) },
+	} {
+		for _, before := range []bool{true, false} {
+			c := newStateCase(t)
+			c.g.gated = true
+			c.h.rt.setConfig("c1", file)
+			c.h.now = time.Now()
+			if what != "restart" {
+				c.h.now = c.h.now.Add(time.Hour) // the supervisor is as old as the test
+			}
+			c.modeOffAndOn()
+			at := c.h.now.Add(time.Minute)
+			c.h.now = at.Add(time.Minute)
+			if !before {
+				at = c.h.now.Add(time.Minute)
+			}
+			if what == "restart" {
+				// newServiceSupervisor looks at the real clock.
+				at = time.Now().Add(map[bool]time.Duration{true: -time.Minute, false: time.Minute}[before])
+			}
+			forget(c)
+			c.h.now = c.h.now.Add(2 * time.Minute)
+			if _, err := c.h.sv.ActionWithConfig(podsvc.WithApprovalTime(context.Background(), at), c.h.pod, "web", "start", cfg); err != nil {
+				t.Fatal(err)
+			}
+			c.h.advance(time.Minute)
+			c.exit("c1")
+			c.waitLong()
+			if want := map[bool]int{true: 1, false: 2}[before]; len(c.log.cmds) != want {
+				t.Errorf("%s, approved before it %v: launched %q, want %d", what, before, c.log.cmds, want)
+			}
+		}
+	}
+}
+
+// TestAnApprovalWithTheClockSetBackApprovesNoRestart: across a restart, or while a
+// workspace is made anew.
+func TestAnApprovalWithTheClockSetBackApprovesNoRestart(t *testing.T) {
+	c := newStateCase(t)
+	start := time.Now() // of the supervisor, about
+	counts := func(at time.Time) bool {
+		return c.h.sv.approvalGen(podsvc.WithApprovalTime(context.Background(), at), c.h.pod) != -1
+	}
+	c.h.now = start.Add(time.Minute)
+	if counts(start.Add(time.Hour)) {
+		t.Error("an approval from before the clock was set back counts")
+	}
+	if !counts(c.h.now) {
+		t.Error("one given just now does not")
+	}
+	c.h.now = start.Add(-24 * time.Hour)
+	c.h.sv.forget(c.h.pod)
+	c.h.now = start.Add(time.Minute)
+	if counts(start.Add(-time.Hour)) {
+		t.Error("an approval from before the start counts, once a Pod was forgotten while the clock was behind")
+	}
+}
+
+// TestAnApprovalAcrossANewWorkspaceApprovesNoRestart: the call was let in, waits
+// for the Pod, and meanwhile the mode changes and the workspace is made anew, any
+// number of times and whatever the clock says: no modeGen comes twice.
+func TestAnApprovalAcrossANewWorkspaceApprovesNoRestart(t *testing.T) {
+	ctx := context.Background()
+	for _, clock := range []time.Duration{-time.Hour, time.Hour} {
+		c := newStateCase(t)
+		c.h.now = time.Now().Add(clock)
+		seen := map[int64]string{}
+		look := func(what string) {
+			gen := c.h.sv.approvalGen(ctx, c.h.pod)
+			if was, ok := seen[gen]; ok {
+				t.Errorf("clock %v: modeGen %d %s, and %s", clock, gen, was, what)
+			}
+			seen[gen] = what
+		}
+		for i := range 3 {
+			look(fmt.Sprintf("in workspace %d", i))
+			for _, state := range []string{"", model.BootHeldPending} {
+				c.h.sv.noteHeld(ctx, c.h.pod, state)
+				look(fmt.Sprintf("in workspace %d after mode %q", i, state))
+			}
+			c.h.sv.forget(c.h.pod)
 		}
 	}
 }

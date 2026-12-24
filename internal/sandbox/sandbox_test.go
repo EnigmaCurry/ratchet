@@ -2136,9 +2136,19 @@ func rootExecScript(ex ExecConfig) string {
 	return ex.Cmd[len(want.Cmd)-1]
 }
 
-// ownershipFixupExec reports whether an exec is the hardened root ownership fixup.
+// ownershipFixupExec reports whether an exec is the hardened root ownership fixup,
+// with nothing added to the script that TestOwnershipScriptOnlyChangesOwners reads.
 func ownershipFixupExec(ex ExecConfig) bool {
-	return strings.Contains(rootExecScript(ex), "chown -hR --from=0:0")
+	return slices.Equal(withoutSentinel(ex), withoutSentinel(rootShellExec(ownershipScript)))
+}
+
+// withoutSentinel is ex's command with the mark that each exec has of its own cut out.
+func withoutSentinel(ex ExecConfig) []string {
+	cmd := slices.Clone(ex.Cmd)
+	for i := range cmd {
+		cmd[i] = fakeRootSentinelRe.ReplaceAllString(cmd[i], "")
+	}
+	return cmd
 }
 
 // firewallNftExec reports whether an exec is the sidecar firewall nftables load.

@@ -217,8 +217,8 @@ func TestPodArchivePolicies(t *testing.T) {
 	}
 }
 
-// TestPodArchiveTakesThePolicyLock: both parts of an import that write the Pod
-// wait for a change of its policy.
+// TestPodArchiveTakesThePolicyLock: the parts of an import that read or write the
+// Pod's policy or settings wait for a change of its policy.
 func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -236,6 +236,10 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 		"mode": func() error {
 			_, err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
 			return err
+		},
+		"mode, afterwards": func() error {
+			(&podArchiveImport{s: s, podID: pod.ID}).afterExtract(ctx, pod)
+			return nil
 		},
 		"other settings": func() error {
 			_, _, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Pod: podArchivePodMeta{CPULimit: 2}})
@@ -339,6 +343,10 @@ func TestImportOverAnUnreadPolicy(t *testing.T) {
 	im := &podArchiveImport{s: &Server{deps: Deps{Store: unreadStore{st}}}, podID: pod.ID}
 	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
 		t.Errorf("err = %v", err)
+	}
+	// Nor does the end of one say that the Pod is in mode "off".
+	if w := im.afterExtract(ctx, pod); len(w) != 0 {
+		t.Errorf("warnings %q", w)
 	}
 	if got, _ := st.GetPod(ctx, pod.ID); got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
 		t.Errorf("policy %+v", got.BashApprovalPolicy)
