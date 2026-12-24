@@ -26,6 +26,10 @@ var programAliases = map[string]string{
 	"genv": "env", "gnice": "nice", "gnohup": "nohup", "gtimeout": "timeout", "gstdbuf": "stdbuf", "gchroot": "chroot", "gxargs": "xargs", "gtime": "time",
 }
 
+// newAliases are more of them, which the rules editor does not have yet
+// (web/bash-approval.js). They belong into programAliases.
+var newAliases = map[string]string{"bundler": "bundle"}
+
 // likeRm are programs that delete, with the option of rm they come down to.
 var likeRm = map[string]string{"unlink": "", "gunlink": "", "shred": "-r", "gshred": "-r", "rimraf": "-r"}
 
@@ -95,7 +99,8 @@ func listedAs(prog string) string {
 func isListed(prog string) bool {
 	_, alias := programAliases[prog]
 	_, rm := likeRm[prog]
-	return alias || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
+	return alias || newAliases[prog] != "" || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
+		isSettingsReader(prog) ||
 		programClassOf(prog) != classPlain
 }
 
@@ -116,8 +121,10 @@ func usualName(prog string) (name, option string) {
 	if option, ok := likeRm[prog]; ok {
 		return "rm", option
 	}
-	if name, ok := programAliases[prog]; ok {
-		return name, ""
+	for _, aliases := range []map[string]string{programAliases, newAliases} {
+		if name, ok := aliases[prog]; ok {
+			return name, ""
+		}
 	}
 	return prog, ""
 }
@@ -277,14 +284,15 @@ func programClassOf(prog string) programClass {
 	_, subs := subcommandTables[prog]
 	less := hasField(lessPrograms, prog)
 	_, apt := aptTables[prog]
+	_, settings := settingsCommands[prog]
 	switch {
 	case opaqueBashBuiltins[prog], strings.HasPrefix(prog, "git-"), prog == "scalar":
 		return classAsks
 	case isWhitelistedInterpreter(prog):
 		return classInterpreter
-	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, less, apt, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
+	case hasOptionTable(prog), starts, listed, output, forms, hidden, subs, less, apt, settings, prog == "ip", prog == "sqlite3", prog == "sed", prog == "gsed", prog == "find", prog == "go", prog == "cargo":
 		return classTabled
-	case fileWriters[prog]:
+	case fileWriters[prog], prog == "ed", prog == "sponge":
 		return classWriter
 	}
 	return classPlain

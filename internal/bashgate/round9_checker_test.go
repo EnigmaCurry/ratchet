@@ -35,6 +35,18 @@ func r8sa(t *testing.T, script string, human bool) Decision {
 	return d
 }
 
+// r8command is one script of r8run.
+func r8command(root, work, home, script string) *exec.Cmd {
+	c := exec.Command("unshare", append(r8namespaces, "timeout", "-s", "KILL", r8limit, "bash", "-c", "ip link set lo up 2>/dev/null; "+script)...)
+	c.Dir = work
+	c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LC_ALL=C", "ROOT=" + root,
+		"TMPDIR=" + root, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid"}
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return c
+}
+
 // r8run runs script as bash -c in a scratch dir; returns output and whether
 // the marker file PWNED appeared anywhere under the scratch root.
 //
@@ -50,14 +62,7 @@ func r8run(t *testing.T, setup, script string) (string, bool) {
 	os.MkdirAll(work, 0o700)
 	os.MkdirAll(home, 0o700)
 	run := func(s string) string {
-		c := exec.Command("unshare", append(r8namespaces, "timeout", "-s", "KILL", r8limit, "bash", "-c", "ip link set lo up 2>/dev/null; "+s)...)
-		c.Dir = work
-		c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LC_ALL=C", "ROOT=" + root,
-			"TMPDIR=" + root, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid"}
-		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		out, _ := c.CombinedOutput()
+		out, _ := r8command(root, work, home, s).CombinedOutput()
 		return string(out)
 	}
 	if setup != "" {
@@ -83,6 +88,22 @@ func TestR8RunLeavesNothingRunning(t *testing.T) {
 	defer func(old string) { r8limit = old }(r8limit)
 	r8limit = "1"
 	const writer = `for i in {1..200}; do : > "f$i"; sleep 0.02; done`
+	// quiet reports files that appear in the folder a script printed.
+	quiet := func(t *testing.T, folder string) {
+		t.Helper()
+		count := func() int {
+			files, err := os.ReadDir(strings.TrimSpace(folder))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(files)
+		}
+		before := count()
+		time.Sleep(200 * time.Millisecond)
+		if after := count(); before == 0 || after != before {
+			t.Errorf("%d files, then %d", before, after)
+		}
+	}
 	for name, script := range map[string]string{
 		"left behind":    `setsid bash -c '` + writer + `' >/dev/null 2>&1 & sleep 0.2`,
 		"holds the pipe": `setsid bash -c '` + writer + `' & sleep 0.2`,
@@ -90,20 +111,27 @@ func TestR8RunLeavesNothingRunning(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, _ := r8run(t, "", "pwd; "+script)
-			count := func() int {
-				files, err := os.ReadDir(strings.TrimSpace(out))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return len(files)
-			}
-			before := count()
-			time.Sleep(200 * time.Millisecond)
-			if after := count(); before == 0 || after != before {
-				t.Errorf("%d files, then %d", before, after)
-			}
+			quiet(t, out)
 		})
 	}
+	// When the test itself is stopped, unshare can be killed before its time is up.
+	t.Run("unshare is killed", func(t *testing.T) {
+		r8limit = "4"
+		root := t.TempDir()
+		c := r8command(root, root, root, writer)
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if files, _ := os.ReadDir(root); len(files) > 0 {
+				break
+			}
+		}
+		c.Process.Kill()
+		c.Wait()
+		time.Sleep(100 * time.Millisecond) // the kernel kills the others on its own
+		quiet(t, root)
+	})
 }
 
 const r8repo = `git init -q up && cd up && echo a>a && git add a && git commit -qm a && cd .. && git clone -q up r && echo b > f; `

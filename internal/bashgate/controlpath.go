@@ -4,6 +4,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -30,7 +31,10 @@ import (
 
 const podHome = model.PodHome
 
-// controlNames are files and folders that count wherever they are.
+// controlNames are files and folders that count wherever they are. A file belongs here
+// when another command loads it as a side effect (npm install runs the scripts of
+// package.json, every python3 start imports usercustomize). The work itself does not:
+// a Makefile, a test, a source file are run by the command that is there to run them.
 var controlNames = map[string]bool{
 	".git": true, ".gitmodules": true, ".gitattributes": true, ".gitconfig": true,
 	".ssh": true, ".curlrc": true, "_curlrc": true, ".wgetrc": true, ".netrc": true, "_netrc": true,
@@ -48,12 +52,23 @@ var controlNames = map[string]bool{
 	"pyproject.toml": true, "setup.cfg": true, "setup.py": true, ".pydistutils.cfg": true,
 	// mise and rustup choose the program behind a name, direnv runs the file
 	".mise": true, ".miserc.toml": true, ".tool-versions": true, "rust-toolchain": true, "rust-toolchain.toml": true, ".envrc": true, ".direnvrc": true,
-	".webpack": true,
+	".webpack": true, "binding.gyp": true, // npm install builds from binding.gyp
+	".rustup": true, ".composer": true,
+	"usercustomize": true, "sitecustomize": true, // every python3 start imports them
+}
+
+// pythonFolders are where every python3 start reads the *.pth files, which can hold code.
+var pythonFolders = map[string]bool{"site-packages": true, "dist-packages": true}
+
+// isPythonFolder is for one part of a path, which can hold wildcards. A * alone
+// could be any folder, so it is none.
+func isPythonFolder(c string) bool {
+	return pythonFolders[c] || strings.Trim(c, "*") != "" && (MatchGlob(c, "site-packages") || MatchGlob(c, "dist-packages"))
 }
 
 // controlNamePrefixes are the starts of names that have several endings, such as
 // eslint.config.js, .mjs and .ts.
-var controlNamePrefixes = []string{".pnpmfile.", ".eslintrc", "eslint.config.", ".babelrc", "babel.config.", "webpack.config."}
+var controlNamePrefixes = []string{".pnpmfile.", ".eslintrc", "eslint.config.", ".babelrc", "babel.config.", "webpack.config.", ".pnp.", "usercustomize.", "sitecustomize."}
 
 // isControlName is for one part of a path.
 func isControlName(c string) bool {
@@ -72,17 +87,12 @@ func isControlName(c string) bool {
 var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3", "containers", "pnpm"}
 
 // controlConfigNames are whole names there: go would also be the start of others.
-var controlConfigNames = map[string]bool{"go": true, "pip": true, "uv": true, "yarn": true, "mise": true, "direnv": true, "pypoetry": true}
+var controlConfigNames = map[string]bool{"go": true, "pip": true, "uv": true, "yarn": true, "mise": true, "direnv": true, "pypoetry": true, "composer": true}
 
 // controlEtcPrefixes are system-wide settings of the same programs.
 var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes",
 	"/etc/docker", "/usr/libexec/docker", "/usr/lib/docker", "/usr/local/libexec/docker", "/usr/local/lib/docker", "/etc/containers", "/etc/ssl/openssl", "/etc/apt",
 	"/etc/mise", "/etc/ld.so"}
-
-// settingsFileVars name a settings file. A script that sets one asks (isExecEnvVar);
-// where the owner set it in the Env of the Pod or the bot, that file counts.
-var settingsFileVars = strings.Fields("PIP_CONFIG_FILE UV_CONFIG_FILE NPM_CONFIG_USERCONFIG NPM_CONFIG_GLOBALCONFIG npm_config_userconfig npm_config_globalconfig " +
-	"MISE_GLOBAL_CONFIG_FILE GOENV KUBECONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM WGETRC SYSTEM_WGETRC RIPGREP_CONFIG_PATH")
 
 var gitHookNames = map[string]bool{
 	"applypatch-msg": true, "pre-applypatch": true, "post-applypatch": true, "pre-commit": true, "pre-merge-commit": true,
@@ -99,7 +109,8 @@ type gatePaths struct {
 	dirs     []string // on PATH, absolute and clean
 	relative []string // PATH entries that count from the current folder, "." included
 	below    []string // PATH folders below a home folder, without it
-	settings []string // files, and folders whose files, decide what programs run; one that is not absolute counts in any folder
+	settings []string // folders whose files decide what programs run
+	owner    []ownerPlace
 	vars     map[string]string
 }
 
@@ -113,18 +124,7 @@ func gatePathsFor(env podEnvs) *gatePaths {
 		return defaultPaths
 	}
 	g := newGatePaths(model.PodPathsFor(env.pod, env.bot))
-	for _, vars := range []map[string]string{env.pod, env.bot} {
-		for _, name := range settingsFileVars {
-			for _, file := range strings.Split(vars[name], ":") { // KUBECONFIG is a list
-				if rest, ok := strings.CutPrefix(file, "~/"); ok {
-					file = g.home + "/" + rest // pip and git read it so
-				}
-				if file = path.Clean(file); file != "/" && !within(file, "/dev") {
-					g.settings = append(g.settings, file)
-				}
-			}
-		}
-	}
+	g.addOwnerSettings(env)
 	return g
 }
 
@@ -217,11 +217,11 @@ func (p *astExtractor) isSettingsPath(full string) bool {
 		return true
 	}
 	for _, d := range g.settings {
-		if within(full, d) || !strings.HasPrefix(d, "/") && strings.HasSuffix("/"+full, "/"+d) {
+		if within(full, d) {
 			return true
 		}
 	}
-	return false
+	return g.isOwnerSetting(full)
 }
 
 // decidesPrograms is the question asked of every written path.
@@ -229,9 +229,9 @@ func (p *astExtractor) decidesPrograms(full string) bool {
 	return p.isSettingsPath(full) || p.isProgramPlace(full)
 }
 
-// decidesProgramsText is the same for a word that is not fixed text.
+// decidesProgramsText is the same for a folder that is not fixed text.
 func (p *astExtractor) decidesProgramsText(s string) bool {
-	return isToolControlPath(s) || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
+	return isToolControlPath(s) || isPythonFolder(path.Base(s)) || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
 }
 
 // isGitRepoFile matches the files that make any folder a git repository: git
@@ -259,8 +259,8 @@ func isToolControlPath(p string) bool {
 			if last {
 				return true
 			}
-			if controlConfigNames[comps[i+1]] {
-				return true
+			if next := comps[i+1]; controlConfigNames[next] || strings.ContainsAny(next, "*?[") {
+				return true // a wildcard there can find any of them
 			}
 			for _, pre := range controlConfigPrefixes {
 				if strings.HasPrefix(comps[i+1], pre) {
@@ -271,9 +271,11 @@ func isToolControlPath(p string) bool {
 			c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
 			c == "gh" && !last && comps[i+1] == "extensions":
 			return true
+		case isPythonFolder(c) && !last && strings.HasSuffix(p, ".pth"):
+			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
 			return true
-		case strings.HasPrefix(c, ".") && strings.ContainsAny(c, "*?["):
+		case strings.HasPrefix(strings.TrimLeft(c, "*"), ".") && strings.ContainsAny(c, "*?["):
 			for name := range controlNames {
 				if MatchGlob(c, name) {
 					return true
@@ -379,6 +381,19 @@ func atomText(parts []TmplAtom) string {
 	return b.String()
 }
 
+// withStars is the text of a word with a wildcard * for every part that is not fixed.
+func withStars(w parsedWord) string {
+	var b strings.Builder
+	for _, a := range w.parts {
+		if a.Kind == TmplLit {
+			b.WriteRune(a.Ch)
+		} else {
+			b.WriteByte('*')
+		}
+	}
+	return b.String()
+}
+
 func fixedText(parts []TmplAtom) bool {
 	for _, a := range parts {
 		if a.Kind != TmplLit {
@@ -406,8 +421,18 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	}
 	if !ok || strings.HasPrefix(target, "-") {
 		for _, w := range words[1:] {
-			if p.decidesProgramsText(w.text) {
-				p.dirs.add(path.Clean(unknownStart + w.text))
+			stars := withStars(w)
+			for _, text := range []string{w.text, stars} {
+				if p.decidesProgramsText(text) {
+					p.dirs.add(path.Clean(unknownStart + text))
+				}
+			}
+			if !strings.HasPrefix(stars, "/") { // cd ~/.config && cd "$X"
+				for _, d := range slices.Clone(p.dirs.known) {
+					if full := path.Join(d, stars); p.decidesProgramsText(full) {
+						p.dirs.add(full)
+					}
+				}
 			}
 		}
 		p.dirs.unknown = true
@@ -465,7 +490,11 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 				p.failOpaque(controlWriteReason(file))
 				return
 			}
-			wait(nextToTabled, cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out"))
+			reason := cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out")
+			wait(nextToTabled, reason)
+			if !p.isInertName(target) {
+				wait(nextToReader, reason)
+			}
 		}
 	}
 	check()
@@ -485,6 +514,7 @@ const (
 	nextToTabled neighbour = iota // a program with an option table
 	nextToGit
 	nextToChmod
+	nextToReader // a program of settingsReaders
 	neighbours
 )
 
@@ -544,6 +574,9 @@ var fileWriters = func() map[string]bool {
 // one any word counts, and so does any that is not fixed text. (git and
 // kubectl ask for those by themselves.)
 func writesFiles(prog string, words []parsedWord) cardtext.Text {
+	if how := changesSettings(prog, words); how != none {
+		return how
+	}
 	switch prog {
 	case "git":
 		if at := findCLISubcommandIndex(prog, words); at >= 0 && at < len(words) {
@@ -594,7 +627,10 @@ func writesFiles(prog string, words []parsedWord) cardtext.Text {
 // covers the whole call: it is a writer, whatever its arguments are, except a curl
 // that only prints, or has a form that starts a program.
 func asksAlone(prog string, words []parsedWord) cardtext.Text {
-	how := none
+	how := changesSettings(prog, words)
+	if how != none {
+		return how
+	}
 	if prog == "curl" {
 		how = hasOutputForm(prog, words, transportOptionAllowLists[prog])
 	} else {
@@ -763,6 +799,8 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 	}
 	if hasOptionTable(prog) {
 		see(nextToTabled)
+	} else if isSettingsReader(prog) {
+		see(nextToReader)
 	}
 	switch prog {
 	case "git":
@@ -807,6 +845,40 @@ func (p *astExtractor) settlePending() {
 			return
 		}
 	}
+}
+
+// settingsReaders have no option table, but load files of controlNames and
+// controlConfigNames as a side effect.
+const settingsReaders = "mise npm pnpm yarn composer eslint webpack webpack-cli pip uv poetry pdm bundle go cargo rustc rustup direnv gh docker podman sqlite3"
+
+// inertEndings are of files that these programs do not load by themselves: source files
+// that are the work itself, output and texts.
+const inertEndings = ".go .py .log .txt .csv .md .out .err .json"
+
+// loadedNames have such an ending but are loaded: from a settings folder (~/.docker,
+// ~/.config/composer, ~/.config/containers), or by npm install. What counts in every
+// folder, such as package.json, has been asked about before.
+const loadedNames = "config.json auth.json daemon.json policy.json meta.json package-lock.json npm-shrinkwrap.json"
+
+// isInertName: in whatever folder it is, no program of settingsReaders loads the file.
+func (p *astExtractor) isInertName(target string) bool {
+	name := path.Base(target)
+	if !hasField(inertEndings, path.Ext(name)) || strings.HasPrefix(name, ".") || hasField(loadedNames, name) {
+		return false
+	}
+	stem := strings.TrimSuffix(name, path.Ext(name))
+	_, module := pythonModuleFolder(target)
+	for _, place := range p.paths().owner { // what the owner named could be in this folder
+		switch base := path.Base(place.path); {
+		case name == base, place.kind == envCommand && (stem == base || stem == "index"), place.kind == envModules && module:
+			return false
+		}
+	}
+	return true
+}
+
+func isSettingsReader(prog string) bool {
+	return hasField(settingsReaders, prog) || hasField(lessPrograms, prog)
 }
 
 func hasOptionTable(prog string) bool {

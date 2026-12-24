@@ -1,0 +1,211 @@
+package bashgate
+
+import (
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+)
+
+// ---------------------------------------------------------------------------
+// Settings that the owner moved with a variable of the Env
+//
+// A script that sets one of these variables asks (isExecEnvVar). Where the owner set
+// it, for the Pod or the bot, the file it names decides what later commands run, so a
+// redirection to it asks. docs/design.md names every variable (TestOwnerSettings).
+// ---------------------------------------------------------------------------
+
+// ownerSettingKind says what the value of a variable is.
+type ownerSettingKind uint8
+
+const (
+	envFile       ownerSettingKind = iota // a file
+	envFiles                              // files, with : between them
+	envFolder                             // a folder with nothing but settings and programs
+	envConfigHome                         // what stands for ~/.config
+	envModules                            // folders of Python modules, with : between them
+	envCommand                            // a command, options or a list: every path in it is a file
+)
+
+var ownerSettingLists = []struct {
+	kind  ownerSettingKind
+	names string
+}{
+	{envFile, "BASH_ENV ENV PYTHONSTARTUP " + // read by every bash -c, sh -i and python3 -i
+		"PIP_CONFIG_FILE UV_CONFIG_FILE NPM_CONFIG_USERCONFIG NPM_CONFIG_GLOBALCONFIG GOENV " +
+		"GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM WGETRC SYSTEM_WGETRC RIPGREP_CONFIG_PATH LESSKEY LESSKEYIN LESSKEY_SYSTEM LESSKEYIN_SYSTEM " +
+		"TF_CLI_CONFIG_FILE TERRAFORM_CONFIG OPENSSL_CONF MISE_GLOBAL_CONFIG_FILE MISE_SYSTEM_CONFIG_FILE MISE_ENV_FILE MISE_DEFAULT_CONFIG_FILENAME MISE_DEFAULT_TOOL_VERSIONS_FILENAME"},
+	{envFiles, "KUBECONFIG MISE_OVERRIDE_CONFIG_FILENAMES MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES"},
+	{envFolder, "DOCKER_CONFIG CARGO_HOME RUSTUP_HOME GH_CONFIG_DIR COMPOSER_HOME POETRY_CONFIG_DIR DIRENV_CONFIG GNUPGHOME GIT_EXEC_PATH GIT_TEMPLATE_DIR"},
+	{envConfigHome, "XDG_CONFIG_HOME"},
+	{envModules, "PYTHONPATH"},
+	{envCommand, "GIT_SSH GIT_SSH_COMMAND RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER NODE_OPTIONS LD_PRELOAD"},
+}
+
+var ownerSettings = func() map[string]ownerSettingKind {
+	m := map[string]ownerSettingKind{}
+	for _, l := range ownerSettingLists {
+		for _, name := range strings.Fields(l.names) {
+			m[name] = l.kind
+		}
+	}
+	return m
+}()
+
+// ownerPlace is one path from such a variable. One that is not absolute counts in every
+// folder, because the program can start in any.
+type ownerPlace struct {
+	kind ownerSettingKind
+	path string // clean
+}
+
+func (g *gatePaths) addOwnerSettings(env podEnvs) {
+	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home, "${PWD}/", "", "$PWD/", "") // bash expands BASH_ENV
+	for _, vars := range []map[string]string{env.pod, env.bot} {
+		for name, value := range vars {
+			if up := strings.ToUpper(name); strings.HasPrefix(up, "NPM_CONFIG_") {
+				name = up // npm takes any case
+			}
+			kind, ok := ownerSettings[name]
+			if !ok || value == "" {
+				continue
+			}
+			value = home.Replace(value)
+			places := []string{value}
+			switch kind {
+			case envFiles, envModules:
+				places = strings.Split(value, ":")
+			case envCommand:
+				places = pathsInCommand(value)
+			}
+			for _, p := range places {
+				if p == "" && kind != envModules {
+					continue // Python takes an empty one for the current folder
+				}
+				if p == "~" || strings.HasPrefix(p, "~/") {
+					p = g.home + p[1:]
+				}
+				p = path.Clean(p)
+				for strings.HasPrefix(p, "../") {
+					p = p[len("../"):]
+				}
+				if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
+					g.owner = append(g.owner, place)
+				}
+			}
+		}
+	}
+}
+
+var quotedPart = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+
+// pathsInCommand returns what can be a path in a value such as "ssh -F ~/c -o A=/b" or
+// "--import=file:///a.mjs": the whole, what is in quotes, and every piece with a slash.
+func pathsInCommand(value string) []string {
+	pieces := strings.FieldsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune("\"'`=:;,|&()<>", r) })
+	for _, q := range quotedPart.FindAllString(value, -1) {
+		pieces = append(pieces, q[1:len(q)-1])
+	}
+	var paths []string
+	for _, p := range append(pieces, value) {
+		if strings.HasPrefix(p, "-") { // -F/a/b
+			p = p[max(0, strings.IndexAny(p, "/~")):]
+		}
+		if strings.Contains(p, "/") {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+// countsAsPlace leaves out what names no file of its own, such as /dev/null. In
+// /dev/shm and /dev/mqueue anybody can make files.
+func countsAsPlace(p ownerPlace) bool {
+	switch {
+	case p.path == "/":
+		return false
+	case within(p.path, "/dev"):
+		return strings.HasPrefix(p.path, "/dev/shm/") || strings.HasPrefix(p.path, "/dev/mqueue/")
+	}
+	return true
+}
+
+// isOwnerSetting reports whether full, which is clean, is such a file.
+func (g *gatePaths) isOwnerSetting(full string) bool {
+	for _, p := range g.owner {
+		switch p.kind {
+		case envConfigHome:
+			if rest, ok := strings.CutPrefix(full, p.path+"/"); ok && isToolControlPath(".config/"+rest) {
+				return true
+			}
+		case envModules:
+			if sameFile(full, p.path) {
+				return true // an archive
+			}
+			if dir, ok := pythonModuleFolder(full); ok && (p.path == "." || sameFile(dir, p.path)) {
+				return true
+			}
+		case envCommand:
+			// node adds the ending, and takes index.js for a folder.
+			file := full
+			if ext := path.Ext(full); hasField(".js .json .node", ext) {
+				file = strings.TrimSuffix(full, ext)
+			}
+			if sameFile(full, p.path) || sameFile(file, p.path) || path.Base(file) == "index" && sameFile(path.Dir(file), p.path) {
+				return true
+			}
+		default:
+			if within(full, p.path) || !strings.HasPrefix(p.path, "/") && (sameFile(full, p.path) || strings.Contains("/"+full, "/"+p.path+"/")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pythonModuleFolder returns the folder of a file that is a module of Python's own, by
+// its name: json.py, json.pyc, json/__init__.py.
+func pythonModuleFolder(file string) (folder string, ok bool) {
+	dir, module := path.Split(file)
+	dot := strings.IndexByte(module, '.')
+	if dot < 0 || !strings.HasSuffix(module, ".py") && !strings.HasSuffix(module, ".pyc") && !strings.HasSuffix(module, ".so") {
+		return "", false
+	}
+	module = module[:dot]
+	if module == "__init__" {
+		dir, module = path.Split(path.Clean(dir))
+	}
+	return path.Clean(dir), pythonModules[module] || strings.HasPrefix(module, "_sysconfigdata_")
+}
+
+// sameFile compares a clean path with one that can be relative to any folder.
+func sameFile(full, place string) bool {
+	return full == place || !strings.HasPrefix(place, "/") && strings.HasSuffix("/"+full, "/"+place)
+}
+
+// pythonModules are the modules that come with Python 3.12 to 3.14. A file of that name
+// in a folder of PYTHONPATH takes the place of the module in every Python program; any
+// other name there is the owner's own code.
+// (TestPythonModules compares them with the python3 that is there.)
+var pythonModules = envSet(`
+	__future__ _abc _aix_support _android_support _apple_support _ast _ast_unparse _asyncio _bisect _blake2 _bootlocale _bootsubprocess _bz2 _codecs
+	_codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize _compat_pickle _contextvars _crypt _csv
+	_ctypes _curses _curses_panel _datetime _dbm _decimal _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _hmac
+	_imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _msi _multibytecodec _multiprocessing
+	_opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _py_warnings _pydatetime _pydecimal _pyio
+	_pylong _pyrepl _queue _random _remote_debugging _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string
+	_strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _types _typing _uuid _warnings _weakref
+	_weakrefset _winapi _wmi _xxinterpchannels _xxsubinterpreters _zoneinfo _zstd `, `
+	abc aifc annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb binascii bisect builtins bz2 cProfile
+	calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib contextvars copy
+	copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum errno faulthandler fcntl
+	filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib
+	imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes
+	mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb
+	pickle pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat
+	queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr
+	socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys
+	sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback
+	tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref
+	xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo `)
