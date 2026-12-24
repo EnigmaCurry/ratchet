@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 )
@@ -35,8 +36,9 @@ func (s *Server) operatorSandboxImage() string {
 	return model.DefaultSandboxImage
 }
 
-// decoratePodSandboxImage fills the derived Pod.SandboxImageStatus.
-func (s *Server) decoratePodSandboxImage(p *model.Pod) {
+// decoratePod fills the derived Pod.SandboxImageStatus and Pod.BashWritesNote.
+func (s *Server) decoratePod(p *model.Pod) {
+	p.BashWritesNote = bashgate.SSHWriteNote(p.Env)
 	p.SandboxImageStatus = p.SandboxImageStatusFor(s.operatorSandboxImage())
 }
 
@@ -134,7 +136,7 @@ func (s *Server) handleResetPodSandboxImage(w http.ResponseWriter, r *http.Reque
 	}
 	s.applyPodSandboxImageChange(r.Context(), pod, updated)
 	updated.Locked = s.isPodLocked(updated)
-	s.decoratePodSandboxImage(&updated)
+	s.decoratePod(&updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 

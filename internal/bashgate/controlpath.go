@@ -111,6 +111,7 @@ type gatePaths struct {
 	below    []string // PATH folders below a home folder, without it
 	settings []string // folders whose files decide what programs run
 	owner    []ownerPlace
+	anyFile  bool // the owner's Env names a file that cannot be told, so every write asks
 	vars     map[string]string
 }
 
@@ -472,6 +473,10 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 		return
 	}
 	file := word(w.text)
+	if p.paths().anyFile && (relative || countsAsPlace(ownerPlace{path: path.Clean(target)})) {
+		p.failOpaque(say("writes to %s; %s", file, anyFileReason))
+		return
+	}
 	wait := func(n neighbour, reason cardtext.Format) {
 		p.waitFor(n, "", func(other cardtext.Text) cardtext.Text { return reason.With(file, other) })
 	}
@@ -825,6 +830,19 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 		p.waitFor(nextToChmod, prog, func(other cardtext.Text) cardtext.Text {
 			return say("makes an empty file and runs %s; in a folder the shell looks for programs in, an empty program does nothing and reports success", other)
 		})
+	}
+	if p.paths().anyFile {
+		how := writesFiles(prog, words)
+		switch prog {
+		case "curl":
+			how = hasOutputForm(prog, words, transportOptionAllowLists[prog])
+		case "touch":
+			how = say("touch, which makes files")
+		}
+		if how != none {
+			p.failOpaque(say("runs %s; %s", how, anyFileReason))
+			return
+		}
 	}
 	if how := writesFiles(prog, words); how != none {
 		p.waitFor(nextToTabled, prog, func(other cardtext.Text) cardtext.Text {

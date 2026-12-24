@@ -25,6 +25,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
@@ -1088,8 +1089,11 @@ func (s *Server) requireUnlockedBot(w http.ResponseWriter, r *http.Request) (mod
 // durable Bot record. When the actor has live state for the bot, the bot's
 // state, current activity, and monotonic seq are replaced with the live values
 // so a browser reload mid-turn sees the in-flight turn rather than the stale
-// durable state.
+// durable state. Bot.BashWritesNote is filled in too.
 func (s *Server) applyBotLiveState(b *model.Bot) {
+	if b != nil {
+		b.BashWritesNote = bashgate.SSHWriteNote(b.Env)
+	}
 	if s.deps.Actor == nil || b == nil {
 		return
 	}
@@ -1127,7 +1131,7 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
 		p.QuotaCPUCap, p.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
-		s.decoratePodSandboxImage(&p)
+		s.decoratePod(&p)
 		bots := []model.Bot{}
 		if !locked {
 			bots, err = s.deps.Store.ListBotsByPod(r.Context(), p.ID)
@@ -1545,7 +1549,7 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
 		created.Locked = false
 	}
-	s.decoratePodSandboxImage(&created)
+	s.decoratePod(&created)
 	writeJSON(w, http.StatusCreated, created)
 	return created.ID
 }
@@ -1578,7 +1582,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
 	pod.QuotaCPUCap, pod.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
-	s.decoratePodSandboxImage(&pod)
+	s.decoratePod(&pod)
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
 		Pod:                  pod,
 		MemberRole:           s.resolvePodMemberRole(r.Context(), pod, u),
@@ -1755,7 +1759,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 	}
 	updated.Locked = s.isPodLocked(updated)
-	s.decoratePodSandboxImage(&updated)
+	s.decoratePod(&updated)
 	s.applyPodSandboxImageChange(r.Context(), before, updated)
 	if updated.SpeechEnabled != before.SpeechEnabled {
 		pod := updated // which is completed for the answer below

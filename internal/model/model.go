@@ -429,6 +429,7 @@ type Pod struct {
 	// the stored policy as it is.
 	BashApprovalPolicyUnread bool              `json:"-"`
 	Env                      map[string]string `json:"env"`
+	BashWritesNote           string            `json:"bash_writes_note,omitempty"` // runtime derived: why every write of a file asks in rules mode, because of Env (bashgate.SSHWriteNote)
 	DisabledSkills           []string          `json:"disabled_skills"`
 	Privileged               bool              `json:"privileged"`
 	PrivilegedActive         bool              `json:"privileged_active"`
@@ -515,6 +516,7 @@ type Bot struct {
 	ContextWindow          int               `json:"context_window"`
 	DefaultCwd             string            `json:"default_cwd"`
 	Env                    map[string]string `json:"env"`
+	BashWritesNote         string            `json:"bash_writes_note,omitempty"` // runtime derived: as for a Pod, for the Env of the bot
 	DisabledSkills         []string          `json:"disabled_skills"`
 	ActiveCheckpointID     string            `json:"active_checkpoint_id,omitempty"`
 	State                  string            `json:"state"`

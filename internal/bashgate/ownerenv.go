@@ -62,6 +62,7 @@ type ownerPlace struct {
 
 func (g *gatePaths) addOwnerSettings(env podEnvs) {
 	home := strings.NewReplacer("${HOME}", g.home, "$HOME", g.home, "${PWD}/", "", "$PWD/", "") // bash expands BASH_ENV
+	g.anyFile = SSHWriteNote(env.pod) != "" || SSHWriteNote(env.bot) != ""
 	for _, vars := range []map[string]string{env.pod, env.bot} {
 		for name, value := range vars {
 			if up := strings.ToUpper(name); strings.HasPrefix(up, "NPM_CONFIG_") {
@@ -71,6 +72,7 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			if !ok || value == "" {
 				continue
 			}
+			written := value
 			value = home.Replace(value)
 			places := []string{value}
 			switch kind {
@@ -79,7 +81,13 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 			case envCommand:
 				places = pathsInCommand(value)
 				if name == "GIT_SSH_COMMAND" {
-					places = append(places, namesInSSH(value)...)
+					// A \$HOME is only one for the command in quotes, so not before they are read.
+					for _, p := range append(namesInSSH(written), namesInSSH(value)...) {
+						places = append(places, home.Replace(p))
+						if strings.HasPrefix(p, "~/") || strings.Contains(p, "$") {
+							places = append(places, "./"+p) // ssh takes -F '~/a' and '$HOME/a' as they stand
+						}
+					}
 				}
 			}
 			for _, p := range places {
@@ -93,8 +101,10 @@ func (g *gatePaths) addOwnerSettings(env podEnvs) {
 				for strings.HasPrefix(p, "../") {
 					p = p[len("../"):]
 				}
-				if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
-					g.owner = append(g.owner, place)
+				for _, p := range []string{p, strings.ReplaceAll(p, "%%", "%")} { // ssh writes a % so
+					if place := (ownerPlace{kind, p}); countsAsPlace(place) && !slices.Contains(g.owner, place) {
+						g.owner = append(g.owner, place)
+					}
 				}
 			}
 		}
@@ -142,7 +152,7 @@ var sshSetting = regexp.MustCompile(`(?s)^[\s"']*([A-Za-z0-9]+)["']?\s*=?\s*(.*)
 func namesInSSH(value string) []string {
 	flat := strings.Fields(strings.NewReplacer(`"`, "", `'`, "").Replace(value))
 	names := namesInSSHWords(flat, true)
-	names = append(names, namesInSSHCommand(value, 4)...)
+	names = append(names, namesInSSHCommand(value, sshDepth)...)
 	for _, q := range quotedPart.FindAllString(value, -1) {
 		q = q[1 : len(q)-1]
 		names = append(names, namesInSSHWords([]string{"", q}, false)...)
@@ -208,7 +218,11 @@ func namesInSSHWords(words []string, flat bool) []string {
 }
 
 // shellWords splits s as a shell does, without expanding anything. An operator ends a word.
-func shellWords(s string) []string {
+func shellWords(s string) []string { return slices.Concat(shellCommands(s)...) }
+
+// shellCommands is the same with the words of each command for themselves.
+func shellCommands(s string) [][]string {
+	var commands [][]string
 	var words []string
 	var word strings.Builder
 	var quote rune
@@ -222,14 +236,17 @@ func shellWords(s string) []string {
 	}
 	for _, r := range s {
 		switch {
+		case escaped && r == '\n':
+			escaped = false // the line goes on
 		case escaped:
+			in = true
 			if quote == '"' && !strings.ContainsRune("\"\\$`", r) {
 				word.WriteByte('\\')
 			}
 			word.WriteRune(r)
 			escaped = false
 		case r == '\\' && quote != '\'':
-			in, escaped = true, true
+			escaped = true
 		case quote != 0 && r == quote:
 			quote = 0
 		case quote != 0:
@@ -238,13 +255,16 @@ func shellWords(s string) []string {
 			in, quote = true, r
 		case unicode.IsSpace(r) || strings.ContainsRune(";|&<>()", r):
 			end()
+			if r == '\n' || !unicode.IsSpace(r) {
+				commands, words = append(commands, words), nil
+			}
 		default:
 			in = true
 			word.WriteRune(r)
 		}
 	}
 	end()
-	return words
+	return append(commands, words)
 }
 
 // countsAsPlace leaves out what names no file of its own, such as /dev/null. In
