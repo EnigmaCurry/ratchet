@@ -27,7 +27,7 @@ const sshDepth = 8
 
 const setsReadVariable = "sets %s, which " + sshVariable + " in the Env of the Pod or the bot reads, so ssh could be given other options or another file"
 
-var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable or a token, can be given more options by a variable without quotes, or runs a command in $(...), so any file could be the one that ssh reads; its owner can change that there")
+var anyFileReason = say(sshVariable + " in the Env of the Pod or the bot names a file through a wildcard, a variable, a token or a .. below /proc or /dev, can be given more options by a variable without quotes, or runs a command in $(...), so any file could be the one that ssh reads; its owner can change that there")
 
 // sshCommand is what the gate knows of an owner's GIT_SSH_COMMAND.
 type sshCommand struct {
@@ -237,6 +237,8 @@ func SSHWriteNote(env map[string]string) string {
 		why := fmt.Sprintf("names a file through a wildcard, a variable or a %% token, or can be given more options by a variable without quotes (%s)", shorten(c.untold, 60))
 		advice := "write the path out and put double quotes around other variables; $HOME, $PWD and ~ can stay"
 		switch {
+		case nameLeavesLink(c.untold):
+			why, advice = fmt.Sprintf("names a file with a .. below /proc or /dev, which can lead anywhere (%s)", shorten(c.untold, 60)), "write the path out without the .."
 		case c.runs:
 			why, advice = "runs a command in $(…) or backquotes, and the gate cannot tell what that gives to ssh", "write what it gives into the value"
 		case c.inText:
@@ -283,8 +285,12 @@ var (
 	sshHostWord = regexp.MustCompile(`^(?:[][:@,]*%[hnpr])+[][:@,]*$`)
 )
 
-// untoldName reports whether name is a path of which a part is only known when ssh runs.
+// untoldName reports whether name is a path of which a part is only known when ssh runs,
+// or that leaves a link of the kernel with a .. (leavesLink).
 func (c *sshCommand) untoldName(name string) bool {
+	if nameLeavesLink(name) {
+		return true
+	}
 	if !(c.setsHome && strings.HasPrefix(name, "~") || c.setsPWD && strings.HasPrefix(name, "$")) {
 		name = sshKnownStart.ReplaceAllString(name, "$1")
 	}

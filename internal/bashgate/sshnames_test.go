@@ -30,6 +30,8 @@ var untoldSSHValues = []string{
 	"ssh $OPTIONS", "ssh -$X", "ssh -$OPTIONS", "ssh -v$X", "ssh -o $X", "ssh -o$X", `ssh -o "$K=/a"`, "ssh -o Identity$X=a", "ssh -o UserKnownHostsFile=$H", `ssh -o "UserKnownHostsFile a $H"`, "ssh -F $(cat f)", "ssh -F `cat f`", `ssh -F "$(cat f)"`,
 	"exec ssh -F $X", "A=1 ssh -F $X", "SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/s ssh", "sh -c 'ssh -F $1'", `sh -c 'ssh -F "$1" "$@"'`, "ssh -L $D/s:h:22", "ssh -F ~bob/cfg", "ssh -i", "ssh -F a -vo", "ssh 2>>$LOG", "true; ssh -F $X", "true\nssh -F $X", "wrap -x $X", "ssh -F $PWD/a -i $X",
 	`ssh -o ProxyCommand="ssh -F $X h"`, "ssh -o 'ProxyCommand=nc -x $X %h'", `ssh -o "LocalCommand sh $X"`, `ssh -o "KnownHostsCommand=/a/%H"`,
+	// a .. below /proc or /dev
+	"ssh -F /dev/fd/../cwd/a", "ssh -F/proc/thread-self/../../cwd/a", "ssh -i /proc/net/../cwd/a", "ssh -o IdentityFile=/dev/fd/../cwd/a", `ssh -o "UserKnownHostsFile /a /dev/fd/../cwd/a"`, "sh -c 'ssh -F /dev/fd/../cwd/a'", "ssh -F /dev/../proc/self/cwd/a", "ssh -F ../../../dev/fd/../cwd/a", "ssh -F $PWD/../../proc/self/../self/cwd/a", "ssh -F ~/../../dev/fd/../cwd/a", "wrap --conf=/dev/fd/../cwd/a", "/proc/self/../thread-self/cwd/ssh -v", `ssh -o ProxyCommand="ssh -F /dev/fd/../cwd/a h"`,
 	// a token
 	"ssh -i ~/.ssh/id_%h", "ssh -o ControlPath=~/.ssh/cm-%r@%h:%p", "ssh -o IdentityFile=%d/.ssh/k", "ssh -S %C", "ssh -i a%%%h", `ssh -o "ProxyCommand=sh %h"`, `ssh -o "ProxyCommand=/workspace/w.%h"`, "ssh -o CertificateFile=k%u",
 	// quotes that the gate does not read
@@ -50,7 +52,7 @@ var toldSSHValues = []string{
 	"", "ssh", "ssh -v", "ssh -F cfg", "ssh -F ~/cfg", "ssh -F ~", "ssh -F $HOME/cfg", `ssh -F "${HOME}/my cfg"`, "ssh -F $PWD/cfg -i $PWD/k", "ssh -F ${PWD}/cfg", "ssh -i /a/$HOME/k", "/usr/bin/ssh -F /a", "/workspace/wrap -v",
 	`ssh -l "$USER" -p "$PORT"`, `ssh -o "User=$USER" -o Port="$P"`, `ssh -p "${P:-22}"`, "ssh -p '$P'", `ssh -p \$P`, "ssh -p 22$", "ssh -p $HOME", "HOME=/x ssh -F /cfg", "A=$HOME/x LD_PRELOAD=/a/b.so ssh", "ssh -oStrictHostKeyChecking=accept-new", "ssh -W %h:%p", "ssh -J %r@jump", "ssh -i a%%h", "ssh -i a%20b",
 	`ssh -o ProxyCommand="nc %h %p"`, `ssh -o "ProxyCommand=ssh -W [%h]:%p jump"`, `ssh -o ProxyCommand="ssh -F ~/c -W %h:%p -l bob jump"`, `ssh -o "ProxyCommand cloudflared access ssh --hostname %h"`, `ssh -o ProxyCommand="/usr/bin/nc -X 5 -x 127.0.0.1:9050 %h %p"`,
-	`sh -c 'ssh -F cfg "$@"'`, `sh -c "exec ssh -F cfg \"\$@\"" --`, "sh -c '[ -f /a ] && ssh -F /a'", "ssh -F a{b", "ssh -F {a}",
+	`sh -c 'ssh -F cfg "$@"'`, `sh -c "exec ssh -F cfg \"\$@\"" --`, "sh -c '[ -f /a ] && ssh -F /a'", "ssh -F a{b", "ssh -F {a}", "ssh -F ../cfg", "ssh -F ../dev/key", "ssh -F $HOME/../cfg", "ssh -F /a/../b", "ssh -F /proc/self/cwd/a", "ssh -E /dev/null", "ssh -F ../a/dev/../b",
 	`ssh -o "UserKnownHostsFile=$HOME/a $HOME/b ~/c"`, nested("ssh -F cfg", 1), nested("ssh -F cfg", 5),
 }
 
@@ -496,7 +498,7 @@ func TestSSHSpellingsOfFolders(t *testing.T) {
 		t.Skip("no bash")
 	}
 	var values []string
-	for _, start := range []string{`$PWD`, `${PWD}`, `"$PWD"`, `"${PWD}"`, `.`, `$HOME`, `${HOME}`, `"$HOME"`, `~`, `'~'`, `$PWD/$HOME`, `$PWD/.`, "/proc/self/cwd", "/dev/../proc/self/cwd", "/proc/thread-self/cwd/", "/proc//self/./cwd", "/proc/self/root/proc/self/cwd", "/proc/self/root$HOME", "/proc/self/cwd/sub/..", "../../../../../../../../../../../../proc/self/cwd"} {
+	for _, start := range []string{`$PWD`, `${PWD}`, `"$PWD"`, `"${PWD}"`, `.`, `$HOME`, `${HOME}`, `"$HOME"`, `~`, `'~'`, `$PWD/$HOME`, `$PWD/.`, "/proc/self/cwd", "/dev/../proc/self/cwd", "/dev/fd/../cwd", "/proc/thread-self/../../cwd", "/proc/net/../cwd", "/../dev/fd/../cwd", "/proc/thread-self/cwd/", "/proc//self/./cwd", "/proc/self/root/proc/self/cwd", "/proc/self/root$HOME", "/proc/self/cwd/sub/..", "../../../../../../../../../../../../proc/self/cwd"} {
 		for _, slashes := range []string{"/", "//", "///", "/./", "//./", "/.//", "/sub/../", "/~/", "//~/", "/~//"} {
 			for _, name := range []string{"a", `"b c"`} {
 				v := "ssh -F " + start + slashes + name

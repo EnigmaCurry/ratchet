@@ -314,6 +314,7 @@ func isToolControlPath(p string) bool {
 type workDirs struct {
 	known   []string // absolute
 	unknown bool     // may also be somewhere that cannot be told
+	lost    bool     // the same because of leavesLink, which counts for every relative write
 	tooMany bool     // more than maxWorkDirs, so any of them may be missing
 }
 
@@ -352,7 +353,7 @@ func (g *gatePaths) startDir(cwd string) workDirs {
 	case cwd == "":
 		return workDirs{known: []string{"/workspace"}}
 	case strings.HasPrefix(cwd, "/"):
-		return workDirs{known: []string{path.Clean("/" + strings.TrimLeft(cwd, "/"))}}
+		return workDirs{known: []string{path.Clean("/" + strings.TrimLeft(cwd, "/"))}, lost: leavesLink(cwd)}
 	case cwd == "~" || strings.HasPrefix(cwd, "~/"):
 		return workDirs{known: []string{path.Clean(g.home + cwd[1:])}, unknown: true}
 	}
@@ -362,15 +363,32 @@ func (g *gatePaths) startDir(cwd string) workDirs {
 // fixedPath returns the path of a word whose only unknown part is a leading
 // ~, $PWD or a variable such as $HOME that has the same value in the whole Pod.
 func (p *astExtractor) fixedPath(w parsedWord) (full string, relative, ok bool) {
-	base, rest, relative, ok := p.pathStart(w)
-	if !ok || !fixedText(rest) {
+	if full, relative, ok = p.writtenPath(w); !ok {
 		return "", false, false
 	}
-	full = base + atomText(rest)
 	if to, inFolder, ok := throughProc(full); ok && !relative && (inFolder || countsAsPlace(ownerPlace{path: to})) { // > /proc/self/cwd/a
 		return to, inFolder, true
 	}
 	return full, relative, true
+}
+
+// writtenPath is the same as it is written, with /proc/self/cwd and every .. in it.
+func (p *astExtractor) writtenPath(w parsedWord) (full string, relative, ok bool) {
+	base, rest, relative, ok := p.pathStart(w)
+	if !ok || !fixedText(rest) {
+		return "", false, false
+	}
+	return base + atomText(rest), relative, true
+}
+
+// isLost reports whether a word that is fixed text leaves a link of the kernel with a ..,
+// from any folder the script could be in.
+func (p *astExtractor) isLost(w parsedWord) bool {
+	full, relative, ok := p.writtenPath(w)
+	if !ok || !relative {
+		return ok && leavesLink(full)
+	}
+	return slices.ContainsFunc(p.dirs.known, func(d string) bool { return leavesLinkFrom(d, full) })
 }
 
 // pathStart splits a word into a known start and the rest.
@@ -465,6 +483,7 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	if noTarget {
 		p.dirs.add(p.paths().home)
 	}
+	p.dirs.lost = p.dirs.lost || slices.ContainsFunc(targets, p.isLost)
 	target, relative, ok := "", false, false
 	if len(words) == 2 {
 		target, relative, ok = p.fixedPath(words[1])
@@ -539,6 +558,14 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 		p.waitFor(n, "", func(other cardtext.Text) cardtext.Text { return reason.With(file, other) })
 	}
 	check := func() {
+		if p.isLost(w) {
+			p.failOpaque(say("writes to %s, where a .. below /proc or /dev can lead to any folder; write the path out without it", file))
+			return
+		}
+		if relative && p.dirs.lost {
+			p.failOpaque(say("writes to %s after a cd with a .. below /proc or /dev, which can lead to any folder; write the whole path", file))
+			return
+		}
 		dirs := []string{""}
 		if relative {
 			dirs = append([]string{"."}, p.dirs.known...)

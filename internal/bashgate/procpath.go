@@ -3,6 +3,7 @@ package bashgate
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -40,3 +41,50 @@ func throughProc(p string) (to string, relative, ok bool) {
 	}
 	return "/" + strings.Join(at, "/"), false, ok
 }
+
+// leavesLink reports whether an absolute path is below /proc or /dev at any point and has
+// a .. in it. Many names there are links to folders (/dev/fd, /proc/thread-self, /proc/net),
+// and a .. behind one leaves its target, so such a path can lead anywhere. Which names are
+// links is not looked at: nobody needs a .. there.
+func leavesLink(p string) bool {
+	any, _ := upInKernelFolder(p)
+	return any
+}
+
+// leavesLinkFrom is for a relative path in a folder. Only a .. behind the name in /proc or
+// /dev counts, because the folder is often a guess: ../dev/a is no device in a project.
+func leavesLinkFrom(dir, p string) bool {
+	_, behind := upInKernelFolder(dir + "/" + p)
+	return behind
+}
+
+func upInKernelFolder(p string) (any, behind bool) {
+	if !strings.HasPrefix(p, "/") {
+		return false, false
+	}
+	var at []string
+	up, inside := false, false
+	for _, c := range strings.Split(p, "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			up, behind = true, behind || inside
+			at = at[:max(0, len(at)-1)]
+		default:
+			at = append(at, c)
+			inside = inside || at[0] == "proc" || at[0] == "dev"
+		}
+	}
+	return up && inside, behind
+}
+
+// nameLeavesLink is the same for a word of an owner's command, from any folder: a name that
+// starts with a .. can begin at the root.
+func nameLeavesLink(word string) bool {
+	return slices.ContainsFunc(append(pathsInCommand(word), word), func(p string) bool {
+		p = knownStart.ReplaceAllString(p, "./")
+		return leavesLink(p) || !strings.HasPrefix(p, "/") && strings.HasPrefix(path.Clean(p), "../") && leavesLinkFrom("", p)
+	})
+}
+
+var knownStart = regexp.MustCompile(`^(?:~|\$(?:HOME|PWD|\{HOME\}|\{PWD\}))/`)
