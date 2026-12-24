@@ -217,10 +217,10 @@ func TestG9SB_RmOracle(t *testing.T) {
 				dup := seen[s]
 				seen[s] = true
 				mu.Unlock()
-				if d.Action != ActionAllow || dup {
+				if d.Action != ActionAllow || dup || tooManyWords(s) {
 					continue
 				}
-				c := exec.Command("/bin/bash", "-c", strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
+				c := exec.Command("/bin/bash", "-c", limitBash+strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
 				c.Dir = cwd
 				c.Env = []string{"PATH=" + bin, "HOME=" + cwd, "LC_ALL=C.UTF-8"}
 				out, _ := c.Output()

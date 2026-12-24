@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"bytes"
+	"context"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"mvdan.cc/sh/v3/syntax"
 
@@ -22,6 +24,71 @@ func plantedFiles(t *testing.T, folder string, names ...string) {
 	for _, name := range names {
 		if _, err := os.Stat(folder + "/" + name); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// maxExpandedWords is how many words a generated command may become in bash. {1..99999} or
+// {A..z}{A..z}{A..z}{A..z} takes all memory of the machine.
+const maxExpandedWords = 10000
+
+// limitBash goes in front of a script that runs generated commands.
+const limitBash = "ulimit -v 2000000 || exit 1; "
+
+// tooManyWords reports whether bash could make more words of a command than that. It counts
+// without expanding, and rather too many: a comma doubles, two ends multiply by the way
+// between them, in quotes or not.
+func tooManyWords(cmd string) bool {
+	if !strings.Contains(cmd, "{") {
+		return false
+	}
+	words := int64(1)
+	times := func(n int64) bool {
+		if n > maxExpandedWords {
+			return false
+		}
+		words *= max(n, 1)
+		return words <= maxExpandedWords
+	}
+	plain := strings.NewReplacer("\\\n", "", "\\", "", "'", "", `"`, "").Replace(cmd)
+	for range strings.Count(plain, ",") {
+		if !times(2) {
+			return true
+		}
+	}
+	inEnd := func(r rune) bool { return r == '-' || r == '+' || unicode.IsLetter(r) || unicode.IsDigit(r) }
+	parts := strings.Split(plain, "..")
+	for i := 1; i < len(parts); i++ {
+		left, right := parts[i-1], parts[i]
+		left = left[len(strings.TrimRightFunc(left, inEnd)):]
+		right = right[:len(right)-len(strings.TrimLeftFunc(right, inEnd))]
+		if left == "" || right == "" {
+			continue
+		}
+		way := int64('z' - 'A' + 1)
+		if strings.Trim(left+right, "+-0123456789") == "" {
+			a, errA := strconv.ParseInt(left, 10, 32)
+			b, errB := strconv.ParseInt(right, 10, 32)
+			if errA != nil || errB != nil {
+				return true
+			}
+			way = max(a-b, b-a) + 1
+		}
+		if !times(way) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTooManyWords(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"echo {1..10000}": false, "echo {1..10001}": true, "echo {10001..1}": true, "echo {-9000..9000}": true, "echo {0..99999999999999999999}": true, "echo {1..'9'999\\9}": true,
+		"echo {A..z}{A..z}": false, "echo {A..z}{A..z}{A..z}": true, "echo {1..200}{1..200}": true, "echo {1..3..2}": false, "echo a..b ../c 1..99999": false,
+		"echo {a,b}{c,d}": false, "echo " + strings.Repeat("{a,b}", 13): false, "echo " + strings.Repeat("{a,b}", 14): true, "echo {{1..200},{1..200}}": true, "echo {1..3": false,
+	} {
+		if tooManyWords(cmd) != want {
+			t.Errorf("%q: %v", cmd, !want)
 		}
 	}
 }
@@ -99,7 +166,7 @@ func TestBracesMakeNoVariable(t *testing.T) {
 				continue
 			}
 			p := ParseCommand("echo " + w)
-			if p.Opaque || hasVariable("echo "+w) {
+			if p.Opaque || hasVariable("echo "+w) || tooManyWords(w) {
 				continue
 			}
 			words = append(words, w)
@@ -113,7 +180,9 @@ func TestBracesMakeNoVariable(t *testing.T) {
 		var out [2][]string
 		for i, value := range []string{"one", "two"} {
 			script := "set -- " + value + strings.Repeat(" b", i) + "\n" + in.String()
-			cmd := exec.Command("bash", "-c", "cd \"$1\" || exit 1; . /dev/stdin", value, folder)
+			ctx, stop := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer stop()
+			cmd := exec.CommandContext(ctx, "bash", "-c", limitBash+"cd \"$1\" || exit 1; . /dev/stdin", value, folder)
 			cmd.Stdin, cmd.Env = strings.NewReader(script), []string{"HOME=/" + value, "PATH=/nonexistent", "C=" + value, "a=" + value, "b=" + value, "x=" + value, "LC_ALL=C.UTF-8"}
 			raw, _ := cmd.Output()
 			out[i] = strings.Split(string(raw), "\x01")
@@ -200,7 +269,7 @@ func TestBracesStayOneWord(t *testing.T) {
 				}
 			}
 		}
-		if !strings.ContainsAny(w, "{}") {
+		if !strings.ContainsAny(w, "{}") || tooManyWords(w) {
 			continue
 		}
 		sp := pre[n]
@@ -222,7 +291,9 @@ func TestBracesStayOneWord(t *testing.T) {
 		}
 		dir, folder := t.TempDir(), t.TempDir()
 		out, _ := os.Create(dir + "/out")
-		cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", folder)
+		ctx, stop := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer stop()
+		cmd := exec.CommandContext(ctx, "bash", "-c", limitBash+"exec 9>&3 3>&-; . /dev/stdin", "x", folder)
 		cmd.Stdin, cmd.Env = &in, append([]string{"HOME=/h", "PATH=/nonexistent"}, env...)
 		cmd.ExtraFiles = []*os.File{out}
 		if err := cmd.Run(); err != nil {
