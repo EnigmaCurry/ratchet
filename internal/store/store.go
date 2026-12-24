@@ -347,8 +347,10 @@ func (s *SQLiteStore) migrate() error {
 	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_bot_request_id ON mailbox_events(bot_id, request_id) WHERE request_id != ''`); err != nil {
 		return fmt.Errorf("store: migrate idx_mailbox_bot_request_id: %w", err)
 	}
-	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
+	_ = s.execIfAny(`SELECT 1 FROM pods WHERE owner_user_id = '' AND created_by != ''`,
+		`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
+	_ = s.execIfAny(`SELECT 1 FROM pods p WHERE p.owner_user_id != '' AND NOT EXISTS (SELECT 1 FROM pod_members m WHERE m.pod_id = p.id AND m.user_id = p.owner_user_id)`,
+		`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
 
 	// Matrix bridge immediate-idle triggers. Created after ALTER TABLE
 	// migrations so legacy DBs have users.disabled, pods.owner_user_id, and
@@ -377,10 +379,11 @@ func (s *SQLiteStore) migrate() error {
 	// Backfill task_mode for legacy task rows created before task_mode existed:
 	// bot-origin tasks keep auto-close ("one_off") behaviour and user-origin
 	// tasks stay "open_ended". Real bots keep task_mode = ''.
-	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin = ?`, model.TaskModeOneOff, model.BotKindTask, model.TaskOriginBot); err != nil {
+	const noTaskMode = `SELECT 1 FROM bots WHERE kind = 'task' AND task_mode = ''`
+	if err := s.execIfAny(noTaskMode, `UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin = ?`, model.TaskModeOneOff, model.BotKindTask, model.TaskOriginBot); err != nil {
 		return fmt.Errorf("store: migrate backfill task_mode one_off: %w", err)
 	}
-	if _, err := s.db.Exec(`UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin != ?`, model.TaskModeOpenEnded, model.BotKindTask, model.TaskOriginBot); err != nil {
+	if err := s.execIfAny(noTaskMode, `UPDATE bots SET task_mode = ? WHERE kind = ? AND task_mode = '' AND task_origin != ?`, model.TaskModeOpenEnded, model.BotKindTask, model.TaskOriginBot); err != nil {
 		return fmt.Errorf("store: migrate backfill task_mode open_ended: %w", err)
 	}
 
@@ -393,7 +396,8 @@ func (s *SQLiteStore) migrate() error {
 	}
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
 	// encrypted Pods (replacing the triggers above does not rewrite the index).
-	if _, err := s.db.Exec(`DELETE FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1);`); err != nil {
+	const ofEncryptedPods = `FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1)`
+	if err := s.execIfAny(`SELECT 1 `+ofEncryptedPods, `DELETE `+ofEncryptedPods); err != nil {
 		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
 	}
 	if _, _, err := s.repairSearchIndex(context.Background()); err != nil {
@@ -403,6 +407,18 @@ func (s *SQLiteStore) migrate() error {
 }
 
 // --- helpers ---------------------------------------------------------------
+
+// execIfAny runs stmt if find has a row. Open does its writes so: one that changes
+// nothing takes the write lock all the same, for which it has to wait beside a server
+// that writes, and may wait in vain.
+func (s *SQLiteStore) execIfAny(find, stmt string, args ...any) error {
+	var found bool
+	if err := s.db.QueryRow(`SELECT EXISTS (` + find + `)`).Scan(&found); err != nil || !found {
+		return err
+	}
+	_, err := s.db.Exec(stmt, args...)
+	return err
+}
 
 type rowScanner interface {
 	Scan(dest ...any) error

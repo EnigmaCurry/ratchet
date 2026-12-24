@@ -4245,3 +4245,27 @@ func TestDeleteAdmittingMailboxRows(t *testing.T) {
 		t.Fatalf("expected req-crashed-admit to re-admit cleanly after startup rollback, got %+v, %v", recovered, err)
 	}
 }
+
+// A Pod from before owners and members gets its creator as both.
+func TestOpenBackfillsPodOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := mustCreatePod(t, s, "p")
+	if _, err := s.db.Exec(`UPDATE pods SET owner_user_id = '', created_by = 'admin'; DELETE FROM pod_members`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n := countRows(t, s, `SELECT count(*) FROM pods WHERE owner_user_id = 'admin'`); n != 1 {
+		t.Error("the Pod has no owner")
+	}
+	if n := countRows(t, s, `SELECT count(*) FROM pod_members WHERE pod_id = ? AND user_id = 'admin' AND role = 'owner'`, pod.ID); n != 1 {
+		t.Error("the owner is not a member")
+	}
+}

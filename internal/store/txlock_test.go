@@ -99,3 +99,36 @@ func TestMailboxBesideOpens(t *testing.T) {
 		t.Fatalf("%d events beside 40 opens: that tests nothing", n)
 	}
 }
+
+// Open of a database that is as it should be writes nothing, so it does not wait for a
+// writer, and none waits for it.
+func TestOpenTakesNoWriteLock(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "r.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	secret, err := s.CreatePod(ctx, model.Pod{Slug: "secret", Encrypted: true, OwnerUserID: "u", CreatedBy: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustCreateBot(t, s, secret.ID, "sb")
+	appendMsg(t, s, bot.ID, pod.ID, "zebra")
+	if _, err := s.db.Exec(`INSERT INTO matrix_links (user_id, mxid, verified_at) VALUES ('u', '@u:example.com', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil) // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	o, err := Open(path)
+	if err != nil {
+		t.Fatalf("beside a writer: %v", err)
+	}
+	o.Close()
+}
