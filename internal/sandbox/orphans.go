@@ -126,6 +126,7 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 	}
 
 	var out []Orphan
+	unread, unknown := failures{what: "containers could not be inspected"}, failures{what: "volumes could not be checked for the containers that have them"}
 	ours := map[string]bool{} // containers, by id
 	// Containers come first in all, so ours is complete when a volume needs it.
 	for _, r := range all {
@@ -151,9 +152,12 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 		if len(matches) > 0 {
 			o.Reason = OrphanOldSlug
 		} else if len(bySlug[key]) > 0 {
+			if r.kind == "container" {
+				unread.total++
+			}
 			old, err := dc.madeWithOldName(ctx, r, part, key)
 			if err != nil {
-				listErr = errors.Join(listErr, fmt.Errorf("inspect %s %q: %w", r.kind, r.name, err))
+				unread.add(r.name, err)
 				continue
 			}
 			if old {
@@ -165,9 +169,10 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 				continue
 			}
 			if r.kind == "volume" {
+				unknown.total++
 				users, err := dc.containersWithVolume(ctx, r.name)
 				if err != nil {
-					listErr = errors.Join(listErr, fmt.Errorf("list the containers with volume %q: %w", r.name, err))
+					unknown.add(r.name, err)
 					continue
 				}
 				if slices.ContainsFunc(users, func(c ContainerSummary) bool { return !ours[c.ID] }) {
@@ -192,11 +197,35 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 	slices.SortFunc(out, func(a, b Orphan) int {
 		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.Name, b.Name))
 	})
-	return out, listErr
+	return out, errors.Join(listErr, unread.err(), unknown.err())
+}
+
+// failures sums up the requests that failed for one resource each: there can be
+// thousands.
+type failures struct {
+	what     string
+	n, total int
+	first    error
+}
+
+func (f *failures) add(name string, err error) {
+	if f.n++; f.first == nil {
+		f.first = fmt.Errorf("%q: %w", name, err)
+	}
+}
+
+func (f *failures) err() error {
+	if f.n == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d of %d %s, first %w", f.n, f.total, f.what, f.first)
 }
 
 // containersWithVolume lists the containers, stopped ones too, that have the volume.
 func (c *DockerClient) containersWithVolume(ctx context.Context, volume string) (out []ContainerSummary, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // no request for each of the rest
+	}
 	filters, err := json.Marshal(map[string][]string{"volume": {volume}})
 	if err != nil {
 		return nil, err
@@ -230,6 +259,9 @@ func (c *DockerClient) madeWithOldName(ctx context.Context, r engineResource, pa
 	case "pod":
 		if labelled {
 			return false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err // no request for each of the rest
 		}
 		insp, err := c.InspectContainer(ctx, r.id)
 		if errors.Is(err, ErrNotFound) {

@@ -49,7 +49,7 @@ func orphanDoctorChecks(ctx context.Context, cfg config.Config) (checks []doctor
 		add("INFO", fmt.Sprintf("resources labelled for this instance not checked: %v", idErr))
 	}
 	if err != nil {
-		add("INFO", incomplete+err.Error())
+		add("INFO", incomplete+clip(err.Error(), 600))
 	}
 	if len(orphans) == 0 {
 		if err == nil {
@@ -68,14 +68,15 @@ func orphanDoctorChecks(ctx context.Context, cfg config.Config) (checks []doctor
 	return checks
 }
 
-// orphanText describes o. What only has a Pod's old name is never said to be this
-// instance's: nothing proves it.
+// orphanText describes o. Only what is labelled for this instance is said to be its:
+// a name proves nothing.
 func orphanText(o sandbox.Orphan) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %q", o.Kind, o.Name)
 	if o.Kind == "container" {
 		b.WriteString(map[bool]string{true: " (running)", false: " (stopped)"}[o.Running])
 	}
+	const maybe = ". If it is left over, no quota counts the CPU and memory it uses, and Ratchet does not stop it"
 	quota := ". No quota counts the CPU and memory it uses, and Ratchet does not stop it"
 	switch o.Reason {
 	case sandbox.OrphanOldName:
@@ -84,9 +85,10 @@ func orphanText(o sandbox.Orphan) string {
 			b.WriteString("of another Pod, or ")
 		}
 		b.WriteString("of another Ratchet on this engine")
-		quota = ". If it is left over, no quota counts the CPU and memory it uses, and Ratchet does not stop it"
+		quota = maybe
 	case sandbox.OrphanOldSlug:
-		fmt.Fprintf(&b, ": made for Pod %q when it had another slug", o.PodSlug)
+		fmt.Fprintf(&b, ": its name has the hash of Pod %q with another slug; left over from when it had that, or of another Ratchet on this engine", o.PodSlug)
+		quota = maybe
 	case sandbox.OrphanNoPod:
 		b.WriteString(": made by this instance, but no Pod in its database has that name")
 	}
@@ -98,6 +100,14 @@ func orphanText(o sandbox.Orphan) string {
 		b.WriteString(quota)
 	}
 	return b.String()
+}
+
+// clip cuts s to at most n bytes, and says so.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + " ... (cut)"
 }
 
 // oneLine makes s fit for one line of a terminal: what an engine sends could else

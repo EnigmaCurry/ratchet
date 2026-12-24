@@ -306,6 +306,38 @@ func TestFindOrphansDetails(t *testing.T) {
 	}
 }
 
+// Once its time is up it makes no more requests, and says so once.
+func TestFindOrphansManyOnASlowEngine(t *testing.T) {
+	const n = 3000
+	e := newListEngine(t)
+	var pods []model.Pod
+	for i := range n {
+		slug := fmt.Sprint("s", i)
+		pods = append(pods, ownedPod("id-"+slug, slug))
+		e.volume("ratchet-ws-"+slug, nil)
+		e.container("ratchet-pod-"+slug, "running", "ratchet-net-"+slug, nil)
+	}
+	dc, err := NewDockerClient(e.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	got, err := FindOrphans(ctx, dc, "me", func(context.Context) ([]model.Pod, error) {
+		cancel()
+		return pods, nil
+	})
+	if len(got) != 0 || err == nil || len(err.Error()) > 400 ||
+		!strings.Contains(err.Error(), "3000 of 3000 containers could not be inspected, first \"ratchet-pod-s0\": ") ||
+		!strings.Contains(err.Error(), "3000 of 3000 volumes could not be checked for the containers that have them, first \"ratchet-ws-s0\": ") {
+		t.Errorf("got %d, %v", len(got), err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.paths) != 3 {
+		t.Errorf("%d requests, want the 3 lists", len(e.paths))
+	}
+}
+
 // A Pod made while the report runs is known: the database is read after the engine.
 func TestFindOrphansPodMadeMeanwhile(t *testing.T) {
 	e := newListEngine(t)
@@ -367,8 +399,8 @@ func TestFindOrphansErrors(t *testing.T) {
 		"networks":                             {2, "list the networks: "},
 		"volumes":                              {1, "list the volumes: "},
 		"containers/json":                      {0, "list the containers: "},
-		"containers/id-ratchet-pod-infra/json": {1, `inspect container "ratchet-pod-infra": `},
-		"containers/json volume ratchet-ws-infra": {1, `list the containers with volume "ratchet-ws-infra": `},
+		"containers/id-ratchet-pod-infra/json": {1, `1 of 1 containers could not be inspected, first "ratchet-pod-infra": `},
+		"containers/json volume ratchet-ws-infra": {1, `1 of 1 volumes could not be checked for the containers that have them, first "ratchet-ws-infra": `},
 	} {
 		e := setup()
 		e.fail[path] = "proxy says no"

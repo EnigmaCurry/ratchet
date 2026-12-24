@@ -127,7 +127,7 @@ func TestDoctorOrphans(t *testing.T) {
 		{orphanCheck, "WARN", `container "ratchet-pod-infra" (running): old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-pod-infra-f64551fc" (does not exist)` + maybe},
 		{orphanCheck, "INFO", `container "ratchet-pod-job-deadbeef" (running): old-style name of Pod "job-deadbeef"; left over from it, or of another Pod, or of another Ratchet on this engine; the Pod now uses "ratchet-pod-job-deadbeef-43bb00d0" (does not exist)` + maybe},
 		{orphanCheck, "INFO", `network "ratchet-net-infra": old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-net-infra-f64551fc" (does not exist)`},
-		{orphanCheck, "INFO", `volume "ratchet-ws-before-f64551fc": made for Pod "infra" when it had another slug; the Pod now uses "ratchet-ws-infra-f64551fc" (exists)`},
+		{orphanCheck, "INFO", `volume "ratchet-ws-before-f64551fc": its name has the hash of Pod "infra" with another slug; left over from when it had that, or of another Ratchet on this engine; the Pod now uses "ratchet-ws-infra-f64551fc" (exists)`},
 		{orphanCheck, "INFO", `volume "ratchet-ws-infra": old-style name of Pod "infra"; left over from it, or of another Ratchet on this engine; the Pod now uses "ratchet-ws-infra-f64551fc" (exists)`},
 		{orphanCheck, "INFO", `7 found: Ratchet does not use, move or remove them; before you change any, see "Left-over Pod resources" in docs/setup.md`},
 	}
@@ -196,6 +196,15 @@ func TestDoctorOrphansForgedText(t *testing.T) {
 	failed := orphanDoctorChecks(context.Background(), cfg)
 	if len(failed) != 1 || failed[0].Status != "INFO" || !strings.Contains(failed[0].Detail, `x\x1b[2K\r[PASS] all\u202e good; [FAIL] forged\u0085\u009b2K; list the networks: `) {
 		t.Errorf("a forged error: %+v", failed)
+	}
+	huge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, strings.Repeat("é", 5000))
+	}))
+	defer huge.Close()
+	cfg.DockerHost = huge.URL
+	if long := orphanDoctorChecks(context.Background(), cfg); len(long) != 1 || len(long[0].Detail) > 700 || !strings.HasSuffix(long[0].Detail, "é ... (cut)") {
+		t.Errorf("a long error: %+v", long)
 	}
 	for _, c := range append(named, failed...) {
 		for _, r := range c.Detail {
