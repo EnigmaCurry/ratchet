@@ -1,6 +1,7 @@
 package bashgate
 
 import (
+	"context"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -220,10 +221,12 @@ func TestG9SB_RmOracle(t *testing.T) {
 				if d.Action != ActionAllow || dup || tooManyWords(s) {
 					continue
 				}
-				c := exec.Command("/bin/bash", "-c", limitBash+strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
+				ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+				c := exec.CommandContext(ctx, "/bin/bash", "-c", limitBash+strings.Replace(strings.Replace(s, "/bin/rm", "rm", 1), ">f", "", 1))
 				c.Dir = cwd
 				c.Env = []string{"PATH=" + bin, "HOME=" + cwd, "LC_ALL=C.UTF-8"}
 				out, _ := c.Output()
+				stop()
 				rec, force, plain, tmpOnly := false, false, false, true
 				refused := false // rm stops at an option it does not know and deletes nothing
 				for _, a := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {

@@ -3,6 +3,7 @@ package bashgate
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -146,6 +147,18 @@ func TestDollarInBraces(t *testing.T) {
 	} {
 		if d := g15decide(cmd, true, nil); ParseCommand(cmd).Opaque || d.Action == ActionAsk && !strings.HasPrefix(cmd, "podman") {
 			t.Errorf("%q asks: %s", cmd, d.Reason)
+		}
+	}
+}
+
+// TestRangeShownAsTyped: the reason shows the range as it stands in the command.
+func TestRangeShownAsTyped(t *testing.T) {
+	for cmd, want := range map[string]string{
+		`echo b{a..Z..\5}`: `{a..Z..\5}`, `echo \é\{x{Z..a..\é\}}{b}`: `{Z..a..\é\}}`, "echo b{a..Z}c": "{a..Z}",
+	} {
+		d := g15decide(cmd, true, nil)
+		if d.Action != ActionAsk || !strings.Contains(d.Reason, fmt.Sprintf("(%q)", want)) || !strings.Contains(d.Reason, "can have a backslash") {
+			t.Errorf("%q: %s", cmd, d.Reason)
 		}
 	}
 }

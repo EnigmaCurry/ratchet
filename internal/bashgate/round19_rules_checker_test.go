@@ -2,6 +2,7 @@ package bashgate
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -204,7 +205,9 @@ func TestG18SB_ExactForms(t *testing.T) {
 	}
 	dir := t.TempDir()
 	out, _ := os.Create(dir + "/out")
-	cmd := exec.Command("bash", "-c", "exec 9>&3 3>&-; . /dev/stdin", "x", t.TempDir())
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer stop()
+	cmd := exec.CommandContext(ctx, "bash", "-c", limitBash+"exec 9>&3 3>&-; . /dev/stdin", "x", t.TempDir())
 	cmd.Stdin, cmd.Env = &in, []string{"HOME=/h", "PATH=/nonexistent:/usr/bin"}
 	cmd.ExtraFiles = []*os.File{out}
 	if err := cmd.Run(); err != nil {
