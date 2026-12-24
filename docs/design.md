@@ -705,6 +705,8 @@ stateDiagram-v2
     webhook (`409`), another bot, timer, monitor, process exit, approval, restart
     notice. If the message was stored just before the archive, the refused delivery
     writes the note for it.
+  - *The same request again:* a dropped event gives up its `request_id`, so a webhook
+    sent again after unarchiving runs as new, once.
   - *Unarchiving* drops likewise what an older version left queued.
   - *Schedules* do not fire while a bot is archived. Unarchiving skips what came due
     meanwhile: a cron schedule goes on with its next time, a one-shot timer is over,

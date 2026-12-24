@@ -18,7 +18,8 @@ const botIsArchivedSQL = `EXISTS (SELECT 1 FROM bots b LEFT JOIN bots p ON p.id 
 
 // dropQueuedEvents marks every unfinished mailbox event of a bot and of its tasks
 // as dropped, and puts a note with the count in the log of each that had any. It
-// returns the notes.
+// returns the notes. The request IDs of the events count as unseen again, so that
+// what is sent once more after unarchiving runs.
 //
 // An event still being taken in (admitting) is dropped too but not counted: its
 // message is not in the log yet. The one who takes it in finds it dropped, and
@@ -31,7 +32,7 @@ func (s *SQLiteStore) dropQueuedEvents(ctx context.Context, tx *sql.Tx, bot mode
 	var notes []model.Message
 	for _, id := range ids {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status IN (?, ?, ?, ?)`,
+			`UPDATE mailbox_events SET status = ?, request_id = '' WHERE bot_id = ? AND status IN (?, ?, ?, ?)`,
 			model.MailboxDropped, id,
 			model.MailboxPending, model.MailboxProcessing, model.MailboxPausedHopLimit, model.MailboxPausedBudget)
 		if err != nil {
@@ -42,7 +43,7 @@ func (s *SQLiteStore) dropQueuedEvents(ctx context.Context, tx *sql.Tx, bot mode
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status = ?`,
+			`UPDATE mailbox_events SET status = ?, request_id = '' WHERE bot_id = ? AND status = ?`,
 			model.MailboxDropped, id, model.MailboxAdmitting); err != nil {
 			return nil, err
 		}

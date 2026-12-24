@@ -144,10 +144,12 @@ func TestDroppedEventStaysDropped(t *testing.T) {
 	if err := s.UpdateMailboxStatus(ctx, "gone", model.MailboxPending); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown event: %v, want ErrNotFound", err)
 	}
-	// The same delivery again does not run it either.
-	again, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, RequestID: "req-ev"})
-	if err != nil || !again.Deduplicated || again.Status != model.MailboxDropped {
-		t.Errorf("redelivery = %+v, %v; want the dropped event", again, err)
+	// Sent again it runs, once.
+	for i, dup := range []bool{false, true} {
+		again, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, RequestID: "req-ev"})
+		if err != nil || again.Deduplicated != dup || again.Status != model.MailboxPending || again.ID == "ev" {
+			t.Errorf("sent again, time %d: %+v, %v; want a new event, duplicate %v", i+1, again, err, dup)
+		}
 	}
 }
 
