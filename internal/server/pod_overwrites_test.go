@@ -835,6 +835,31 @@ func TestResentFirewallCountsFromWhenItCame(t *testing.T) {
 		t.Errorf("the container has %s", sb.rules)
 	}
 
+	// The second is applied after the third was stored, before the others end: it is told 200,
+	// so its policy is the one that these leave, also in the container.
+	b, sb, arrived, change = setup()
+	first = change("offline")
+	a = <-arrived
+	secondCode := make(chan int, 1)
+	go func() {
+		secondCode <- b.request("owner", "PUT", "/api/pods/p1", strings.NewReader(body)).Code
+	}()
+	second := <-arrived
+	third = change("standard")
+	c = <-arrived
+	second.answer <- nil
+	codes := []int{<-secondCode}
+	a.answer <- nil
+	codes = append(codes, <-first)
+	c.answer <- broken
+	if codes = append(codes, <-third); !slices.Equal(codes, []int{200, 409, 500}) {
+		t.Errorf("answered %v", codes)
+	}
+	b.firewallIs("the second was overtaken", "offline")
+	if sb.rules != "offline" {
+		t.Errorf("the second was overtaken: the container has %s", sb.rules)
+	}
+
 	// The first one failed before the second was read to its end.
 	b, _, arrived, change = setup()
 	first = change("offline")
