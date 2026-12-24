@@ -458,15 +458,29 @@ func TestAnApprovalWithTheClockSetBackApprovesNoRestart(t *testing.T) {
 }
 
 // TestAnApprovalAcrossANewWorkspaceApprovesNoRestart: the call was let in, waits
-// for the Pod, and meanwhile the mode changes and the workspace is made anew.
+// for the Pod, and meanwhile the mode changes and the workspace is made anew, any
+// number of times and whatever the clock says: no modeGen comes twice.
 func TestAnApprovalAcrossANewWorkspaceApprovesNoRestart(t *testing.T) {
-	c := newStateCase(t)
-	c.h.now = time.Now().Add(time.Hour)
-	gen := c.h.sv.approvalGen(context.Background(), c.h.pod)
-	c.modeOffAndOn()
-	c.h.sv.forget(c.h.pod)
-	if now := c.h.sv.approvalGen(context.Background(), c.h.pod); now == gen {
-		t.Errorf("modeGen is %d again", gen)
+	ctx := context.Background()
+	for _, clock := range []time.Duration{-time.Hour, time.Hour} {
+		c := newStateCase(t)
+		c.h.now = time.Now().Add(clock)
+		seen := map[int64]string{}
+		look := func(what string) {
+			gen := c.h.sv.approvalGen(ctx, c.h.pod)
+			if was, ok := seen[gen]; ok {
+				t.Errorf("clock %v: modeGen %d %s, and %s", clock, gen, was, what)
+			}
+			seen[gen] = what
+		}
+		for i := range 3 {
+			look(fmt.Sprintf("in workspace %d", i))
+			for _, state := range []string{"", model.BootHeldPending} {
+				c.h.sv.noteHeld(ctx, c.h.pod, state)
+				look(fmt.Sprintf("in workspace %d after mode %q", i, state))
+			}
+			c.h.sv.forget(c.h.pod)
+		}
 	}
 }
 

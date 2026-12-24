@@ -518,7 +518,7 @@ func (sv *serviceSupervisor) noteHeld(ctx context.Context, pod model.Pod, state 
 	p := sv.get(pod)
 	if state != model.BootHeldDenied {
 		p.modeAt.Store(sv.now().UnixNano())
-		p.modeGen.Add(1) // ends the approvals of cards
+		p.modeGen.Store(sv.modeGens.Add(1)) // ends the approvals of cards
 	}
 	if err := p.mu.LockCtx(ctx); err != nil {
 		return
