@@ -216,6 +216,7 @@ const unmarkedOnPurpose = "sed gsed find gfind test ["
 // for git (TestCutGitSubcommands).
 // (That no mark is wrong is in TestZZMarkFuzz and TestNoEffectRulesParityWithWeb.)
 func TestEveryAskingRuleIsMarked(t *testing.T) {
+	t.Parallel()
 	common := strings.Fields("-- - '' a a.b ./a -a -b -c -d -e -f -g -h -i -l -m -n -o -p -q -r -s -t -u -v -x -C -D -E -M -O -P -R -S -V -vv -lh --help --version --verbose --quiet --all --list --get --bogus --bogus=a -5 HEAD x=1 user.name https://h/x ext::x h:a true 1 @a run env config --get-all --global")
 	common = append(common, "'-m x'", "'a b'")
 	tables := webOptionTables()
@@ -301,7 +302,7 @@ func TestEveryAskingRuleIsMarked(t *testing.T) {
 	slices.Sort(prefixes)
 	prefixes = slices.Compact(prefixes)
 	least := 9000
-	if testing.Short() {
+	if testing.Short() || raceDetector {
 		r.Shuffle(len(prefixes), func(i, j int) { prefixes[i], prefixes[j] = prefixes[j], prefixes[i] })
 		prefixes, least = prefixes[:len(prefixes)/3], 3000
 	}

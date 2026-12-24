@@ -137,6 +137,7 @@ func TestR8RunLeavesNothingRunning(t *testing.T) {
 const r8repo = `git init -q up && cd up && echo a>a && git add a && git commit -qm a && cd .. && git clone -q up r && echo b > f; `
 
 func TestR8SA(t *testing.T) {
+	t.Parallel()
 	if out, err := exec.Command("unshare", append(r8namespaces, "true")...).CombinedOutput(); err != nil {
 		t.Skipf("needs unprivileged network and process namespaces: %v %s", err, out)
 	}

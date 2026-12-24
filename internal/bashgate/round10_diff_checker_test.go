@@ -185,6 +185,7 @@ func TestG9SB_GrammarDifferential(t *testing.T) {
 // folder with hostile file names; the arguments rm really got must not hold a
 // recursive or --force option, unless every target is one name below /tmp.
 func TestG9SB_RmOracle(t *testing.T) {
+	t.Parallel()
 	frag := []string{"-r", "-R", "-rf", "-f", "-v", "-i", "-d", "-vr", "-If", "--recursive", "--rec", "--r", "--force", "--fo", "--verbose", "--", "-", "a", "x.log", "./a", "./*.log", "*.log", "*", "./*", "?", "??", "???", "./?*", "[-a]*", "-*", "--*", "./-*", "[a]*", "a*", "a?-r*", "a*b.log", "./[a]*", "a\\ *", "'a '*", "./a\" -r\"*", "'-r'", "\"-\"r", "\\-r", "-'r'f", "-\\r", "-[r]", "-[r]f", "-?", "{-r,a}", "a{,-r}", "~", "~/*", "$HOME/*", "\"$HOME\"/*", "$PWD/*", "..", "../x", "./..", "/tmp/a", "/tmp/a*", "/tmp/a/b", "/tmp/a/", "/tmp/a\\ b", "/tmp/*", "/tmp/./a", "/tmp//a", "/tmp/a/..", "/tmp/.", "/var/tmp/a", "2>/dev/null", ">f", "''", "\"\"", "$X", "\"$X\"", "--preserve-root", "--one-file-system", "--interactive=never", "-rf/tmp/x", "\\\n", "+r", "é*", "[!-]*", "[!a]*", "./{a,b}", "*-r*", "./*' '*", "./*\\ -r*"}
 	names := []string{"-rf", "-r", "--recursive", "a -r b.log", "a", "ab", "x.log", "-r.log", "a -rf", "é", "-v", "a b.log"}
 	root := t.TempDir()

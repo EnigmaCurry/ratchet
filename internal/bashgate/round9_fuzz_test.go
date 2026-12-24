@@ -159,6 +159,7 @@ func expansionTables() []optionTable {
 }
 
 func TestExpansionInvariantRandom(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(161))
 	allowed, total := 0, 0
 	for _, tab := range expansionTables() {
