@@ -157,6 +157,8 @@ func TestOwnerSettingValues(t *testing.T) {
 		{"GIT_SSH_COMMAND", "ssh -Ikey.so", "echo x > key.so", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -ES -vSsock", "echo x > sock", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -voIdentityFile=key", "echo x > key", ActionAsk},
+		{"GIT_SSH_COMMAND", "ssh -zoIdentityFile=key", "echo x > key", ActionAsk}, // an unknown option in front
+		{"GIT_SSH_COMMAND", "ssh -2Fcfg", "echo x > cfg", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -vo identityfile=key", "echo x > key", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -Fconf/cfg", "echo x > conf/cfg", ActionAsk},
 		{"GIT_SSH_COMMAND", "ssh -vFconf/cfg", "echo x > sub/conf/cfg", ActionAsk},

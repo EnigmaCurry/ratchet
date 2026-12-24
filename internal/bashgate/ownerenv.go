@@ -123,8 +123,8 @@ func pathsInCommand(value string) []string {
 }
 
 const (
-	sshFlags = "46AaCfGgKkMNnqsTtVvXxYy" // options of ssh without a value
-	sshFiles = "FiSEI"                   // options whose value is a file
+	sshFlags = "1246AaCfGgKkMNnqsTtVvXxYy" // options of ssh without a value
+	sshFiles = "FiSEI"                     // options whose value is a file
 )
 
 // namesInSSH returns what can be a file in the folder git runs in: `ssh -F cfg`, -Fcfg,
@@ -140,15 +140,14 @@ func namesInSSH(value string) []string {
 	}
 	var names []string
 	for _, w := range words {
-		if strings.HasPrefix(w, "-") {
+		if at := strings.Index(strings.ToLower(w), "file="); at >= 0 { // -o IdentityFile=key
+			w = w[at+len("file="):]
+		} else if strings.HasPrefix(w, "-") {
 			w = strings.TrimLeft(w[1:], sshFlags)
 			if w == "" || !strings.Contains(sshFiles+"o", w[:1]) {
 				continue
 			}
 			w = w[1:]
-		}
-		if at := strings.Index(strings.ToLower(w), "file="); at >= 0 { // -o IdentityFile=key
-			w = w[at+len("file="):]
 		}
 		if w != "" && !strings.Contains(w, "=") && strings.Trim(w, "0123456789") != "" {
 			names = append(names, w)
