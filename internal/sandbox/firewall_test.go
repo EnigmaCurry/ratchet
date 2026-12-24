@@ -1079,6 +1079,49 @@ func TestFirewallNotAppliedWithoutTheStore(t *testing.T) {
 	}
 }
 
+// TestTakenBackFirewallIsNotTheOneReadLast: a policy that was stored and read, but could not be
+// applied, is not used while the store cannot be read. A newer one is.
+func TestTakenBackFirewallIsNotTheOneReadLast(t *testing.T) {
+	ctx := context.Background()
+	strict := func(cidrs ...string) *model.PodEgressPolicy {
+		p := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+		for _, cidr := range cidrs {
+			p.AllowRules = append(p.AllowRules, model.EgressRule{CIDR: cidr})
+		}
+		return p
+	}
+	before, failed, newer := strict("192.0.2.1/32"), strict("192.0.2.1/32", "192.0.2.2/32"), strict("192.0.2.3/32")
+	for _, tc := range []struct {
+		what           string
+		read           *model.PodEgressPolicy // last, before it is taken back
+		unread         bool                   // the store, when it is
+		stored, wanted *model.PodEgressPolicy
+	}{
+		{"readable", failed, false, before, before},
+		{"unreadable", failed, true, before, before},
+		{"readable, changed since", failed, false, newer, newer},
+		{"unreadable, changed since", newer, true, newer, newer},
+	} {
+		m, _ := newTestManager(t, "", nil)
+		pod := testPod("a")
+		stored, broken := pod, error(nil)
+		m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return stored, broken })
+		stored.EgressPolicy = tc.read
+		ps := m.getPodState(podKey(pod))
+		m.withStoredFirewallLocked(ctx, ps, pod)
+		stored.EgressPolicy = tc.stored
+		if tc.unread {
+			broken = errors.New("the disk is full")
+		}
+		pod.EgressPolicy = before
+		m.PodFirewallTakenBack(ctx, pod, failed)
+		broken = errors.New("the disk is full")
+		if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; !model.EqualEgressPolicy(got, tc.wanted) {
+			t.Errorf("%s: %+v is used, want %+v", tc.what, got, tc.wanted)
+		}
+	}
+}
+
 // TestUnreadFirewallIsTheStricter: of the policy read last and the caller's, a use takes the
 // one with the stricter mode, and with the same mode the one read last.
 func TestUnreadFirewallIsTheStricter(t *testing.T) {

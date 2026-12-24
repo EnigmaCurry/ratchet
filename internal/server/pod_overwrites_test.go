@@ -357,7 +357,14 @@ func TestWhoChangesPrivilege(t *testing.T) {
 // firewallHook is a sandbox that calls hook with each firewall policy to apply.
 type firewallHook struct {
 	*bootFakeSandbox
-	hook func(ctx context.Context, pod model.Pod) error
+	hook      func(ctx context.Context, pod model.Pod) error
+	takenBack []string
+}
+
+func (f *firewallHook) PodFirewallTakenBack(_ context.Context, pod model.Pod, failed *model.PodEgressPolicy) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.takenBack = append(f.takenBack, "back to "+pod.EgressPolicy.Mode+" from "+failed.Mode)
 }
 
 func (f *firewallHook) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
@@ -554,6 +561,9 @@ func TestFirewallThatWasOvertaken(t *testing.T) {
 		}
 		b.do("owner", "PUT", path, fmt.Sprintf(body, "standard"), http.StatusConflict)
 		b.firewallIs(path, "offline")
+		if len(sb.takenBack) != 0 {
+			t.Errorf("%s: the sandbox was told %v", path, sb.takenBack)
+		}
 	}
 }
 

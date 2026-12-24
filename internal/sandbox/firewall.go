@@ -501,6 +501,18 @@ func (m *SandboxManager) readFirewallLocked(ctx context.Context, ps *podState, p
 	return stored.EgressPolicy, true, nil
 }
 
+// PodFirewallTakenBack makes the policy that is stored again, that of pod, the one read last. If
+// the store cannot be read by now, only the policy that failed is replaced by it: another one is
+// newer.
+func (m *SandboxManager) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) {
+	ps := m.getPodState(podKey(pod))
+	ctx, unlock := ps.lock(ctx)
+	defer unlock()
+	if _, _, err := m.readFirewallLocked(ctx, ps, pod); err != nil && ps.firewall != nil && model.EqualEgressPolicy(*ps.firewall, failed) {
+		ps.firewall = &pod.EgressPolicy
+	}
+}
+
 // withStoredFirewallLocked returns pod with the firewall policy that is stored for it, for a
 // use of its container. The caller's can be older: a turn has the Pod from its start. If it
 // cannot be read, it is the one read last or, if that has a less strict mode or none was, the

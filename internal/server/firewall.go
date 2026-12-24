@@ -114,13 +114,16 @@ func (s *Server) applyFirewallWrite(ctx context.Context, pod model.Pod, w *firew
 	}
 	defer s.firewallWrites.failed(pod.ID, w) // if the store did not get to it
 	undone := false
-	_, _, uerr := s.deps.Store.EditPod(context.WithoutCancel(ctx), pod.ID, func(model.Pod) (c model.PodChange, _ error) {
+	_, stored, uerr := s.deps.Store.EditPod(context.WithoutCancel(ctx), pod.ID, func(model.Pod) (c model.PodChange, _ error) {
 		var prev *model.PodEgressPolicy
 		if prev, undone = s.firewallWrites.failed(pod.ID, w); undone {
 			c.EgressPolicy = &prev
 		}
 		return c, nil
 	})
+	if uerr == nil && undone {
+		s.deps.Sandbox.PodFirewallTakenBack(context.WithoutCancel(ctx), stored, pod.EgressPolicy)
+	}
 	switch {
 	case uerr != nil:
 		log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", pod.ID, uerr)
