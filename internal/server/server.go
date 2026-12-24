@@ -1618,6 +1618,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// A policy that is stored already can be one that was never applied: the user sends it
+	// again after a failure, or a request that stored it still waits and can fail.
+	resent, sent := body.EgressPolicy != nil && change.EgressPolicy == nil, existing.EgressPolicy
 	setsLimits := change.CPULimit != nil || change.MemoryLimitMB != nil
 	unlockLimits, unlockPolicy := func() {}, func() {}
 	if setsLimits {
@@ -1646,8 +1649,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
 			}
-			if change.EgressPolicy != nil {
-				firewall = s.firewallWrites.add(cur.ID, cur.EgressPolicy)
+			if change.EgressPolicy != nil || resent && sameJSON(sent, cur.EgressPolicy) {
+				firewall = s.firewallWrites.add(cur.ID, cur.EgressPolicy, resent)
 			}
 			return change, nil
 		})

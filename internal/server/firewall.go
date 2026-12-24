@@ -44,9 +44,12 @@ func (s *Server) applyPodFirewallAfterPersist(ctx context.Context, pod model.Pod
 	return "on_next_boot", nil
 }
 
-// firewallWrite is a firewall policy that a request stored and has not applied yet. prev is
-// what the Pod goes back to if that fails.
-type firewallWrite struct{ prev *model.PodEgressPolicy }
+// firewallWrite is a firewall policy that a request stored, or found stored when it was saved,
+// and has not applied yet.
+type firewallWrite struct {
+	prev   *model.PodEgressPolicy // what the Pod goes back to if that fails
+	resent bool                   // it was stored already when the request came
+}
 
 // firewallWrites has the open ones of each Pod, the oldest first. They are added and undone
 // while EditPod has the store, so the order is that of the store. An import stores a policy
@@ -56,13 +59,13 @@ type firewallWrites struct {
 	open map[string][]*firewallWrite
 }
 
-func (f *firewallWrites) add(podID string, prev *model.PodEgressPolicy) *firewallWrite {
+func (f *firewallWrites) add(podID string, prev *model.PodEgressPolicy, resent bool) *firewallWrite {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.open == nil {
 		f.open = map[string][]*firewallWrite{}
 	}
-	w := &firewallWrite{prev: prev}
+	w := &firewallWrite{prev: prev, resent: resent}
 	f.open[podID] = append(f.open[podID], w)
 	return w
 }
@@ -100,12 +103,12 @@ func (f *firewallWrites) set(podID string, open []*firewallWrite) {
 	}
 }
 
-// applyFirewallWrite applies the policy that w stored for pod. If that fails, the Pod gets
-// back the one it had before, unless another was stored since, and the error says what became
-// of it.
+// applyFirewallWrite applies the policy of w to pod. If that fails, the Pod gets back the one
+// it had before, unless another was stored since, and the error says what became of it. For a
+// resent policy it is no failure that another was stored: its request changes nothing.
 func (s *Server) applyFirewallWrite(ctx context.Context, pod model.Pod, w *firewallWrite) (applied string, err error) {
 	applied, err = s.applyPodFirewallAfterPersist(ctx, pod)
-	if err == nil {
+	if err == nil || w.resent && errors.Is(err, model.ErrFirewallChanged) {
 		s.firewallWrites.applied(pod.ID, w)
 		return applied, nil
 	}
@@ -168,7 +171,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 		if s.isPodLocked(cur) {
 			return model.PodChange{}, model.ErrPodLocked
 		}
-		write = s.firewallWrites.add(pod.ID, cur.EgressPolicy)
+		write = s.firewallWrites.add(pod.ID, cur.EgressPolicy, false)
 		return model.PodChange{EgressPolicy: &set}, nil
 	})
 	if err != nil {
