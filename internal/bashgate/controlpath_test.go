@@ -34,6 +34,8 @@ var controlPathSamples = []string{
 	"uv.toml", "~/.config/uv/uv.toml", "/etc/uv/uv.toml", "poetry.toml", "~/.config/pypoetry/config.toml",
 	"mise.toml", ".mise.toml", "mise.local.toml", ".mise.dev.toml", "mise/config.toml", ".mise/config.toml", ".mise/tasks/x", ".config/mise.toml", ".config/mise/config.toml", ".miserc.toml", ".tool-versions", "/etc/mise/config.toml",
 	"rust-toolchain", "rust-toolchain.toml", ".envrc", "sub/.envrc", "~/.pip/x", ".webpack/webpackfile", "~/.config/pip/x", "~/.config/uv/x", "x/.config/mise/conf.d/a", "/etc/mise/conf.d/a", ".yarnrc", ".dockercfg", "~/.lesskey", "~/.lessfilter", "~/_curlrc", "~/_netrc", "~/.terraform.d/x",
+	"~/.local/lib/python3.13/site-packages/usercustomize.py", "lib/sitecustomize.py", "usercustomize/__init__.py", "sitecustomize/__init__.py", "~/.local/lib/python3.13/site-packages/x.pth", ".venv/lib/python3.13/site-packages/x.pth", "/usr/local/lib/python3.13/dist-packages/x.pth",
+	".pnp.cjs", ".pnp.loader.mjs", "binding.gyp", "node_modules/a/binding.gyp", "~/.rustup/settings.toml", "~/.rustup/toolchains/x/bin/cargo", "~/.composer/config.json", "~/.config/composer/config.json",
 	"~/.direnvrc", "~/.config/direnv/direnvrc", "~/.config/go/env",
 }
 
@@ -107,6 +109,8 @@ func TestWritingAControlPathThroughCdAsks(t *testing.T) {
 		{"echo \"$(echo x > \"$F\")\"; git status", ""},
 		{"for i in 1 2; do git status; echo x > \"$F\"; done", ""},
 		{"for d in a b; do cd $d; git status; echo x > config; done", ""},
+		{"cd ~/.local/lib/python3*/site-packages; echo x > a.pth", ""},
+		{"cd ~/.local/lib/python3.13; cd site-packages; echo x > a.pth", ""},
 		{"for d in a b; do echo x > config; git status; cd \"$d\"; done", ""},
 		{"while git status; do cp a \"$F\"; done", ""},
 		{"f() { git status; }; echo x > \"$F\"; f", ""},
@@ -129,7 +133,7 @@ func TestOrdinaryWritesStillRun(t *testing.T) {
 		"mkdir -p .github/workflows && cp ci.yml .github/workflows/", "cd repo; for i in 1 2; do echo $i > n; git status; done",
 		"mkdir -p ~/.config/myapp && echo x > ~/.config/myapp/a", "git diff 2>/dev/null", "git log 2>&1 | head", "cp a.git b", "touch hooks.md", "echo x > ./docs/git.md",
 		"cat package.json", "jq .scripts package.json > scripts.json", "npm install && npm test", "pip install -r requirements.txt", "echo x > requirements.txt", "echo x > tsconfig.json", "echo x > package.json.txt", "echo x > docs/pip.conf.md",
-		"echo x > mise.md", "echo x > src/mise/notes.md", "echo x > setup.md", "echo x > npmrc.example", "echo x > eslint.md", "echo x > src/webpack/a.js", "mkdir -p ~/.config/google && echo x > ~/.config/google/a", "echo x > .envrc.example", "echo x > a.toml",
+		"echo x > mise.md", "echo x > src/mise/notes.md", "echo x > setup.md", "echo x > npmrc.example", "echo x > eslint.md", "echo x > src/webpack/a.js", "mkdir -p ~/.config/google && echo x > ~/.config/google/a", "echo x > .envrc.example", "echo x > a.toml", "echo x > model.pth", "echo x > lib/site-packages/a.py", "echo x > customize.py", "cd ~/.local/lib/python3*/site-packages; echo x > a.py",
 		// Build recipes and sources are stated limits (docs/design.md).
 		"echo x > Makefile", "echo x > justfile", "echo x > Cargo.toml", "echo x > build.rs", "echo x > conftest.py", "echo x > node_modules/a/index.js", "echo x > package-lock.json",
 	} {

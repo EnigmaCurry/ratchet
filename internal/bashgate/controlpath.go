@@ -30,7 +30,10 @@ import (
 
 const podHome = model.PodHome
 
-// controlNames are files and folders that count wherever they are.
+// controlNames are files and folders that count wherever they are. A file belongs here
+// when another command loads it as a side effect (npm install runs the scripts of
+// package.json, every python3 start imports usercustomize). The work itself does not:
+// a Makefile, a test, a source file are run by the command that is there to run them.
 var controlNames = map[string]bool{
 	".git": true, ".gitmodules": true, ".gitattributes": true, ".gitconfig": true,
 	".ssh": true, ".curlrc": true, "_curlrc": true, ".wgetrc": true, ".netrc": true, "_netrc": true,
@@ -48,12 +51,17 @@ var controlNames = map[string]bool{
 	"pyproject.toml": true, "setup.cfg": true, "setup.py": true, ".pydistutils.cfg": true,
 	// mise and rustup choose the program behind a name, direnv runs the file
 	".mise": true, ".miserc.toml": true, ".tool-versions": true, "rust-toolchain": true, "rust-toolchain.toml": true, ".envrc": true, ".direnvrc": true,
-	".webpack": true,
+	".webpack": true, "binding.gyp": true, // npm install builds from binding.gyp
+	".rustup": true, ".composer": true,
+	"usercustomize": true, "sitecustomize": true, // every python3 start imports them
 }
+
+// pythonFolders are where every python3 start reads the *.pth files, which can hold code.
+var pythonFolders = map[string]bool{"site-packages": true, "dist-packages": true}
 
 // controlNamePrefixes are the starts of names that have several endings, such as
 // eslint.config.js, .mjs and .ts.
-var controlNamePrefixes = []string{".pnpmfile.", ".eslintrc", "eslint.config.", ".babelrc", "babel.config.", "webpack.config."}
+var controlNamePrefixes = []string{".pnpmfile.", ".eslintrc", "eslint.config.", ".babelrc", "babel.config.", "webpack.config.", ".pnp.", "usercustomize.", "sitecustomize."}
 
 // isControlName is for one part of a path.
 func isControlName(c string) bool {
@@ -72,7 +80,7 @@ func isControlName(c string) bool {
 var controlConfigPrefixes = []string{"git", "gh", "curl", "wget", "rsync", "doctl", "kube", "lesskey", "popt", "sqlite3", "containers", "pnpm"}
 
 // controlConfigNames are whole names there: go would also be the start of others.
-var controlConfigNames = map[string]bool{"go": true, "pip": true, "uv": true, "yarn": true, "mise": true, "direnv": true, "pypoetry": true}
+var controlConfigNames = map[string]bool{"go": true, "pip": true, "uv": true, "yarn": true, "mise": true, "direnv": true, "pypoetry": true, "composer": true}
 
 // controlEtcPrefixes are system-wide settings of the same programs.
 var controlEtcPrefixes = []string{"/etc/gitconfig", "/etc/gitattributes", "/etc/ssh", "/etc/wgetrc", "/etc/curlrc", "/etc/popt", "/etc/rsync", "/etc/kubernetes",
@@ -229,9 +237,9 @@ func (p *astExtractor) decidesPrograms(full string) bool {
 	return p.isSettingsPath(full) || p.isProgramPlace(full)
 }
 
-// decidesProgramsText is the same for a word that is not fixed text.
+// decidesProgramsText is the same for a folder that is not fixed text.
 func (p *astExtractor) decidesProgramsText(s string) bool {
-	return isToolControlPath(s) || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
+	return isToolControlPath(s) || pythonFolders[path.Base(s)] || isSensitiveControlPath(s) || strings.HasPrefix(s, "/") && p.inPathDir(path.Clean(s)) || p.paths().namesHomePathDir(s)
 }
 
 // isGitRepoFile matches the files that make any folder a git repository: git
@@ -270,6 +278,8 @@ func isToolControlPath(p string) bool {
 		case c == "mise" && !last && strings.HasPrefix(comps[i+1], "config"),
 			c == ".cargo" && !last && strings.HasPrefix(comps[i+1], "config"),
 			c == "gh" && !last && comps[i+1] == "extensions":
+			return true
+		case pythonFolders[c] && !last && strings.HasSuffix(p, ".pth"):
 			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
 			return true
