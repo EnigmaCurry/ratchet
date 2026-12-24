@@ -63,7 +63,7 @@ func Open(dbPath string) (*SQLiteStore, error) {
 	if strings.Contains(dbPath, "?") {
 		params = "&_txlock=immediate"
 	}
-	db, err := sql.Open("sqlite", dbPath+params)
+	db, err := openLogged(dbPath + params)
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
@@ -77,9 +77,9 @@ func Open(dbPath string) (*SQLiteStore, error) {
 
 	// Configure busy_timeout BEFORE journal_mode=WAL so a transient lock held
 	// by an overlapping process (e.g. a restarting daemon checkpointing WAL on
-	// close, or a concurrent CLI command) waits up to 5s instead of failing
-	// immediately with SQLITE_BUSY.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
+	// close, or a concurrent CLI command) waits (model.StoreBusyTimeout)
+	// instead of failing immediately with SQLITE_BUSY.
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d;", model.StoreBusyTimeout.Milliseconds())); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: pragma busy_timeout: %w", err)
 	}

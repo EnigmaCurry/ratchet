@@ -475,9 +475,13 @@ func TestSec164S2_MidnightCrossingNoticeAndPromptZeroFallback(t *testing.T) {
 type failingInsertStore struct {
 	model.Store
 	failInsert atomic.Bool
+	hasty      atomic.Bool // an insert had less time than the store may wait
 }
 
 func (f *failingInsertStore) InsertLLMUsageBatch(ctx context.Context, events []model.LLMUsageEvent) error {
+	if d, ok := ctx.Deadline(); ok && time.Until(d) <= model.StoreBusyTimeout {
+		f.hasty.Store(true)
+	}
 	if f.failInsert.Load() {
 		return errors.New("simulated sqlite disk full")
 	}
@@ -626,6 +630,9 @@ func TestSec164S2_AccountingHardeningChecks(t *testing.T) {
 		}
 		if _, err := router.CompleteStream(ctx, model.ChatRequest{UserID: alice.ID, BotID: "b", Target: target, Messages: []model.ChatMessage{{Role: "user", Content: "2"}}}, nil); !errors.Is(err, model.ErrGrantBudgetExceeded) {
 			t.Fatalf("DB write failure fallback failed to block call 2! err=%v", err)
+		}
+		if fst.hasty.Load() {
+			t.Errorf("the ledger write gives up before the store does (%v)", model.StoreBusyTimeout)
 		}
 	})
 

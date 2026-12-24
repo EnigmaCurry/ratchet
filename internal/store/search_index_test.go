@@ -41,7 +41,7 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	// Not the 5 s of Open: what a loaded machine's disk takes is not the point here.
+	// Longer than Open has it: what a loaded machine's disk takes is not the point here.
 	if _, err := server.db.Exec(`PRAGMA busy_timeout = 60000`); err != nil {
 		t.Fatal(err)
 	}

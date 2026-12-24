@@ -279,7 +279,7 @@ func (e *Engine) promoteAdmittingToPending(mbID string) error {
 		if attempt > 0 {
 			time.Sleep(20 * time.Millisecond)
 		}
-		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		pctx, cancel := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 		err := e.deps.Store.UpdateMailboxStatus(pctx, mbID, model.MailboxPending)
 		cancel()
 		if err == nil {
@@ -742,7 +742,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 				e.wake(bot.ID)
 				return model.Message{}, enqueued, nil
 			}
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 			derr := e.deps.Store.DeleteAdmittingMailboxEvent(cleanupCtx, enqueued.ID)
 			cancelCleanup()
 			if derr != nil {
@@ -756,14 +756,14 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 				return model.Message{}, enqueued, nil
 			}
 		}
-		commitCtx, cancelCommit := context.WithTimeout(context.Background(), 10*time.Second)
+		commitCtx, cancelCommit := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 		saved, err := e.deps.Store.AppendMessage(commitCtx, msg)
 		cancelCommit()
 		if err != nil {
 			// Delete the uncommitted 'admitting' reservation so retries can
 			// re-admit cleanly; if delete itself fails, leave status='admitting'
 			// so the next server start removes it.
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), model.StoreWriteTimeout)
 			_ = e.deps.Store.DeleteAdmittingMailboxEvent(cleanupCtx, enqueued.ID)
 			cancelCleanup()
 			return model.Message{}, model.MailboxEvent{}, err

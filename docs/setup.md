@@ -69,6 +69,10 @@ command that writes, such as `ratchet auth bootstrap`, run as root while there i
 database yet, creates one that belongs to root and that the service cannot write:
 repeat the `chown` of step 2 then.
 
+You can run such commands beside the server. Both write to the same database, and one
+waits for the other, up to 30 seconds. If it takes longer than 5, the log says `a database
+write has not finished`; the web UI can stand still until then.
+
 For a rootless `systemd --user` service, run these as yourself instead.
 The unit runs `/usr/local/bin/ratchet`, so install the binary there, or add
 `--bin PATH` with its absolute path to `ratchet service systemd`:

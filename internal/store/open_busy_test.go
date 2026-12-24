@@ -58,7 +58,7 @@ func TestOpenWaitsForBusyWriterBeforeWAL(t *testing.T) {
 
 	<-openStarted
 	// Hold the exclusive lock long enough for Open to reach PRAGMA journal_mode,
-	// but well within busy_timeout (5000 ms).
+	// but well within busy_timeout.
 	time.Sleep(150 * time.Millisecond)
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatalf("COMMIT: %v", err)

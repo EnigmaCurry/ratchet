@@ -1,10 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,4 +142,96 @@ func TestOpenTakesNoWriteLock(t *testing.T) {
 		t.Fatalf("beside a writer: %v", err)
 	}
 	o.Close()
+}
+
+func TestBusyTimeoutOfEveryConnection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	for name, s := range map[string]*SQLiteStore{"Open": s, "OpenReadOnly": ro} {
+		if ms := countRows(t, s, `PRAGMA busy_timeout`); int64(ms) != model.StoreBusyTimeout.Milliseconds() {
+			t.Errorf("%s: busy_timeout %d ms, want %v", name, ms, model.StoreBusyTimeout)
+		}
+	}
+}
+
+// besideLock runs do while another connection has the write lock for the time held, and
+// returns what was logged.
+func besideLock(t *testing.T, held time.Duration, do func(s *SQLiteStore, botID, podID string) error) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "r.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx, err := other.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged bytes.Buffer // the log package writes to it one at a time
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	unlocked := make(chan error, 1)
+	time.AfterFunc(held, func() { unlocked <- tx.Rollback() })
+	at := time.Now()
+	if err := do(s, bot.ID, pod.ID); err != nil {
+		t.Errorf("after %v: %v", time.Since(at), err)
+	}
+	if d := time.Since(at); d < held {
+		t.Errorf("it took %v beside a lock held for %v", d, held)
+	}
+	if err := <-unlocked; err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(os.Stderr) // waits for one that is being written
+	return logged.String()
+}
+
+func appendZebra(s *SQLiteStore, botID, podID string) error {
+	_, err := s.AppendMessage(context.Background(), model.Message{BotID: botID, PodID: podID, Role: "user", Content: "zebra"})
+	return err
+}
+
+// Another process has the database for longer than the 5 s after which writes failed once.
+func TestWriteWaitsForALongLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("it holds a lock for 6 s")
+	}
+	if out := besideLock(t, 6*time.Second, appendZebra); !strings.Contains(out, "a database write has not finished after 5s") {
+		t.Errorf("logged: %q", out)
+	}
+}
+
+func TestSlowWritesAreLogged(t *testing.T) {
+	defer func(d time.Duration) { slowWrite = d }(slowWrite)
+	slowWrite = 100 * time.Millisecond
+	begin := func(s *SQLiteStore, _, _ string) error {
+		return s.inTx(context.Background(), func(*sql.Tx) error { return nil })
+	}
+	for name, do := range map[string]func(*SQLiteStore, string, string) error{"a statement": appendZebra, "a transaction": begin} {
+		out := besideLock(t, 400*time.Millisecond, do)
+		if strings.Count(out, "has not finished after 100ms") != 1 || strings.Count(out, "write ended after") != 1 || strings.Contains(out, "zebra") {
+			t.Errorf("%s: logged %q", name, out)
+		}
+	}
+	slowWrite = time.Minute
+	if out := besideLock(t, 50*time.Millisecond, appendZebra); out != "" {
+		t.Errorf("a short wait: logged %q", out)
+	}
 }

@@ -303,12 +303,16 @@ func TestRouterUsageRecordingPurposesCachedEstimationCancelAndRefusal(t *testing
 type failingUsageStore struct {
 	model.Store
 	insertCalls int
+	hasty       bool // an insert had less time than the store may wait
 	mu          sync.Mutex
 }
 
 func (f *failingUsageStore) InsertLLMUsageBatch(ctx context.Context, events []model.LLMUsageEvent) error {
 	f.mu.Lock()
 	f.insertCalls++
+	if d, ok := ctx.Deadline(); ok && time.Until(d) <= model.StoreBusyTimeout {
+		f.hasty = true
+	}
 	f.mu.Unlock()
 	return errors.New("disk full")
 }
@@ -351,10 +355,13 @@ func TestRouterUsageWriteFailureDoesNotFailModelCall(t *testing.T) {
 	}
 	router.Close()
 	wrapped.mu.Lock()
-	calls := wrapped.insertCalls
+	calls, hasty := wrapped.insertCalls, wrapped.hasty
 	wrapped.mu.Unlock()
 	if calls == 0 {
 		t.Fatalf("expected async writer to attempt InsertLLMUsageBatch on Close")
+	}
+	if hasty {
+		t.Errorf("the usage writer gives up before the store does (%v)", model.StoreBusyTimeout)
 	}
 }
 

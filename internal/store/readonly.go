@@ -24,7 +24,7 @@ func openReadOnly(dbPath string) (*sql.DB, error) {
 	}
 	dsn := url.URL{Scheme: "file", Path: abs, RawQuery: url.Values{
 		"mode":    {"ro"},
-		"_pragma": {"busy_timeout(5000)", "query_only(1)"},
+		"_pragma": {fmt.Sprintf("busy_timeout(%d)", model.StoreBusyTimeout.Milliseconds()), "query_only(1)"},
 	}.Encode()}
 	return sql.Open("sqlite", dsn.String())
 }
