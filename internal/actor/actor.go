@@ -247,7 +247,12 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.mu.Unlock()
 		}
 
-		e.runTurn(ctx, botID, ev)
+		if stop := e.runTurn(ctx, botID, ev); stop {
+			e.mu.Lock()
+			e.endIdleLoopLocked(ctx, botID)
+			e.mu.Unlock()
+			return
+		}
 	}
 }
 
@@ -274,15 +279,29 @@ func (e *Engine) endIdleLoopLocked(ctx context.Context, botID string) {
 }
 
 // runTurn executes a single mailbox event as one LLM/tool turn while holding
-// the Pod VM via BeginTurn/EndTurn.
-func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) {
-	bot, err := e.deps.Store.GetBot(ctx, botID)
+// the Pod VM via BeginTurn/EndTurn. It returns stop if the store failed and the event is
+// queued again: the bot's loop then ends, not to repeat that without pause, and the next
+// wake takes the event up.
+func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) (stop bool) {
+	var bot model.Bot
+	var pod model.Pod
+	err := retryStore(ctx, func(ctx context.Context) (err error) {
+		if bot, err = e.deps.Store.GetBot(ctx, botID); err == nil {
+			pod, err = e.deps.Store.GetPod(ctx, bot.PodID)
+		}
+		return err
+	})
 	if err != nil {
-		return
-	}
-	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
-	if err != nil {
-		return
+		gone := errors.Is(err, model.ErrNotFound)
+		status := model.MailboxPending
+		if gone {
+			status = model.MailboxDone
+		} else {
+			e.recordLog("error", "actor", model.Pod{ID: ev.PodID}, model.Bot{ID: botID}, "Failed to read the bot or its Pod; its events stay queued until it is woken again", err.Error())
+		}
+		// If this fails too, the next loop recovers the event.
+		_ = retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status) })
+		return !gone
 	}
 
 	// A task runs with its parent's live configuration overlaid onto its own
@@ -1258,6 +1277,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		return
 	}
 	e.maybeCompact(compactCtx, pod, bot, systemPrefix, checkpoint)
+	return false
 }
 
 // relocateTurnEventsToTail handles inbound AlreadyAppended events (such as a

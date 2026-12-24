@@ -368,3 +368,149 @@ func TestLockedPodBotNotLeftWaiting(t *testing.T) {
 		t.Errorf("state %q, %v; want sleeping", b.State, err)
 	}
 }
+
+// brokenReadStore fails to read a bot (or its Pod) once it has an event in progress, as
+// many times as fails says.
+type brokenReadStore struct {
+	*store.SQLiteStore
+	pods  bool // fail GetPod, not GetBot
+	err   error
+	fails atomic.Int32
+	reads atomic.Int32 // the failed ones
+}
+
+func (s *brokenReadStore) fail(ctx context.Context) error {
+	if evs, err := s.SQLiteStore.ListProcessingMailboxEvents(ctx); err != nil || len(evs) == 0 || s.fails.Add(-1) < 0 {
+		return err
+	}
+	s.reads.Add(1)
+	return s.err
+}
+
+func (s *brokenReadStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if !s.pods {
+		if err := s.fail(ctx); err != nil {
+			return model.Bot{}, err
+		}
+	}
+	return s.SQLiteStore.GetBot(ctx, id)
+}
+
+func (s *brokenReadStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	if s.pods {
+		if err := s.fail(ctx); err != nil {
+			return model.Pod{}, err
+		}
+	}
+	return s.SQLiteStore.GetPod(ctx, id)
+}
+
+// The bot or its Pod cannot be read for a turn: after three attempts the event is queued
+// again and the loop ends; the next wake runs it. If one is gone the event is done.
+func TestEventStaysQueuedIfBotOrPodNotRead(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		pods  bool
+		err   error
+		fails int32
+		reads int32
+		kept  bool
+	}{
+		{"bot", false, errBrokenStore, 1 << 30, 3, true},
+		{"Pod", true, errBrokenStore, 1 << 30, 3, true},
+		{"Pod, twice", true, errBrokenStore, 2, 2, false},
+		{"Pod gone", true, store.ErrNotFound, 1, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, bot := newArchiveHarness(t)
+			eng := h.newEngine()
+			st := &brokenReadStore{SQLiteStore: h.st, pods: c.pods, err: c.err}
+			st.fails.Store(c.fails)
+			eng.deps.Store = st
+			startEngine(t, eng)
+			for _, text := range []string{"one", "two"} {
+				payload, _ := json.Marshal(inboxPayload{Content: text, Sender: "u1"})
+				if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload, Status: model.MailboxPending}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.st.UpdateBotState(ctx, bot.ID, model.BotStateThinking); err != nil { // by an earlier turn of the loop
+				t.Fatal(err)
+			}
+			eng.wake(bot.ID)
+			waitFor(t, func() bool { return st.reads.Load() >= c.reads && !h.isRunning(eng, bot.ID) }, "the loop to end")
+			time.Sleep(20 * time.Millisecond)
+			if n := st.reads.Load(); n != c.reads || h.isRunning(eng, bot.ID) {
+				t.Errorf("%d failed reads, want %d", n, c.reads)
+			}
+			if evs, err := h.st.ListProcessingMailboxEvents(ctx); err != nil || len(evs) != 0 {
+				t.Errorf("%d events left in progress, %v", len(evs), err)
+			}
+			if b, err := h.st.GetBot(ctx, bot.ID); err != nil || b.State != model.BotStateSleeping {
+				t.Errorf("state %q, %v; want sleeping", b.State, err)
+			}
+			if logged := hasErrorLog(h, errBrokenStore); logged != c.kept {
+				t.Errorf("logged = %v, want %v", logged, c.kept)
+			}
+			turns := 1
+			if c.kept {
+				turns = 0
+			}
+			if n := h.llm.requestCount(); n != turns {
+				t.Errorf("%d turns, want %d", n, turns)
+			}
+			if !c.kept {
+				return
+			}
+			st.fails.Store(0)
+			eng.wake(bot.ID)
+			waitIdle(t, h, eng, bot.ID)
+			if n := h.llm.requestCount(); n != 1 {
+				t.Errorf("%d turns after the next wake, want one for both events", n)
+			}
+			for _, m := range h.log(t, bot.ID) {
+				if strings.Contains(m.Content, "interrupted by a Ratchet daemon restart") {
+					t.Errorf("told of a restart: %s", m.Content)
+				}
+			}
+		})
+	}
+}
+
+// Recovery cannot read the Pod of an interrupted turn, and wakes the bot for what is
+// queued. That stays queued, and the turn is recovered later.
+func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	st := &brokenReadStore{SQLiteStore: h.st, pods: true, err: errBrokenStore}
+	eng.deps.Store = st
+	startEngine(t, eng)
+	ids := map[string]string{}
+	for _, status := range []string{model.MailboxProcessing, model.MailboxPending} {
+		payload, _ := json.Marshal(inboxPayload{Content: status, Sender: "u1"})
+		ev, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload, Status: status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[status] = ev.ID
+	}
+	st.fails.Store(1 << 30)
+	eng.RecoverInterruptedTurns(ctx)
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the loop to end")
+	evs, err := h.st.ListProcessingMailboxEvents(ctx)
+	if err != nil || len(evs) != 1 || evs[0].ID != ids[model.MailboxProcessing] {
+		t.Errorf("in progress: %+v, %v; want only the interrupted event", evs, err)
+	}
+	if p, err := h.st.ListBotsWithPendingMailbox(ctx); err != nil || len(p) != 1 {
+		t.Errorf("bots with queued events: %v, %v", p, err)
+	}
+	st.fails.Store(0)
+	eng.RecoverInterruptedTurns(ctx)
+	waitIdle(t, h, eng, bot.ID)
+	if n := h.llm.requestCount(); n != 1 {
+		t.Errorf("%d turns after the next recovery, want 1", n)
+	}
+	h.noQueued(t, bot.ID)
+}
