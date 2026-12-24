@@ -440,7 +440,7 @@ func TestOwnersPathAndHomeCount(t *testing.T) {
 		{"PATH=.:/usr/bin", "", "git", ActionAsk},
 		{"PATH=/usr/bin:", "", "git", ActionAsk},
 		{"HOME=/workspace/me", "", "~/.bashrc", ActionAsk},
-		{"HOME=/workspace/me", "", "me/.config/mise/config.toml", ActionAsk},
+		{"HOME=/workspace/me", "", "me/.local/share/mise/x", ActionAsk},
 		{"HOME=/workspace/me", "", "~/go/bin/git", ActionAllow}, // PATH still has the default folders
 		{"HOME=/workspace/me", "", "/workspace/home/go/bin/git", ActionAsk},
 		{"MISE_DATA_DIR=/workspace/m", "", "m/installs/node/bin/node", ActionAsk},
