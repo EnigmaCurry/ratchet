@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -700,7 +701,7 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 	modes := []string{"standard", "strict", "offline"}
 	paths := []string{"/api/pods/p1/firewall", "/api/pods/p1"}
 	seen := map[int]int{} // answers
-	for seed := range int64(200) {
+	for seed := range int64(1000) {
 		rnd := rand.New(rand.NewSource(seed))
 		want := modes[rnd.Intn(3)]
 		sb.hook = func(context.Context, model.Pod) error { return nil }
@@ -764,7 +765,7 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 		}
 		for started := 0; started < 6 || len(open) > 0; {
 			if started < 6 && (len(open) == 0 || rnd.Intn(2) == 0) {
-				others := rnd.Intn(4) / 3
+				others := max(0, rnd.Intn(8)-4)
 				begin(others)
 				started += 1 + others
 				continue
@@ -898,6 +899,52 @@ func TestResentFirewallCountsFromWhenItCame(t *testing.T) {
 		}
 		if n := b.srv.OpenFirewallWrites(); n != 0 {
 			t.Errorf("%d open", n)
+		}
+	}
+}
+
+// TestResentFirewallIsOlderThanLaterOnes: a request sends the stored policy along, and is read
+// to its end only after others have changed it. It counts from when it came also if the last
+// of them stored the same policy again, or one before the last one failed.
+func TestResentFirewallIsOlderThanLaterOnes(t *testing.T) {
+	broken := errors.New("no engine")
+	for _, tc := range []struct {
+		what  string
+		first []error // for offline
+	}{
+		{"changed", []error{nil}},
+		{"changed after a failure", []error{broken, nil}},
+	} {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		last, answer, code := make(chan bool), make(chan error), make(chan int, 1)
+		rec := b.request("owner", "PUT", "/api/pods/p1", &bodyAfter{strings.NewReader(`{"display_name":"Two","egress_policy":{"mode":"standard"}}`), func() {
+			for _, err := range tc.first {
+				sb.managed(b, func(string) error { return err })
+				b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, map[bool]int{true: 200, false: 500}[err == nil])
+			}
+			var asked atomic.Bool
+			sb.managed(b, func(string) error {
+				if asked.Swap(true) {
+					return nil // for the request that is read here
+				}
+				last <- true
+				return <-answer
+			})
+			go func() {
+				code <- b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"standard"}`)).Code
+			}()
+			<-last
+		}})
+		answer <- broken
+		if c := <-code; rec.Code != 200 || c != 500 || b.stored("p1").DisplayName != "Two" {
+			t.Errorf("%s: answered %d %s, the last one %d", tc.what, rec.Code, rec.Body, c)
+		}
+		b.firewallIs(tc.what, "offline")
+		if sb.rules != "offline" || b.srv.OpenFirewallWrites() != 0 {
+			t.Errorf("%s: the container has %s, %d open", tc.what, sb.rules, b.srv.OpenFirewallWrites())
 		}
 	}
 }

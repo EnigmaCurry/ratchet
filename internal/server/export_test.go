@@ -103,8 +103,8 @@ const BootAskReadTimeout = bootAskReadTimeout
 func (s *Server) OpenFirewallWrites() (n int) {
 	s.firewallWrites.mu.Lock()
 	defer s.firewallWrites.mu.Unlock()
-	for _, open := range s.firewallWrites.open {
-		n += len(open)
+	for _, p := range s.firewallWrites.pods {
+		n += len(p.open)
 	}
 	return n
 }

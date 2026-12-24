@@ -1599,8 +1599,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	firewallFailures := s.firewallWrites.failuresOf(r.PathValue("podID"))
-	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	existing, firewalls, err := s.podAndFirewalls(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1650,7 +1649,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if body.EgressPolicy != nil && change.EgressPolicy == nil {
 		known := false
 		_, _, err := s.deps.Store.EditPod(r.Context(), arrived.ID, func(cur model.Pod) (model.PodChange, error) {
-			firewall, known = s.firewallWrites.resend(arrived.ID, arrived.EgressPolicy, cur.EgressPolicy, firewallFailures)
+			firewall, known = s.firewallWrites.resend(arrived.ID, arrived.EgressPolicy, cur.EgressPolicy, firewalls)
 			return model.PodChange{}, nil
 		})
 		if err != nil {
@@ -1658,7 +1657,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !known {
-			writeError(w, http.StatusConflict, "nothing was saved: the firewall policy that was sent was the stored one, but may have been taken back since, because it could not be applied; try again")
+			writeError(w, http.StatusConflict, "nothing was saved: the firewall policy that was sent was the stored one, but was taken back since, because it could not be applied; try again")
 			return
 		}
 	}
