@@ -212,16 +212,6 @@ func (s *SQLiteStore) applyPrivileged(p *model.Pod) {
 }
 
 func (s *SQLiteStore) migrate() error {
-	// Drop legacy FTS5 delete/update triggers created before 1bc4350 that used
-	// external-content `VALUES ('delete', ...)` syntax on the normal content-storing
-	// `messages_fts` table (which caused `SQL logic error` on message/bot deletion),
-	// so `schemaStatements` below recreates them with `DELETE FROM messages_fts`.
-	// Dropping ALL three triggers (including messages_ai) also guarantees the
-	// WHEN-gated encryption-aware bodies in schema.go replace any stale trigger.
-	for _, trg := range []string{"messages_ai", "messages_ad", "messages_au"} {
-		_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS ` + trg + `;`)
-	}
-
 	for i, stmt := range schemaStatements {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("store: migrate statement %d: %w", i, err)
@@ -388,10 +378,20 @@ func (s *SQLiteStore) migrate() error {
 		return fmt.Errorf("store: migrate backfill task_mode open_ended: %w", err)
 	}
 
+	// After the columns that the triggers name. This also replaces those of older
+	// versions: ones from before 1bc4350 used the external-content
+	// `VALUES ('delete', ...)` syntax, which made deleting a message or bot fail, and
+	// others put the text of encrypted Pods into the index.
+	if err := s.syncSearchTriggers(context.Background()); err != nil {
+		return fmt.Errorf("store: migrate message search triggers: %w", err)
+	}
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
-	// encrypted Pods (recreating the triggers above does not rewrite the index).
+	// encrypted Pods (replacing the triggers above does not rewrite the index).
 	if _, err := s.db.Exec(`DELETE FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1);`); err != nil {
 		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
+	}
+	if _, _, err := s.repairSearchIndex(context.Background()); err != nil {
+		return fmt.Errorf("store: repair message search index: %w", err)
 	}
 	return nil
 }
