@@ -40,6 +40,9 @@ func buildAskTemplates(prog string, words []parsedWord, extra [][]parsedWord, re
 	}
 	if multiLevelCLIs[prog] {
 		out = append(out, subcommandTemplate(base))
+		if short := dockerShortForm(base); short != nil {
+			out = append(out, subcommandTemplate(short))
+		}
 	}
 	if len(redirs) > 0 { // `dd > /dev/sda` has no words after the name
 		add(append(append([]parsedWord(nil), base...), redirs...))
@@ -91,6 +94,26 @@ func subcommandTemplate(words []parsedWord) []TmplAtom {
 		word(w, true)
 	}
 	return out
+}
+
+// dockerShortForm writes docker volume remove as docker volume rm, and list as ls, or
+// returns nil. A container of that name is changed too, which only asks more.
+func dockerShortForm(words []parsedWord) []parsedWord {
+	if words[0].text != "docker" {
+		return nil
+	}
+	var short []parsedWord
+	for i, w := range words {
+		to := map[string]string{"remove": "rm", "list": "ls"}[w.text]
+		if i == 0 || w.dynamic || to == "" {
+			continue
+		}
+		if short == nil {
+			short = append(short, words...)
+		}
+		short[i] = staticWord(to)
+	}
+	return short
 }
 
 // pathForms returns the words with paths cleaned up (`//`, `/./`, `x/../`) and ~

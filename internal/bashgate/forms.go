@@ -166,8 +166,9 @@ var writingSubcommands = map[string]string{
 type subcommandForms struct {
 	flags, values string
 	subs          string
-	letters       string // options behind the subcommand: letters, also bundled,
-	long          string // and names. Without any the options are not looked at
+	letters       string            // options behind the subcommand: letters, also bundled,
+	long          string            // and names. Without any the options are not looked at
+	own           map[string]string // more options, of one subcommand only: -H or --tree
 }
 
 // podman takes its global options behind the subcommand too, and some name a program
@@ -192,10 +193,16 @@ const containerReads = "help, version, info, events, search, ps, images, logs, i
 // start is not here: with -i it hands its input to the program in the container.
 // Nor is podman push, which has an option for an output file.
 var subcommandTables = map[string]subcommandForms{
-	"docker": {flags: "-D --debug -v --version --help", values: "-c --context -l --log-level",
+	// (podman's list could not be compared with a real one: the image has none.)
+	// docker -c NAME is not here: a context can be another host. Neither is compose, which
+	// reads files of the project first, nor the options of buildx that name a builder.
+	"docker": {flags: "-D --debug -v --version --help", values: "-l --log-level",
 		letters: containerLetters, long: containerOptions,
+		own: map[string]string{"history": "-H", "image history": "-H", "images": "--tree", "image ls": "--tree", "image list": "--tree",
+			"service inspect": "--pretty", "node inspect": "--pretty", "config inspect": "--pretty", "service logs": "--no-task-ids"},
 		subs: containerReads + ", push, image push, builder prune, context ls, context list, context show, context inspect, manifest inspect, plugin ls, plugin list, plugin inspect, " +
-			"service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect"},
+			"service ls, service list, service ps, service logs, service inspect, stack ls, stack list, stack ps, stack services, node ls, node list, node ps, node inspect, config ls, config list, config inspect, " +
+			"container remove, image remove, network remove, volume remove, secret list, checkpoint ls, checkpoint list, buildx ls, buildx du, buildx version"},
 	"podman": {flags: "-v --version --help", values: "--log-level",
 		letters: containerLetters, long: containerOptions,
 		subs: containerReads + ", container exists, image exists, network exists, volume exists, " +
@@ -207,18 +214,24 @@ var subcommandTables = map[string]subcommandForms{
 			"dgst, mac, md5, sha1, sha224, sha256, sha384, sha512, sha3-256, sha3-512, enc, base64, aes-128-cbc, aes-256-cbc"},
 }
 
-// reads reports whether an option behind the subcommand is on the list. In a bundle
+// reads reports whether an option behind the subcommand sub is on the list. In a bundle
 // a value can follow a digit or a =: -n5, -f=x.
-func (t subcommandForms) reads(option string) bool {
+func (t subcommandForms) reads(sub, option string) bool {
 	name, _, joined := strings.Cut(option, "=")
 	if t.long == "" || strings.HasPrefix(option, "--") {
-		return t.long == "" || hasField(t.long, name)
+		return t.long == "" || hasField(t.long, name) || hasField(t.own[sub], name)
+	}
+	letters := t.letters
+	for _, o := range strings.Fields(t.own[sub]) {
+		if len(o) == 2 {
+			letters += o[1:]
+		}
 	}
 	for i, c := range name[1:] {
 		if i > 0 && c >= '0' && c <= '9' {
 			return true
 		}
-		if !strings.ContainsRune(t.letters, c) {
+		if !strings.ContainsRune(letters, c) {
 			return false
 		}
 	}
@@ -248,12 +261,15 @@ func (t subcommandForms) unlisted(args []parsedWord) (what string, option, ok bo
 	if !isFixedWord(args[0]) {
 		return first, false, false
 	}
-	listed, group := false, false
+	listed, group, name := false, false, first
 	for _, sub := range strings.Split(t.subs, ", ") {
 		listed = listed || sub == first
 		if second, ok := strings.CutPrefix(sub, first+" "); ok && first != "" {
 			group = true // alone it prints its help
-			listed = listed || len(args) == 1 || isFixedWord(args[1]) && args[1].text == second
+			if len(args) > 1 && isFixedWord(args[1]) && args[1].text == second {
+				listed, name = true, sub
+			}
+			listed = listed || len(args) == 1
 		}
 	}
 	switch {
@@ -263,7 +279,7 @@ func (t subcommandForms) unlisted(args []parsedWord) (what string, option, ok bo
 		return first, false, false
 	}
 	for _, w := range args[1:] {
-		if len(w.text) > 1 && w.text[0] == '-' && !t.reads(w.text) {
+		if len(w.text) > 1 && w.text[0] == '-' && !t.reads(name, w.text) {
 			return w.text, true, false
 		}
 	}

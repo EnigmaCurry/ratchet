@@ -77,21 +77,24 @@ func formOptions() map[string]string {
 }
 
 // formReads are the forms that are none, for programs whose every other form is one.
-func formReads() map[string]map[string]string {
-	reads := map[string]map[string]string{"ip": {"flags": ipOptions, "values": "", "subs": ipObjects + " help", "actions": "show list lst sh ls help get"}}
+func formReads() map[string]map[string]any {
+	reads := map[string]map[string]any{"ip": {"flags": ipOptions, "values": "", "subs": ipObjects + " help", "actions": "show list lst sh ls help get"}}
 	var flags []string
 	for _, name := range strings.Fields(sqliteOptions) {
 		flags = append(flags, "-"+name, "--"+name)
 	}
-	reads["sqlite3"] = map[string]string{"flags": strings.Join(flags, " "), "values": "", "subs": ""}
+	reads["sqlite3"] = map[string]any{"flags": strings.Join(flags, " "), "values": "", "subs": ""}
 	for prog, table := range aptTables {
-		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "subs": table.subs}
+		reads[prog] = map[string]any{"flags": table.flags, "values": table.values, "subs": table.subs}
 	}
 	for _, prog := range strings.Fields(lessPrograms) {
-		reads[prog] = map[string]string{"words": lessWords}
+		reads[prog] = map[string]any{"words": lessWords}
 	}
 	for prog, table := range subcommandTables {
-		reads[prog] = map[string]string{"flags": table.flags, "values": table.values, "paths": table.subs, "letters": table.letters, "options": table.long}
+		reads[prog] = map[string]any{"flags": table.flags, "values": table.values, "paths": table.subs, "letters": table.letters, "options": table.long}
+		if table.own != nil {
+			reads[prog]["own"] = table.own
+		}
 		for alias, of := range programAliases {
 			if of == prog {
 				reads[alias] = reads[prog]
@@ -232,15 +235,15 @@ func TestWriterRulesParityWithWeb(t *testing.T) {
 		}
 	}
 
-	options, reads := map[string]string{}, map[string]map[string]string{}
+	options, reads := map[string]string{}, map[string]map[string]any{}
 	jsConstant(t, "FORM_OPTIONS", &options)
 	jsConstant(t, "FORM_READS", &reads)
 	if want := formOptions(); !reflect.DeepEqual(options, want) {
 		out, _ := json.Marshal(want)
 		t.Errorf("FORM_OPTIONS must be\n%s", out)
 	}
-	if want := formReads(); !reflect.DeepEqual(reads, want) {
-		out, _ := json.Marshal(want)
+	got, _ := json.Marshal(reads)
+	if out, _ := json.Marshal(formReads()); string(got) != string(out) {
 		t.Errorf("FORM_READS must be\n%s", out)
 	}
 
