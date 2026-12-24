@@ -949,6 +949,60 @@ func TestResentFirewallIsOlderThanLaterOnes(t *testing.T) {
 	}
 }
 
+// beforeReads calls before with the number of each GetPod, from 1.
+type beforeReads struct {
+	model.Store
+	reads  atomic.Int32
+	before func(n int32)
+}
+
+func (s *beforeReads) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	s.before(s.reads.Add(1))
+	return s.Store.GetPod(ctx, id)
+}
+
+// TestFirewallStoredAsARequestArrives: a policy is stored just before the n-th time that a
+// request that sends the same one reads the Pod. The request is answered 200 and its policy
+// stays, whether it found it stored or not.
+func TestFirewallStoredAsARequestArrives(t *testing.T) {
+	for n := int32(1); ; n++ {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+		sb, st := &firewallHook{bootFakeSandbox: b.sb}, &beforeReads{Store: b.fst}
+		b.serveWith(st, sb)
+		began, answer, code := make(chan bool), make(chan error), make(chan int, 1)
+		var asked, sent, over atomic.Bool
+		sb.managed(b, func(string) error {
+			if !sent.Load() || asked.Swap(true) {
+				return nil // for the request that is read here
+			}
+			began <- true
+			return <-answer
+		})
+		st.before = func(i int32) {
+			if i == n && !over.Load() && !sent.Swap(true) {
+				go func() {
+					code <- b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"offline"}`)).Code
+				}()
+				<-began
+			}
+		}
+		rec := b.request("owner", "PUT", "/api/pods/p1", strings.NewReader(`{"egress_policy":{"mode":"offline"}}`))
+		over.Store(true)
+		if !sent.Load() {
+			if n < 3 {
+				t.Errorf("%d reads", n-1)
+			}
+			return
+		}
+		answer <- errors.New("no engine")
+		if first := <-code; rec.Code != 200 || first != 500 {
+			t.Errorf("read %d: answered %d %s, the first %d", n, rec.Code, rec.Body, first)
+		}
+		b.firewallIs(fmt.Sprintf("read %d", n), "offline")
+	}
+}
+
 // TestDeletedPodLeavesNoFirewallWrites: nothing is kept about the policies of a deleted Pod,
 // also if one of its requests ends after that.
 func TestDeletedPodLeavesNoFirewallWrites(t *testing.T) {
