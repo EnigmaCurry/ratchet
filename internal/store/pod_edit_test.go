@@ -318,3 +318,67 @@ func TestUnlockKeepsWhatIsStoredMeanwhile(t *testing.T) {
 		}
 	}
 }
+
+// TestUnlockKeepsWhatIsStoredOfBots: the same for the environment and the task of a bot, each
+// column by itself.
+func TestUnlockKeepsWhatIsStoredOfBots(t *testing.T) {
+	ctx := context.Background()
+	path, dek := filepath.Join(t.TempDir(), "r.db"), make([]byte, 32)
+	kr := &staticKeyring{keys: map[string][]byte{}}
+	kr.unlock("p", dek)
+	var stores [2]*SQLiteStore
+	for i := range stores {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		st.SetKeyring(kr)
+		stores[i] = st
+	}
+	st, other := stores[0], stores[1]
+	if _, err := other.db.Exec(`PRAGMA busy_timeout = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreatePod(ctx, model.Pod{ID: "p", Slug: "p", OwnerUserID: "u", Encrypted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBot(ctx, model.Bot{ID: "b", PodID: "p", Name: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	const plain, now = `{"A":"old"}`, "enc:v1:stored meanwhile"
+	for column, seal := range map[string]func(context.Context, string, []byte) error{"env_json": st.migrateEnvConfigs,
+		"task_title": st.migrateTaskFields, "task_description": st.migrateTaskFields, "task_result": st.migrateTaskFields, "task_context_snapshot": st.migrateTaskFields} {
+		steps := 0
+		for nth := 1; ; nth++ {
+			if _, err := st.db.Exec(`UPDATE bots SET env_json = ?1, task_title = ?1, task_description = ?1, task_result = ?1, task_context_snapshot = ?1 WHERE id = 'b'`, plain); err != nil {
+				t.Fatal(err)
+			}
+			meanwhile := false
+			if err := seal(&nthDone{Context: ctx, n: nth, then: func() {
+				// Not once the unlock writes: then it has to wait.
+				_, err := other.db.Exec(`UPDATE bots SET `+column+` = ? WHERE id = 'b'`, now)
+				meanwhile = err == nil
+			}}, "p", dek); err != nil {
+				t.Fatal(err)
+			}
+			if !meanwhile {
+				break
+			}
+			steps++
+			var raw [5]string
+			if err := st.db.QueryRow(`SELECT `+column+`, task_title, task_description, task_result, task_context_snapshot FROM bots WHERE id = 'b'`).Scan(&raw[0], &raw[1], &raw[2], &raw[3], &raw[4]); err != nil {
+				t.Fatal(err)
+			}
+			if raw[0] != now {
+				t.Errorf("%s stored at step %d of the unlock: now %q", column, nth, raw[0])
+			}
+			if column != "env_json" && slices.ContainsFunc(raw[:], func(v string) bool { return !strings.HasPrefix(v, "enc:v1:") }) {
+				t.Errorf("%s stored at step %d of the unlock: not all sealed: %q", column, nth, raw)
+			}
+		}
+		if steps < 3 {
+			t.Errorf("%s: only %d steps", column, steps)
+		}
+	}
+}
