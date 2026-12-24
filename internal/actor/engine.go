@@ -757,6 +757,9 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 					}
 					e.clearAdmittingPromotable(enqueued.ID)
 					enqueued.Status = model.MailboxPausedBudget
+					if e.resumeIfNotPaused(ctx, bot.ID) {
+						enqueued.Status = model.MailboxPending
+					}
 					enqueued.Deduplicated = false
 					return model.Message{}, enqueued, nil
 				}
@@ -802,6 +805,9 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 			}
 			e.clearAdmittingPromotable(enqueued.ID)
 			enqueued.Status = model.MailboxPausedBudget
+			if e.resumeIfNotPaused(ctx, bot.ID) {
+				enqueued.Status = model.MailboxPending
+			}
 			return saved, enqueued, nil
 		}
 		if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
@@ -851,6 +857,8 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	}
 	if targetStatus != model.MailboxPausedBudget {
 		e.wake(bot.ID)
+	} else if e.resumeIfNotPaused(ctx, bot.ID) {
+		enqueued.Status = model.MailboxPending
 	}
 	return saved, enqueued, nil
 }

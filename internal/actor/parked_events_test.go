@@ -514,3 +514,265 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 	}
 	h.noQueued(t, bot.ID)
 }
+
+// pauseStore calls its hooks around accesses to budget pauses.
+type pauseStore struct {
+	*store.SQLiteStore
+	afterRead   func()       // a pause that is there was read
+	onUpsert    func() error // before a pause is stored
+	afterUpsert func()
+	failResume  atomic.Int32 // the first calls that fail
+	failGetBot  atomic.Int32
+}
+
+func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	p, err := s.SQLiteStore.GetBotBudgetPause(ctx, botID)
+	if p != nil && s.afterRead != nil {
+		s.afterRead()
+	}
+	return p, err
+}
+
+func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudgetPause) error {
+	if s.onUpsert != nil {
+		if err := s.onUpsert(); err != nil {
+			return err
+		}
+	}
+	err := s.SQLiteStore.UpsertBotBudgetPause(ctx, p)
+	if s.afterUpsert != nil {
+		s.afterUpsert()
+	}
+	return err
+}
+
+func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
+	if s.failResume.Add(-1) >= 0 {
+		return 0, errBrokenStore
+	}
+	return s.SQLiteStore.ResumeBudgetPausedMailbox(ctx, botID)
+}
+
+func (s *pauseStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if s.failGetBot.Add(-1) >= 0 {
+		return model.Bot{}, errBrokenStore
+	}
+	return s.SQLiteStore.GetBot(ctx, id)
+}
+
+// newSpentBudget returns a bot whose budget is used up, an engine on st that has not
+// begun, and what raises the budget.
+func newSpentBudget(t *testing.T) (f *budgetActorFixture, st *pauseStore, raise func() int) {
+	t.Helper()
+	ctx := context.Background()
+	f = setupBudgetActorFixture(t, nil)
+	if err := f.st.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+		SpenderUserID: f.grantee.ID, EndpointOwnerUserID: f.owner.ID, LLMModelID: f.modelA.ID, BotID: f.bot.ID,
+		Purpose: model.UsagePurposeTurn, PromptTokens: 600, CompletionTokens: 500, Day: "2026-06-10", CreatedAt: f.eng.now(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	st = &pauseStore{SQLiteStore: f.st}
+	eng := NewEngine(f.eng.deps)
+	eng.deps.Store = st
+	eng.SetClock(f.eng.now)
+	f.eng = eng
+	return f, st, func() int {
+		if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+			t.Error(err)
+		}
+		return eng.ResumeBudgetPausedForGrant(ctx, f.grantee.ID, f.modelA.ID)
+	}
+}
+
+func (f *budgetActorFixture) waitLoopEnd(t *testing.T) {
+	t.Helper()
+	waitFor(t, func() bool {
+		f.eng.mu.Lock()
+		defer f.eng.mu.Unlock()
+		return !f.eng.running[f.bot.ID]
+	}, "the bot's loop to end")
+}
+
+// queued fails unless the bot has these numbers of queued and of parked events, and a
+// pause or none.
+func (f *budgetActorFixture) queued(t *testing.T, pending, parked int, paused bool) {
+	t.Helper()
+	ctx := context.Background()
+	ids, err := f.st.ListBotsWithPendingMailbox(ctx)
+	if err != nil || containsString(ids, f.bot.ID) != (pending > 0) {
+		t.Errorf("queued events: %v, %v; want %d", ids, err, pending)
+	}
+	if evs, err := f.st.ListBudgetPausedMailbox(ctx, f.bot.ID); err != nil || len(evs) != parked {
+		t.Errorf("%d parked events, %v; want %d", len(evs), err, parked)
+	}
+	if evs, err := f.st.ListProcessingMailboxEvents(ctx); err != nil || len(evs) != 0 {
+		t.Errorf("%d events in progress, %v", len(evs), err)
+	}
+	if p, err := f.st.GetBotBudgetPause(ctx, f.bot.ID); err != nil || (p != nil) != paused {
+		t.Errorf("pause %+v, %v; want one: %v", p, err, paused)
+	}
+}
+
+// The budget of a paused bot is raised between the moment an event for it finds the pause
+// and the moment the event is stored: the event is run, not parked for good.
+func TestEventParkedWhileBudgetIsRaised(t *testing.T) {
+	ctx := context.Background()
+	webhook := func(f *budgetActorFixture, requestID string) error {
+		_, _, err := f.eng.deliver(ctx, f.pod, f.bot, deliverSpec{eventType: model.EventWebhook, content: "NEWS", sender: "x", chainID: newChainID(), requestID: requestID})
+		return err
+	}
+	for _, c := range []struct {
+		name    string
+		prepare func(t *testing.T, f *budgetActorFixture) (deliver func() error)
+	}{
+		{"event", func(t *testing.T, f *budgetActorFixture) func() error {
+			return func() error { return webhook(f, "") }
+		}},
+		{"event with a request ID", func(t *testing.T, f *budgetActorFixture) func() error {
+			return func() error { return webhook(f, "r1") }
+		}},
+		{"event repeated after a failure", func(t *testing.T, f *budgetActorFixture) func() error {
+			payload, _ := json.Marshal(inboxPayload{Content: "NEWS", Sender: "x", AlreadyAppended: true})
+			ev, err := f.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: f.bot.ID, PodID: f.pod.ID, RequestID: "r1", EventType: model.EventWebhook, Payload: payload, Status: model.MailboxAdmitting})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.eng.markAdmittingPromotable(ev.ID)
+			return func() error { return webhook(f, "r1") }
+		}},
+		{"result of a task", func(t *testing.T, f *budgetActorFixture) func() error {
+			task, err := f.st.CreateTask(ctx, model.Bot{PodID: f.pod.ID, Name: "helper--t1", ParentBotID: f.bot.ID, TaskTitle: "work",
+				TaskStatus: model.TaskStatusOpen, TaskOrigin: model.TaskOriginBot, TaskMode: model.TaskModeOneOff})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return func() error {
+				_, err := f.eng.dispatchTool(&toolCtx{engine: f.eng, ctx: ctx, pod: f.pod, bot: task, chainID: newChainID()}, "complete_task", map[string]any{"summary": "NEWS"})
+				return err
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, st, raise := newSpentBudget(t)
+			var armed atomic.Bool
+			st.afterRead = func() {
+				if armed.CompareAndSwap(true, false) && raise() != 1 {
+					t.Error("not resumed")
+				}
+			}
+			startEngine(t, f.eng)
+			if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+				t.Fatal(err)
+			}
+			f.waitLoopEnd(t)
+			f.queued(t, 0, 1, true)
+			deliver := c.prepare(t, f)
+			armed.Store(true)
+			if err := deliver(); err != nil {
+				t.Fatal(err)
+			}
+			if armed.Load() {
+				t.Fatal("the pause was not read")
+			}
+			waitFor(t, func() bool {
+				ids, err := f.st.ListBotsWithPendingMailbox(ctx)
+				return err == nil && len(ids) == 0
+			}, "the events to be taken up")
+			f.waitLoopEnd(t)
+			f.queued(t, 0, 0, false)
+			if f.hits.Load() == 0 {
+				t.Error("no model call")
+			}
+		})
+	}
+}
+
+// The budget is raised just when a bot's pause has been stored: what its turn then parks
+// is run. Until the pause is stored nothing is parked.
+func TestBudgetRaisedWhilePauseIsStored(t *testing.T) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	st.onUpsert = func() error {
+		if evs, err := f.st.ListBudgetPausedMailbox(ctx, f.bot.ID); err != nil || len(evs) != 0 {
+			t.Errorf("%d events parked before the pause is stored, %v", len(evs), err)
+		}
+		return nil
+	}
+	st.afterUpsert = func() {
+		if raise() != 1 {
+			t.Error("not resumed")
+		}
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+	if n := f.hits.Load(); n != 1 {
+		t.Errorf("%d model calls, want 1", n)
+	}
+	if b, err := f.st.GetBot(ctx, f.bot.ID); err != nil || b.State != model.BotStateSleeping {
+		t.Errorf("state %q, %v; want sleeping", b.State, err)
+	}
+}
+
+// A pause that cannot be stored parks nothing: the event stays queued, the loop ends, and
+// the next wake pauses the bot.
+func TestPauseNotStored(t *testing.T) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	var tries atomic.Int32
+	st.onUpsert = func() error {
+		if tries.Add(1) <= 3 {
+			return errBrokenStore
+		}
+		return nil
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 1, 0, false)
+	if n := tries.Load(); n != 3 {
+		t.Errorf("%d attempts to store the pause, want 3", n)
+	}
+	f.eng.wake(f.bot.ID)
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 1, true)
+	raise()
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+}
+
+// A bot whose budget was raised cannot be read, or its parked events not be resumed: the
+// pause stays, and the next sweep resumes it.
+func TestFailedResumeKeepsPause(t *testing.T) {
+	for _, what := range []string{"bot not read", "events not resumed"} {
+		t.Run(what, func(t *testing.T) {
+			ctx := context.Background()
+			f, st, raise := newSpentBudget(t)
+			startEngine(t, f.eng)
+			if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+				t.Fatal(err)
+			}
+			f.waitLoopEnd(t)
+			if what == "bot not read" {
+				st.failGetBot.Store(1)
+			} else {
+				st.failResume.Store(1)
+			}
+			if n := raise(); n != 0 {
+				t.Errorf("%d bots resumed, want 0", n)
+			}
+			f.queued(t, 0, 1, true)
+			if n := f.eng.SweepBudgetPauses(ctx); n != 1 {
+				t.Errorf("%d bots resumed by the sweep, want 1", n)
+			}
+			f.waitLoopEnd(t)
+			f.queued(t, 0, 0, false)
+		})
+	}
+}

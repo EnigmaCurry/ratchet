@@ -1208,6 +1208,8 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	switch status {
 	case model.MailboxPausedHopLimit:
 		e.setState(ctx, tc.pod.ID, parent.ID, model.BotStatePausedHops, "")
+	case model.MailboxPausedBudget:
+		e.resumeIfNotPaused(ctx, parent.ID)
 	case model.MailboxPending:
 		e.wake(parent.ID)
 	}

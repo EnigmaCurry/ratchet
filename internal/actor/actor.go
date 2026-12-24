@@ -528,7 +528,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
+				stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
 				measureOnEarlyExit()
 				return
 			} else if errors.As(rerr, &unavail) {
@@ -572,7 +572,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if ok, overflowNotice, budgetErr := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
 					e.clearLiveStream(pod.ID, bot.ID)
 					if budgetErr != nil {
-						e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, "chat", turnEv, budgetErr)
+						stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, "chat", turnEv, budgetErr)
 						return
 					}
 					e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
@@ -824,7 +824,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, lerr)
+				stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, lerr)
 				measureOnEarlyExit()
 				return
 			}

@@ -265,6 +265,9 @@ func grantBudgetExceededErrorFromPause(pause *model.BotBudgetPause) *model.Grant
 // preserved wake-source and peer-requester metadata so resume never relocates
 // user messages across tool-call framing, never re-runs or drops an executed
 // approval, and never loses cross-bot relay provenance.
+//
+// It returns stop if the pause could not be stored: the events are queued again, and the
+// bot's loop is to end (see runTurn).
 func (e *Engine) pauseBotForBudget(
 	ctx context.Context,
 	pod model.Pod,
@@ -275,7 +278,7 @@ func (e *Engine) pauseBotForBudget(
 	purpose string,
 	turnEv turnEventContext,
 	budgetErr error,
-) {
+) (stop bool) {
 	// Never pause an ending, archived, or closed bot/task.
 	if e.isHeld(bot.ID) || bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
 		status := model.MailboxDone
@@ -286,7 +289,7 @@ func (e *Engine) pauseBotForBudget(
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
 		}
-		return
+		return false
 	}
 
 	now := e.now()
@@ -315,10 +318,42 @@ func (e *Engine) pauseBotForBudget(
 		pause.ResetAt = gbe.ResetAt.UTC()
 	}
 
+	// Ensure no pending bash approval card stays open forever while paused.
+	e.cancelPendingBashApprovalsForBudgetPause(ctx, pod, bot, now)
+
+	if pause.PauseReason == model.BudgetPauseReasonInFlight && gbe != nil && gbe.ReserveNeeded > 0 {
+		e.setInFlightReserveNeeded(bot.ID, gbe.ReserveNeeded)
+	} else {
+		e.setInFlightReserveNeeded(bot.ID, 0)
+	}
+
+	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
+	logMsg := "Model grant budget exhausted"
+	activityMsg := "Paused: model budget reached"
+	if pause.PauseReason == model.BudgetPauseReasonInFlight {
+		logMsg = "Model grant budget headroom held by in-flight calls"
+		activityMsg = "Paused: waiting for model budget headroom"
+	}
+	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
+	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
+	// pause row sees both the timeline notice and notice-episode state already committed.
+	// Log at info (never warn/error, so admins do not get flooded with red toasts)
+	// once per pause episode, omitting private grantee Pod/Bot names.
+	noticeContent := formatGrantBudgetExceededNotice(budgetErr)
+	if e.shouldAppendBudgetPauseNotice(ctx, pod, bot.ID, existingPause, pause, noticeContent) {
+		e.recordLog("info", "llm", model.Pod{}, model.Bot{}, logMsg, "")
+		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, noticeContent)
+	}
+	// The events are parked only after this: without the row nothing would resume them.
+	parked := model.MailboxPausedBudget
+	if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpsertBotBudgetPause(ctx, pause) }); err != nil {
+		e.recordLog("error", "actor", pod, bot, "Failed to store a budget pause; the bot's events stay queued until it is woken again", err.Error())
+		parked, stop = model.MailboxPending, true
+	}
 	if !needsContinuation {
-		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxPausedBudget)
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, parked)
 		for i := range preDrained {
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxPausedBudget)
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, parked)
 		}
 	} else {
 		var originReq *model.BashApprovalRequester
@@ -355,7 +390,7 @@ func (e *Engine) pauseBotForBudget(
 			Payload:   contPayload,
 			ChainID:   chainID,
 			HopCount:  turnEv.hop,
-			Status:    model.MailboxPausedBudget,
+			Status:    parked,
 			CreatedAt: now,
 		})
 		// Only now, so that an archive at any moment finds something to drop.
@@ -364,34 +399,10 @@ func (e *Engine) pauseBotForBudget(
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, model.MailboxDone)
 		}
 	}
-
-	// Ensure no pending bash approval card stays open forever while paused.
-	e.cancelPendingBashApprovalsForBudgetPause(ctx, pod, bot, now)
-
-	if pause.PauseReason == model.BudgetPauseReasonInFlight && gbe != nil && gbe.ReserveNeeded > 0 {
-		e.setInFlightReserveNeeded(bot.ID, gbe.ReserveNeeded)
-	} else {
-		e.setInFlightReserveNeeded(bot.ID, 0)
+	if stop || e.resumeIfNotPaused(ctx, bot.ID) {
+		return stop
 	}
 
-	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
-	logMsg := "Model grant budget exhausted"
-	activityMsg := "Paused: model budget reached"
-	if pause.PauseReason == model.BudgetPauseReasonInFlight {
-		logMsg = "Model grant budget headroom held by in-flight calls"
-		activityMsg = "Paused: waiting for model budget headroom"
-	}
-	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
-	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
-	// pause row sees both the timeline notice and notice-episode state already committed.
-	// Log at info (never warn/error, so admins do not get flooded with red toasts)
-	// once per pause episode, omitting private grantee Pod/Bot names.
-	noticeContent := formatGrantBudgetExceededNotice(budgetErr)
-	if e.shouldAppendBudgetPauseNotice(ctx, pod, bot.ID, existingPause, pause, noticeContent) {
-		e.recordLog("info", "llm", model.Pod{}, model.Bot{}, logMsg, "")
-		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, noticeContent)
-	}
-	_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
 	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
 	e.publish(model.SSEEvent{
 		Type:  "bot_budget_pause",
@@ -410,6 +421,26 @@ func (e *Engine) pauseBotForBudget(
 			PausedAt:     pause.PausedAt,
 		},
 	})
+	return false
+}
+
+// resumeIfNotPaused is for whoever has just parked an event of botID as paused_budget. If
+// the pause ended after they had looked, nothing else would resume the event: it is queued
+// and the bot woken. Queued events of a bot that is paused after all wait as well.
+func (e *Engine) resumeIfNotPaused(ctx context.Context, botID string) bool {
+	ctx = context.WithoutCancel(ctx) // the event is stored, whatever becomes of the request
+	if _, paused := e.isBotBudgetPaused(ctx, botID); paused {
+		return false
+	}
+	if err := retryStore(ctx, func(ctx context.Context) error {
+		_, err := e.deps.Store.ResumeBudgetPausedMailbox(ctx, botID)
+		return err
+	}); err != nil {
+		e.recordLog("error", "actor", model.Pod{}, model.Bot{ID: botID}, "Failed to resume events after a budget pause", err.Error())
+		return false
+	}
+	e.wakeIfPending(botID)
+	return true
 }
 
 func (e *Engine) cancelPendingBashApprovalsForBudgetPause(ctx context.Context, pod model.Pod, bot model.Bot, now time.Time) {
@@ -567,6 +598,9 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 	}
 	bot, err := e.deps.Store.GetBot(ctx, pause.BotID)
 	if err != nil {
+		if !errors.Is(err, model.ErrNotFound) {
+			return false
+		}
 		_ = e.deps.Store.DeleteBotBudgetPause(ctx, pause.BotID)
 		e.clearBudgetPauseRuntimeState(pause.BotID)
 		return false
@@ -692,7 +726,14 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		return false
 	}
 	e.setInFlightReserveNeeded(bot.ID, 0)
-	resumedEvents, _ := e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
+	resumedEvents, err := e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
+	if err != nil {
+		// Its events are still parked: keep the row, so that the next sweep tries again.
+		if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpsertBotBudgetPause(ctx, pause) }); err != nil {
+			e.recordLog("error", "actor", pod, bot, "Failed to resume events after a budget pause", err.Error())
+		}
+		return false
+	}
 
 	e.publish(model.SSEEvent{
 		Type:  "bot_budget_pause",
