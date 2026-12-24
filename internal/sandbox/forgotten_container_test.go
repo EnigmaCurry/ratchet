@@ -377,3 +377,55 @@ func TestLabelledContainerOfAnotherInstanceIsNotCounted(t *testing.T) {
 		t.Errorf("counted: %v", next.runningPods)
 	}
 }
+
+// TestHelperIsNotTakenForAPod: an image can carry the label of a Pod's container, and what
+// is made of it has it too unless the request says otherwise.
+func TestHelperIsNotTakenForAPod(t *testing.T) {
+	m, f, pod, _ := bootEncryptedPod(t, nil)
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.PodVolumeUsage(context.Background(), pod, "u", true)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kinds := map[string]bool{}
+	for what, labels := range f.createdLabels {
+		name, ok := strings.CutPrefix(what, "container:")
+		if !ok {
+			continue
+		}
+		kinds[strings.Join(strings.SplitN(name, "-", 3)[:2], "-")] = true
+		want := ""
+		if name == PodContainerName(pod) {
+			want = podResourceKey(pod)
+		}
+		if key, set := labels[podContainerLabel]; !set || key != want {
+			t.Errorf("%s is made with the label %q (set %v), want %q", name, key, set, want)
+		}
+	}
+	if len(kinds) != 4 {
+		t.Errorf("made only %v; want the Pod's container, its firewall, crypt helper and volume helper", kinds)
+	}
+}
+
+// TestNameCountsBeforeLabel: someone renamed the Pod's container and gave its name to
+// another one. The Pod uses the one with its name, so that is counted.
+func TestNameCountsBeforeLabel(t *testing.T) {
+	b := newLimitsBench(t)
+	b.start(b.a)
+	renameOutside(b.f, b.a, "mine")
+	b.f.mu.Lock()
+	other := *b.f.containers["mine"]
+	other.id, other.name, other.nanoCPUs = "other", PodContainerName(b.a), 5e8
+	b.f.containers[other.name], b.f.byID[other.id] = &other, &other
+	b.f.mu.Unlock()
+	for range 20 { // the engine lists them in any order
+		b.m = b.restartedManager()
+		if err := b.m.CountRunningPods(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if u, _ := b.counted(b.a); u.containerID != "other" || u.cpus != 0.5 {
+			t.Fatalf("counted %q with %v CPUs", u.containerID, u.cpus)
+		}
+	}
+}

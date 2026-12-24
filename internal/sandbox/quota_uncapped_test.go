@@ -428,8 +428,22 @@ func TestStatusShowsTheCaps(t *testing.T) {
 	if nano := b.m.cryptHelperConfig(b.m.RuntimeInfo(ctx), pod, "x").HostConfig.NanoCPUs; nano != podNanoCPUs(1) {
 		t.Errorf("a crypt helper beside it would get %d nano CPUs", nano)
 	}
+	b.quota = UserQuota{} // the caps stay until the Pod stops, but no quota asks for them
+	status("quota removed", 1, 512, 0, 0)
 	b.reset(pod)
 	status("reset", 0, 0, 0, 0)
+}
+
+// TestSmallestMemoryLimitIsOne: a container made outside can have less than 1 MiB.
+func TestSmallestMemoryLimitIsOne(t *testing.T) {
+	insp := &ContainerInspect{}
+	if caps := containerCaps(insp); caps != (podCaps{}) {
+		t.Errorf("no limits count as %+v", caps)
+	}
+	insp.HostConfig.Memory, insp.HostConfig.NanoCPUs = 4096, 1
+	if caps := containerCaps(insp); caps != (podCaps{0.01, 1}) {
+		t.Errorf("4096 bytes and a nano CPU count as %+v, want the least there is", caps)
+	}
 }
 
 // TestOperatorMaximumBoundsTheCap: a Pod without a limit gets the smaller of the maximum

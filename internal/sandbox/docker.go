@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -868,9 +869,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	if len(cfg.Entrypoint) > 0 {
 		body["Entrypoint"] = cfg.Entrypoint
 	}
-	if l := c.withInstanceLabels(cfg.Labels); len(l) > 0 {
-		body["Labels"] = l
-	}
+	labels := map[string]string{podContainerLabel: ""} // not to be had from the image
+	maps.Copy(labels, c.withInstanceLabels(cfg.Labels))
+	body["Labels"] = labels
 	if cfg.User != "" {
 		body["User"] = cfg.User
 	}
