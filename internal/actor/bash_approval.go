@@ -690,8 +690,12 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			continue
 		}
 
+		// Before the claim, and until it is marked executed: an approval that is
+		// "running" without this was cut by a restart (recoverRunningBashApprovals).
+		e.setExecuting(p.ApprovalID, true)
 		apr, cerr := aprStore.ClaimApprovedBashApprovalForRun(ctx, p.ApprovalID, bot.ID)
 		if cerr != nil {
+			e.setExecuting(p.ApprovalID, false)
 			// Already executed, cancelled, or hash mismatch: never re-run. One
 			// that ran in a turn that was cut short still gets its answer.
 			if got, gerr := aprStore.GetBashApproval(ctx, p.ApprovalID); gerr == nil && got.Status == model.BashApprovalStatusExecuted {
@@ -723,6 +727,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
 		_ = aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
+		e.setExecuting(p.ApprovalID, false)
 
 		var body strings.Builder
 		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
@@ -750,6 +755,22 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		}
 	}
 	return executedOrOther, ranApproved
+}
+
+func (e *Engine) setExecuting(approvalID string, on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if on {
+		e.executing[approvalID] = true
+	} else {
+		delete(e.executing, approvalID)
+	}
+}
+
+func (e *Engine) isExecuting(approvalID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.executing[approvalID]
 }
 
 func (e *Engine) executeApprovedBash(turnCtx context.Context, pod model.Pod, bot model.Bot, p model.BashApprovalPayload) (string, error) {
@@ -1033,7 +1054,8 @@ func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID
 
 // recoverRunningBashApprovals handles approvals left in status='running' after
 // a daemon crash mid-execution: transitions them to 'interrupted' (never
-// re-executing!) and wakes the bot with a clear recovery notice.
+// re-executing!) and wakes the bot with a clear recovery notice. It also runs when a Pod
+// is unlocked again: commands that this process runs are left alone.
 func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
@@ -1049,8 +1071,12 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 		if perr != nil || e.isPodLocked(pod) {
 			continue
 		}
+		if e.isExecuting(ref.ID) {
+			continue
+		}
+		// Read after that: the command may have ended since refs was read.
 		apr, gerr := aprStore.GetBashApproval(ctx, ref.ID)
-		if gerr != nil {
+		if gerr != nil || apr.Status != model.BashApprovalStatusRunning {
 			continue
 		}
 		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID); err != nil {
