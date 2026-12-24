@@ -153,6 +153,7 @@ import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
+import { limitHint } from "/podlimits.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -19188,8 +19189,8 @@ function openPodModal(existing, opts = {}) {
   const initMem = isNew ? (me.default_pod_memory_mb > 0 ? String(me.default_pod_memory_mb) : "") : p.memory_limit_mb > 0 ? String(p.memory_limit_mb) : "";
   const cpuMaxAttr = me.max_pod_cpus > 0 ? `max="${me.max_pod_cpus}"` : "";
   const memMaxAttr = me.max_pod_memory_mb > 0 ? `max="${me.max_pod_memory_mb}"` : "";
-  const cpuHint = me.max_pod_cpus > 0 ? `0 or blank = max ${me.max_pod_cpus} cores (e.g. 0.5, 2)` : "0 or blank = unlimited (e.g. 0.5, 2, 4)";
-  const memHint = me.max_pod_memory_mb > 0 ? `0 or blank = max ${me.max_pod_memory_mb} MB (e.g. 2048 = 2 GiB)` : "0 or blank = unlimited (e.g. 2048 = 2 GiB, 4096 = 4 GiB)";
+  const cpuHint = me.max_pod_cpus > 0 ? `0 or blank = max ${me.max_pod_cpus} cores (e.g. 0.5, 2)` : "0 or blank = unlimited, up to what the owner's quota leaves (e.g. 0.5, 2, 4)";
+  const memHint = me.max_pod_memory_mb > 0 ? `0 or blank = max ${me.max_pod_memory_mb} MB (e.g. 2048 = 2 GiB)` : "0 or blank = unlimited, up to what the owner's quota leaves (e.g. 2048 = 2 GiB, 4096 = 4 GiB)";
   const defaultAutoLockHours = ((Number(me.default_auto_lock_seconds) || 43200) / 3600);
   const autoLockHoursVal = p.auto_lock_seconds > 0 ? Number((p.auto_lock_seconds / 3600).toFixed(2)) : defaultAutoLockHours;
   const lockedNow = isPodLocked(p);
@@ -19300,8 +19301,8 @@ function openPodModal(existing, opts = {}) {
           ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
         </div>
         <div class="field-row">
-          ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
-          ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
+          ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="No limit">`, esc(limitHint(cpuHint, p, "cpu")))}
+          ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="No limit">`, esc(limitHint(memHint, p, "memory")))}
         </div>
         ${renderPodExtraPackagesSection(p, { isNew })}
         ${renderPodFirewallSection(p, { isNew })}
