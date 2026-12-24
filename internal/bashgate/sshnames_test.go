@@ -39,7 +39,7 @@ var untoldSSHValues = []string{
 	// a variable, a wildcard or a token in an assignment
 	"LD_PRELOAD=$LIB ssh", "LD_LIBRARY_PATH=$D ssh", "PATH=$P ssh", "SSH_ASKPASS=$S ssh", `SSH_AUTH_SOCK="$S" ssh`, "LC_ALL=$LANG ssh -F cfg", "env LD_PRELOAD=$LIB ssh", "A=%h ssh", "A=a* ssh", "exec env A=1 B=\"$X\" ssh",
 	// its own $HOME and $PWD
-	"HOME=/workspace/x; ssh -F $HOME/cfg", "HOME=/workspace/x; ssh -F ~/cfg", "HOME=/x ssh -F $HOME/cfg", "export HOME=/x; ssh -i ~/k", "PWD=/x; ssh -F $PWD/cfg", "read HOME; ssh -F $HOME/cfg", `HOME=/x; ssh "$HOME"`, `HOME=/x sh -c 'ssh -F ~/cfg'`, `HOME="-F cfg"; ssh -p $HOME`,
+	"HOME=/workspace/x; ssh -F $HOME/cfg", "HOME=/workspace/x; ssh -F ~/cfg", "HOME=/x ssh -F $HOME/cfg", "export HOME=/x; ssh -i ~/k", "PWD=/x; ssh -F $PWD/cfg", `PWD=/x; ssh -F "$PWD/cfg"`, "read HOME; ssh -F $HOME/cfg", `HOME=/x; ssh "$HOME"`, `HOME=/x sh -c 'ssh -F ~/cfg'`, `HOME="-F cfg"; ssh -p $HOME`,
 }
 
 var toldSSHValues = []string{
@@ -265,7 +265,7 @@ func TestSSHVariables(t *testing.T) {
 	}
 	judge := func(cmd string, pod, bot map[string]string) Decision { return judgeAllowed(t, cmd, pod, bot) }
 	for _, v := range []string{"ssh -p $PORT", `ssh -p "$PORT"`, "ssh -p ${PORT:-22}", `ssh -o "Port=${PORT}"`, "PORT2=1 ssh -p \\\n$PORT", "sh -c 'ssh -p \"$PORT\"'", nested(`ssh -p "$PORT"`, 6), nested(`ssh -p "$PORT"`, 10), "ssh -p ${!X}", "ssh -p $((PORT))", "ssh -p $[PORT]", "ssh -p ${A:PORT:1}",
-		"ssh -p $(printenv PORT)", `eval 'ssh -p "$''PORT"'`, `sh -c "ssh -p '$'PORT"`, `bash -c $'ssh -p "\\x24PORT"'`, `ssh -o 'IdentityFile=${PORT}'`, "[[ PORT -eq 1 ]] && ssh", "A=$PORT ssh"} {
+		"ssh -p $(printenv PORT)", `eval 'ssh -p "$''PORT"'`, nested(`eval 'ssh -p "$''PORT"'`, 9), `sh -c "ssh -p '$'PORT"`, `bash -c $'ssh -p "\\x24PORT"'`, `ssh -o 'IdentityFile=${PORT}'`, "[[ PORT -eq 1 ]] && ssh", "A=$PORT ssh"} {
 		env := map[string]string{sshVariable: v}
 		for _, cmd := range steeringCommands {
 			for _, d := range []Decision{judge(cmd, env, nil), judge(cmd, nil, env)} {

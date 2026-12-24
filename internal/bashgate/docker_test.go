@@ -191,12 +191,12 @@ func TestDockerAliases(t *testing.T) {
 		`docker container "$X" a`: "docker rm *", `docker "$X" rm a`: "docker rmi *", "docker $X remove a": "docker container rm *", "docker image $X a": "docker rmi *", "/usr/bin/docker container remove a": "docker rm *",
 		"docker container rm -f a": "docker rm -f *", "docker ps -a": "docker container ls*", "docker 'container' rm a": "docker rm *",
 	} {
-		if d := g15decide(cmd, true, []model.BashApprovalRule{{Action: "ask", Pattern: rule}, {Action: "allow", Pattern: "*"}}); d.Action != ActionAsk {
-			t.Errorf("ask %q: %q runs", rule, cmd)
+		if d := g15decide(cmd, true, []model.BashApprovalRule{{Action: "ask", Pattern: rule}, {Action: "allow", Pattern: "*"}}); d.Action != ActionAsk || !strings.Contains(d.Reason, rule) {
+			t.Errorf("ask %q: %q: %s %s", rule, cmd, d.Action, d.Reason)
 		}
 	}
 	// Another command is no alias, and a name of a container is not read as one.
-	for cmd, rule := range map[string]string{"docker volume ls": "docker ps*", "docker container ls": "docker images*", "docker inspect rm": "docker rm*", "docker ps": "docker rm *", "docker logs ps": "docker container ls*"} {
+	for cmd, rule := range map[string]string{"docker volume ls": "docker ps*", "docker container ls": "docker images*", "docker inspect rm": "docker rm*", "docker ps": "docker rm *", "docker logs ps": "docker container ls*", "docker logs a ps": "docker logs a container ls*"} {
 		with, without := g15decide(cmd, true, []model.BashApprovalRule{{Action: "ask", Pattern: rule}}), g15decide(cmd, true, nil)
 		if with.Action != without.Action {
 			t.Errorf("ask %q: %q asks: %s", rule, cmd, with.Reason)
