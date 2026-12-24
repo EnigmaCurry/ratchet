@@ -252,8 +252,8 @@ func isToolControlPath(p string) bool {
 			if last {
 				return true
 			}
-			if controlConfigNames[comps[i+1]] {
-				return true
+			if next := comps[i+1]; controlConfigNames[next] || strings.ContainsAny(next, "*?[") {
+				return true // a wildcard there can find any of them
 			}
 			for _, pre := range controlConfigPrefixes {
 				if strings.HasPrefix(comps[i+1], pre) {
@@ -268,7 +268,7 @@ func isToolControlPath(p string) bool {
 			return true
 		case c == "hooks" && !last && gitHookNames[comps[i+1]]:
 			return true
-		case strings.HasPrefix(c, ".") && strings.ContainsAny(c, "*?["):
+		case strings.HasPrefix(strings.TrimLeft(c, "*"), ".") && strings.ContainsAny(c, "*?["):
 			for name := range controlNames {
 				if MatchGlob(c, name) {
 					return true
@@ -374,6 +374,19 @@ func atomText(parts []TmplAtom) string {
 	return b.String()
 }
 
+// withStars is the text of a word with a wildcard * for every part that is not fixed.
+func withStars(w parsedWord) string {
+	var b strings.Builder
+	for _, a := range w.parts {
+		if a.Kind == TmplLit {
+			b.WriteRune(a.Ch)
+		} else {
+			b.WriteByte('*')
+		}
+	}
+	return b.String()
+}
+
 func fixedText(parts []TmplAtom) bool {
 	for _, a := range parts {
 		if a.Kind != TmplLit {
@@ -401,8 +414,10 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	}
 	if !ok || strings.HasPrefix(target, "-") {
 		for _, w := range words[1:] {
-			if p.decidesProgramsText(w.text) {
-				p.dirs.add(path.Clean(unknownStart + w.text))
+			for _, text := range []string{w.text, withStars(w)} {
+				if p.decidesProgramsText(text) {
+					p.dirs.add(path.Clean(unknownStart + text))
+				}
 			}
 		}
 		p.dirs.unknown = true
@@ -460,7 +475,9 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 				p.failOpaque(controlWriteReason(file))
 				return
 			}
-			wait(nextToTabled, cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out"))
+			reason := cardtext.New("writes to %s in a folder that is only known when it runs, next to %s, which reads settings from files; write the path out")
+			wait(nextToTabled, reason)
+			wait(nextToReader, reason)
 		}
 	}
 	check()
@@ -480,6 +497,7 @@ const (
 	nextToTabled neighbour = iota // a program with an option table
 	nextToGit
 	nextToChmod
+	nextToReader // a program of settingsReaders
 	neighbours
 )
 
@@ -758,6 +776,8 @@ func (p *astExtractor) noteProgram(prog string, words []parsedWord) {
 	}
 	if hasOptionTable(prog) {
 		see(nextToTabled)
+	} else if isSettingsReader(prog) {
+		see(nextToReader)
 	}
 	switch prog {
 	case "git":
@@ -802,6 +822,14 @@ func (p *astExtractor) settlePending() {
 			return
 		}
 	}
+}
+
+// settingsReaders have no option table, but load files of controlNames and
+// controlConfigNames as a side effect.
+const settingsReaders = "mise npm pnpm yarn composer eslint webpack webpack-cli pip uv poetry pdm bundle go cargo rustc rustup direnv gh docker podman sqlite3"
+
+func isSettingsReader(prog string) bool {
+	return hasField(settingsReaders, prog) || hasField(lessPrograms, prog)
 }
 
 func hasOptionTable(prog string) bool {

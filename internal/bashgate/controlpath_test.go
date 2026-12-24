@@ -142,3 +142,39 @@ func TestOrdinaryWritesStillRun(t *testing.T) {
 		}
 	}
 }
+
+// TestWritingNextToWhatReadsAFolder: the folder is only known when the script runs, and
+// a program that loads its settings by name runs in the same script.
+func TestWritingNextToWhatReadsAFolder(t *testing.T) {
+	readers := []string{"mise ls", "npm ls", "pnpm ls", "yarn list", "composer install", "eslint a.js", "webpack", "webpack-cli", "pip list", "pip3 list", "pip3.13 list", "uv pip list", "poetry install", "pdm list", "bundle list", "go list", "cargo test",
+		"rustc a.rs", "rustup show", "direnv status", "gh pr list", "docker ps", "podman ps", "sqlite3 a.db", "less a", "git status", "curl -s https://h/x"}
+	for _, reader := range readers {
+		for _, form := range []string{`cd "$X"; echo x > a; %`, `cd "$(cat f)" && echo x > a && %`, "cd ~/d*r; echo x > a; %", `cd "$X"; %; echo x >> ./a`, `cd "$X"; { echo x; } > a; ( % )`, "for i in 1 2; do cd s; %; echo x > a; done"} {
+			if cmd := strings.Replace(form, "%", reader, 1); presetAction(cmd, "").Action != ActionAsk {
+				t.Errorf("runs: %s", cmd)
+			}
+		}
+		for _, form := range []string{"cd s; echo x > a; %", `cd "$X"; echo x > /tmp/a; %`, `cd "$X"; echo x > ~/a; %`, `cd "$X"; %`} {
+			cmd := strings.Replace(form, "%", reader, 1)
+			if d := presetAction(cmd, ""); d.Action != ActionAllow {
+				t.Errorf("asks: %s: %s", cmd, d.Reason)
+			}
+		}
+	}
+	if n := len(strings.Fields(settingsReaders)); n > len(readers) {
+		t.Errorf("%d readers, only %d tried", n, len(readers))
+	}
+	for cmd, want := range map[string]Action{
+		// A folder known in part is enough without another program.
+		"cd ~/.config/m[i]se; echo x > config.toml": ActionAsk, "cd ~/.config/?ise; echo x > config.toml": ActionAsk, "cd ~/.config/*; echo x > a": ActionAsk, "cd ~/.config/pnp[m]; echo x > rc": ActionAsk, "cd ~/.config/g[h]; echo x > config.yml": ActionAsk,
+		"cd {a,b}/.git; echo x > config": ActionAsk, `cd ~/.config/"m${U}ise"; echo x > config.toml`: ActionAsk, "cd ~/.config/${U}git; echo x > ignore": ActionAsk, "cd ~/.config/$(echo mise); echo x > a": ActionAsk, "cd ~/.config && cd \"$X\" && echo x > a; mise ls": ActionAsk,
+		"cd .mi${U}se/tasks; echo x > x": ActionAsk, "cd ${U}.mise; echo x > config.toml": ActionAsk, "cd $D/.conf${U}ig/go; echo x > env": ActionAsk, "cd ~/.co${U}nfig/yarn; echo x > x": ActionAsk, "cd $PWD/${U}.webpack; echo x > a": ActionAsk,
+		// Stated limits: nothing in the script says what the folder is.
+		`cd "$X"; echo x > config.toml`: ActionAllow, `cd "$(echo ~/.config/mise)"; echo x > config.toml`: ActionAllow, `cd "$X"; echo x > a; make`: ActionAllow,
+		"cd ~/.config/myapp; echo x > a": ActionAllow, "cd src/*; echo x > a": ActionAllow, "cd $REPO; echo x > a; ls": ActionAllow, "cd ./$D/web; echo x > a": ActionAllow, "cd web*; echo x > a": ActionAllow, "for d in a b; do cd $d; npm test; done": ActionAllow,
+	} {
+		if d := presetAction(cmd, ""); d.Action != want {
+			t.Errorf("%s, want %s: %s: %s", d.Action, want, cmd, d.Reason)
+		}
+	}
+}

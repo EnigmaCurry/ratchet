@@ -96,6 +96,7 @@ func isListed(prog string) bool {
 	_, alias := programAliases[prog]
 	_, rm := likeRm[prog]
 	return alias || rm || hasField("rm chmod chown chgrp touch mkdir rmdir kill pkill", prog) || // for the owner's rules
+		isSettingsReader(prog) ||
 		programClassOf(prog) != classPlain
 }
 
