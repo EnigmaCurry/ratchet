@@ -653,9 +653,14 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 	}
 	ps.containerID = insp.ID
 
+	// A reset ends what runs in the Pod, so it takes an answer that says it is needed: one
+	// that did not come is an error.
 	netName := PodNetworkName(pod)
+	netInsp, nerr := m.docker.InspectNetwork(ctx, netName)
+	if nerr != nil && !errors.Is(nerr, ErrNotFound) {
+		return false, false, fmt.Errorf("inspect network: %w", nerr)
+	}
 	if policy.Mode == model.EgressModeOffline {
-		netInsp, nerr := m.docker.InspectNetwork(ctx, netName)
 		if onNetwork(insp, netName) && nerr == nil && netInsp.Internal {
 			m.removePodFirewallLocked(ctx, ps, pod)
 			return true, false, nil
@@ -665,11 +670,14 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 
 	// Target mode is standard or strict: verify network is external and
 	// ratchet-pod shares a running ratchet-fw sidecar network namespace.
-	if netInsp, nerr := m.docker.InspectNetwork(ctx, netName); nerr == nil && netInsp.Internal {
+	if nerr == nil && netInsp.Internal {
 		return false, true, nil
 	}
 	fwName := PodFirewallContainerName(pod)
 	fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
+	if fwErr != nil && !errors.Is(fwErr, ErrNotFound) {
+		return false, false, fmt.Errorf("inspect firewall container: %w", fwErr)
+	}
 	if fwErr == nil {
 		// Never exec as root into another instance's sidecar (backlog #135).
 		if ferr := m.foreignResource(kindFirewall, fwName, fwInsp.Config.Labels); ferr != nil {

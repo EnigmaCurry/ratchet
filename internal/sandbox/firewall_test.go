@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/netip"
 	"reflect"
 	"regexp"
@@ -1395,5 +1396,63 @@ func TestUnreadFirewallIsTheStricter(t *testing.T) {
 	pod.EgressPolicy = policy(model.EgressModeStrict)
 	if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; len(got.AllowRules) != 1 {
 		t.Errorf("the same mode: %+v, want the one read last", got)
+	}
+}
+
+// TestUnansweredLookResetsNothing: a look at the Pod's network or sidecar that the engine does
+// not answer is an error. Only an answer that says so lets a policy want a reset, which ends
+// what runs in the Pod.
+func TestUnansweredLookResetsNothing(t *testing.T) {
+	ctx := context.Background()
+	defer func(d time.Duration) { firewallReapplyTimeout = d }(firewallReapplyTimeout)
+	standard, offline := &model.PodEgressPolicy{Mode: model.EgressModeStandard}, &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	for _, tc := range []struct {
+		policy *model.PodEgressPolicy
+		look   func(pod model.Pod) string
+	}{
+		{standard, PodFirewallContainerName},
+		{standard, PodNetworkName},
+		{offline, PodNetworkName},
+	} {
+		c := newFirewallCase(t, tc.policy)
+		look, hung := tc.look(c.stored), make(chan struct{})
+		answer := func(status int) {
+			c.f.mu.Lock()
+			defer c.f.mu.Unlock()
+			c.f.requestHook = func(method, path string) int {
+				if method != http.MethodGet || !strings.Contains(path, "/"+look) {
+					return 0
+				}
+				if status == 0 {
+					<-hung
+				}
+				return status
+			}
+		}
+		check := func(what string, reset bool, err error, want bool) {
+			t.Helper()
+			if reset != want || (err == nil) != want {
+				t.Errorf("%s, %s %s: reset %v, %v", tc.policy.Mode, look, what, reset, err)
+			}
+			if id, has, _ := c.has(tc.policy); id == "" || !has {
+				t.Errorf("%s, %s %s: container %q has the policy: %v", tc.policy.Mode, look, what, id, has)
+			}
+		}
+		answer(500)
+		reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+		check("fails", reset, err, false)
+		_, reset, err = c.m.ApplyPodFirewall(ctx, c.stored)
+		check("fails", reset, err, false)
+		if look == PodFirewallContainerName(c.stored) || tc.policy == offline {
+			answer(404)
+			reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+			check("is gone", reset, err, true)
+		}
+		firewallReapplyTimeout = 20 * time.Millisecond
+		answer(0)
+		reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+		check("hangs", reset, err, false)
+		close(hung)
+		firewallReapplyTimeout = 30 * time.Second
 	}
 }
