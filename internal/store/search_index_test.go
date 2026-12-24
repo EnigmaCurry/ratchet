@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,27 +41,35 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
+	// Not the 5 s of Open: what a loaded machine's disk takes is not the point here.
+	if _, err := server.db.Exec(`PRAGMA busy_timeout = 60000`); err != nil {
+		t.Fatal(err)
+	}
 	pod := mustCreatePod(t, server, "p")
 	bot := mustCreateBot(t, server, pod.ID, "b")
-	stop, done := make(chan struct{}), make(chan int)
+	stop, done := make(chan struct{}), make(chan struct{})
+	var written atomic.Int64
 	go func() {
-		n := 0
-		defer func() { done <- n }()
+		defer close(done)
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
+			// It writes half of the time. SQLite does not queue those that wait for the
+			// write lock, and beside one that never pauses they can wait in vain.
+			at := time.Now()
 			if _, err := server.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", Content: "zebra"}); err != nil {
 				t.Errorf("the server's write failed: %v", err)
 				return
 			}
-			n++
+			time.Sleep(time.Since(at))
+			written.Add(1)
 		}
 	}()
 	version := schemaVersion(t, server)
-	for i := range 40 {
+	for i := 0; i < 40 || written.Load() < 40 && !t.Failed(); i++ {
 		st, err := Open(path)
 		if err != nil {
 			t.Errorf("open %d: %v", i, err)
@@ -68,7 +77,7 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 		}
 		// The trigger of another version, replaced beside the writer by the next Open.
 		if i%4 == 0 {
-			if _, err := st.db.Exec(`BEGIN IMMEDIATE; DROP TRIGGER messages_ai; ` + strings.Replace(searchTriggers[0].sql, "\tVALUES", "\t/* old */ VALUES", 1) + `; COMMIT`); err != nil {
+			if _, err := st.db.Exec(`PRAGMA busy_timeout = 60000; BEGIN IMMEDIATE; DROP TRIGGER messages_ai; ` + strings.Replace(searchTriggers[0].sql, "\tVALUES", "\t/* old */ VALUES", 1) + `; COMMIT`); err != nil {
 				t.Errorf("old trigger: %v", err)
 			}
 		}
@@ -76,14 +85,32 @@ func TestOpenBesideWriterLosesNoSearchEntries(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	close(stop)
-	n := <-done
-	if n < 40 {
-		t.Fatalf("%d messages beside 40 opens: that tests nothing", n)
-	}
+	<-done
 	if schemaVersion(t, server) == version {
 		t.Error("no trigger was replaced")
 	}
-	noIndexGaps(t, server, n) // before any repair by another Open
+	noIndexGaps(t, server, int(written.Load())) // before any repair by another Open
+}
+
+// Open replaces the triggers all at once: if one cannot be made, the old ones are still
+// there, as they are for whoever writes in the meantime.
+func TestSearchTriggersReplacedInOneTransaction(t *testing.T) {
+	s := newTestStore(t)
+	version := schemaVersion(t, s)
+	old := searchTriggers
+	defer func() { searchTriggers = old }()
+	searchTriggers = slices.Clone(old)
+	searchTriggers[len(old)-1].sql = `CREATE TRIGGER of nonsense`
+	if err := s.syncSearchTriggers(context.Background()); err == nil {
+		t.Fatal("a trigger that cannot be made was made")
+	}
+	searchTriggers = old
+	if ok, err := searchTriggersInSync(context.Background(), s.db); !ok || err != nil {
+		t.Errorf("the old triggers are gone (%v)", err)
+	}
+	if v := schemaVersion(t, s); v != version {
+		t.Errorf("schema version %d, was %d", v, version)
+	}
 }
 
 // Open leaves triggers alone that are right already, and replaces others.
