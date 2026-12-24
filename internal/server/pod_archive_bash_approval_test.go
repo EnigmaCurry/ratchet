@@ -344,6 +344,10 @@ func TestImportOverAnUnreadPolicy(t *testing.T) {
 	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
 		t.Errorf("err = %v", err)
 	}
+	// Nor does the end of one say that the Pod is in mode "off".
+	if w := im.afterExtract(ctx, pod); len(w) != 0 {
+		t.Errorf("warnings %q", w)
+	}
 	if got, _ := st.GetPod(ctx, pod.ID); got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
 		t.Errorf("policy %+v", got.BashApprovalPolicy)
 	}

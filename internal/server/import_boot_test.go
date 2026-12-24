@@ -134,7 +134,8 @@ func TestImportHoldsStartupFiles(t *testing.T) {
 		{"never set", "", `{"pod":{}}`, files, "", false, ""},
 		{"unknown", "", "", files, "all", true, "it has no Pod settings"},
 		{"unknown, only services", "", "", map[string]string{"etc/services.toml": importedServices}, "all", true, "it has no Pod settings"},
-		{"unknown, over a stored off", "off", "", files, "off", false, ""},
+		{"unknown, over a stored off", "off", "", files, "off", false, `is not known (it has no Pod settings), but the Pod is in mode "off" and keeps it: the startup files`},
+		{"unknown, over stored rules", "rules", "", files, "rules", false, `is not known (it has no Pod settings), but the Pod is in mode "rules" and keeps it: the startup files`},
 		{"unknown, nothing to run", "", "", map[string]string{"a.txt": "a"}, "", false, ""},
 	} {
 		t.Run(c.what, func(t *testing.T) {

@@ -555,14 +555,19 @@ func (im *podArchiveImport) afterExtract(ctx context.Context, pod model.Pod) (wa
 		return nil
 	}
 	if !gatesBoot(now.BashApprovalPolicy) {
-		if im.manifest == nil || !gatesBoot(im.manifest.Pod.BashApprovalPolicy) || now.BashApprovalPolicyUnread {
+		if now.BashApprovalPolicyUnread || (im.manifest != nil && !gatesBoot(im.manifest.Pod.BashApprovalPolicy)) {
 			return nil
+		}
+		// An unknown mode counts as "all" here too.
+		made := "This backup was made in approval mode \"all\""
+		if im.manifest == nil {
+			made = fmt.Sprintf("The approval mode of this backup is not known (%s)", im.problem)
 		}
 		mode := model.BashApprovalModeOff
 		if p := now.BashApprovalPolicy; p != nil {
 			mode = p.EffectiveMode()
 		}
-		return []string{fmt.Sprintf("This backup was made in approval mode \"all\", but the Pod is in mode %q and keeps it: the startup files of the backup (etc/bootstrap.sh, and the services in etc/services.toml) run without your approval. You can change the mode in the Pod's settings.", mode)}
+		return []string{fmt.Sprintf("%s, but the Pod is in mode %q and keeps it: the startup files of the backup (etc/bootstrap.sh, and the services in etc/services.toml) run without your approval. You can change the mode in the Pod's settings.", made, mode)}
 	}
 	// Said also when the Pod had the mode already: that can be from an earlier
 	// import that was cut off.
