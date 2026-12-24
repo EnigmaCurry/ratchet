@@ -714,6 +714,7 @@ type capChange int
 const (
 	capSet    capChange = iota // to a limit that takes nothing more of the quota
 	capRaise                   // to a higher limit
+	capFirst                   // to a limit, from no cap at all, which counts as all of a quota
 	capRemain                  // the limit was cleared: to what the quota leaves
 	capKeep                    // there was no limit before either: the cap does not change
 )
@@ -724,6 +725,8 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 	switch {
 	case want > 0 && cur > 0 && want > cur:
 		return capRaise
+	case want > 0 && cur <= 0:
+		return capFirst
 	case want > 0:
 		return capSet
 	case wasOpen:
@@ -735,7 +738,9 @@ func capChangeOf[T int64 | float64](cur, want T, wasOpen bool) capChange {
 // reserveLimits is reservePodQuota for a Pod that runs with the caps cur and is to get its
 // own limits. It returns the caps for the container. Only what takes more is checked, so
 // lowering one is never refused, not even to a value that is still over a quota that became
-// smaller. A limit that is cleared becomes, if there is a quota, a cap of cur and what is
+// smaller. The first one of a container without a cap is refused only if it is above the
+// whole quota: two such containers would else keep each other from getting one. A limit that
+// is cleared becomes, if there is a quota, a cap of cur and what is
 // left; one that was not there before leaves the cap as it is, so it does not grow by
 // itself. Neither is above the operator's maximum. The place taken is the larger of old and new until the caller records what the
 // container then has. before is the Pod as it was counted, for a change that is not made.
@@ -767,7 +772,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 			}
 			cpus, mem, _ = changes() // the count can have found the Pod
 			engineCPUs = m.engineCPUs(ctx)
-		} else if cpus == capKeep || mem == capKeep {
+		} else if cpus != capSet || mem != capSet {
 			if q, err = m.effectiveUserQuota(ctx, owner); err != nil {
 				return podCaps{}, pod, err
 			}
@@ -781,6 +786,8 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	switch {
 	case cpus == capRaise:
 		err = q.checkCPUs(used, want.cpus)
+	case cpus == capFirst:
+		err = q.checkCPUs(quotaUse{owner: owner}, want.cpus)
 	case q.MaxTotalCPUs > 0 && cpus == capRemain:
 		left, _ := q.remainingCPUs(used, engineCPUs)
 		caps.cpus = max(cur.cpus, left)
@@ -791,6 +798,8 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	case err != nil:
 	case mem == capRaise:
 		err = q.checkMemory(used, want.memoryMB)
+	case mem == capFirst:
+		err = q.checkMemory(quotaUse{owner: owner}, want.memoryMB)
 	case q.MaxTotalMemoryMB > 0 && mem == capRemain:
 		left, _ := q.remainingMemoryMB(used)
 		caps.memoryMB = max(cur.memoryMB, left)
@@ -802,7 +811,7 @@ func (m *SandboxManager) reserveLimits(ctx context.Context, pod model.Pod, cur p
 	if err != nil {
 		var full *model.UserQuotaError
 		if errors.As(err, &full) {
-			full.Reason += "; this Pod is running, so its limits were not raised"
+			full.Reason += "; this Pod is running, so its limits were not changed"
 		}
 		return podCaps{}, pod, err
 	}

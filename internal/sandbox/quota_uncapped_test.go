@@ -253,6 +253,12 @@ func TestCapsAfterARestart(t *testing.T) {
 			t.Errorf("a limit where there was none: %v", err)
 		}
 		b.has("the first", next, 1, 512)
+		for _, l := range []podCaps{{2.00001, 0}, {0, 1025}, {1, 1025}} {
+			if stored, err := b.change(two, l.cpus, l.memoryMB); !errors.Is(err, model.ErrUserQuotaExceeded) || stored {
+				t.Errorf("%v, more than the whole quota: %v, stored %v", l, err, stored)
+			}
+			b.has("refused", two, 0, 0)
+		}
 		if _, err := b.change(two, 1, 0); err != nil {
 			t.Error(err)
 		}

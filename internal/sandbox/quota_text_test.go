@@ -28,9 +28,9 @@ func TestQuotaRefusalSaysWhatToDo(t *testing.T) {
 		{name: "memory limit too high", other: podCaps{1, 0}, pod: podCaps{1, 256},
 			want: "aggregate memory quota exceeded (1024 + 256 > 1024 MiB): stop {pod} or give it a limit"},
 		{name: "raised", other: podCaps{1, 256}, pod: podCaps{1.5, 256}, raise: true,
-			want: "aggregate CPU quota exceeded (1.00 + 1.50 > 2.00 cores); this Pod is running, so its limits were not raised: stop {pod} or give it a lower limit"},
+			want: "aggregate CPU quota exceeded (1.00 + 1.50 > 2.00 cores); this Pod is running, so its limits were not changed: stop {pod} or give it a lower limit"},
 		{name: "raised beside one without a cap", quota: UserQuota{}, other: podCaps{0, 256}, pod: podCaps{1.5, 256}, raise: true,
-			want: "{pod} runs without a CPU limit, so it counts as all of the aggregate CPU quota; this Pod is running, so its limits were not raised: restart it, or set a limit for it, first"},
+			want: "{pod} runs without a CPU limit, so it counts as all of the aggregate CPU quota; this Pod is running, so its limits were not changed: restart it, or set a limit for it, first"},
 		{name: "alone", other: podCaps{-1, 0}, pod: podCaps{3, 256},
 			want: "aggregate CPU quota exceeded (0.00 + 3.00 > 2.00 cores): set a lower limit"},
 	} {

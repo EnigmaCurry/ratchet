@@ -94,7 +94,7 @@ func TestLimitsOfARunningPodKeepToTheQuota(t *testing.T) {
 		stored, err := b.change(b.a, l.cpus, l.memMB)
 		if !errors.Is(err, model.ErrUserQuotaExceeded) || stored {
 			t.Errorf("%v: %v, stored %v; want ErrUserQuotaExceeded", l, err, stored)
-		} else if !strings.Contains(err.Error(), "limits were not raised") {
+		} else if !strings.Contains(err.Error(), "limits were not changed") {
 			t.Errorf("%v: the error does not say what became of the limits: %v", l, err)
 		}
 		b.has("after a refusal", b.a, 1, 512)
