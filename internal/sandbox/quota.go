@@ -45,10 +45,12 @@ type runningPodUsage struct {
 	unsettled bool
 	// late are the changes of the container's caps that were given up.
 	late []lateUpdate
-	// back are the caps that the container gets back if one of those, or the one that left
-	// it unsettled, is carried out after all: the stored limits and, where the Pod has none,
-	// what the container had. They matter only as long as there is something to settle.
-	back *podCaps
+	// had are the caps that the container had before one of those, or before the change that
+	// left it unsettled: it can still get, or has got, others (putBackLocked).
+	had *podCaps
+	// waits is set while the container is still to get caps back, at a later occasion, and
+	// warned once the log says so.
+	waits, warned bool
 }
 
 // lateUpdate is a change of a container's caps that was given up although the engine can
@@ -118,26 +120,19 @@ func (m *SandboxManager) endLateUpdates() {
 	}
 }
 
-// setBackLocked notes what the container of pod, whose limits are those stored, gets back
-// if a change that is still open is carried out. had are the caps it had before. Caller must
-// hold m.runningMu.
-func (m *SandboxManager) setBackLocked(pod model.Pod, had podCaps) {
-	u, ok := m.runningPods[podKey(pod)]
-	if !ok || (!u.unsettled && len(u.late) == 0) {
-		return
+// setHadLocked notes the caps that the Pod's container had before a change that is still
+// open. An earlier one counts: had can be what that made of the container. Caller must hold
+// m.runningMu.
+func (m *SandboxManager) setHadLocked(key string, had podCaps) {
+	if u, ok := m.runningPods[key]; ok && u.had == nil && (u.unsettled || len(u.late) > 0) {
+		u.had = &had
+		m.runningPods[key] = u
 	}
-	if u.back != nil {
-		had = *u.back // had can be of the open change
-	}
-	back := m.limits(pod)
-	if back.cpus <= 0 {
-		back.cpus = had.cpus
-	}
-	if back.memoryMB <= 0 {
-		back.memoryMB = had.memoryMB
-	}
-	u.back = &back
-	m.runningPods[podKey(pod)] = u
+}
+
+// openUpdates are those of late that the engine can still carry out.
+func openUpdates(late []lateUpdate) []lateUpdate {
+	return slices.DeleteFunc(slices.Clone(late), func(l lateUpdate) bool { return l.over() })
 }
 
 // settleCapsLocked enters the Pod with the caps that its container has, if a change of them
@@ -149,72 +144,155 @@ func (m *SandboxManager) settleCapsLocked(ctx context.Context, ps *podState, pod
 	u := m.runningPods[key]
 	m.runningMu.Unlock()
 	// First which are over, then the inspection: it shows what those did.
-	pending := slices.DeleteFunc(slices.Clone(u.late), func(l lateUpdate) bool { return l.over() })
-	if u.containerID == "" || (!u.unsettled && len(pending) == len(u.late)) {
+	pending := openUpdates(u.late)
+	if u.containerID == "" || (!u.unsettled && !u.waits && len(pending) == len(u.late)) {
 		return
 	}
 	insp, err := m.docker.InspectContainer(ctx, u.containerID)
 	if err != nil || !insp.State.Running {
 		return // the start, the reaper or the quota check sees to one that is gone
 	}
-	if len(pending) == 0 && u.back != nil && m.putBackLocked(ctx, ps, pod, insp, *u.back) {
+	if len(pending) == 0 && u.had != nil && m.putBackLocked(ctx, ps, pod, insp, *u.had) {
 		return
 	}
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
 	if now, ok := m.runningPods[key]; ok && now.seq == u.seq {
 		now.podCaps, now.unsettled, now.late = containerCaps(insp), false, pending
+		if len(pending) == 0 {
+			now.waits, now.warned = false, false
+		}
 		m.runningPods[key] = now
 	}
 }
 
-// putBackLocked gives the container of insp the caps back, if it has others, as a change of
-// the Pod's limits to them would. It reports false if the container is to be entered with
-// what it has: it has them already, or cannot have them, for it is over the quota meanwhile
-// or the engine refuses. If the outcome is open it is tried again at the next occasion.
-// Until it is done the Pod counts with the larger. Caller must hold ps.mu.
-func (m *SandboxManager) putBackLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect, back podCaps) bool {
-	had, want := containerCaps(insp), pod
-	want.CPULimit, want.MemoryLimitMB = back.cpus, back.memoryMB
-	if m.limits(want) == had {
-		return false
+// putBackLocked is for a container that has got other caps than it had, by a change that was
+// given up and not stored. Where they differ from had, it gets the limit that is stored now
+// or, if the Pod has none, what it had, as by a change of the Pod's limits. A cap that is to
+// go altogether needs a new container: an idle one is removed for that, a busy one keeps it
+// until it is idle. It reports false if there is nothing to do. If the outcome is open, or
+// something else is in the way for now, it is tried again at the next occasion; not if the
+// container cannot have the caps, for it is over the quota meanwhile or the engine refuses.
+// Caller must hold ps.mu.
+func (m *SandboxManager) putBackLocked(ctx context.Context, ps *podState, pod model.Pod, insp *ContainerInspect, had podCaps) bool {
+	has := containerCaps(insp)
+	if has == had {
+		return false // the engine did not make the change, whatever is stored
 	}
 	ctx, cancel := context.WithTimeout(ctx, reapProbeTimeout)
 	defer cancel()
-	failed := func(err error) {
+	entry := func(change func(u *runningPodUsage)) {
+		m.runningMu.Lock()
+		defer m.runningMu.Unlock()
+		if u, ok := m.runningPods[podKey(pod)]; ok {
+			change(&u)
+			m.runningPods[podKey(pod)] = u
+		}
+	}
+	warn := func(err error) {
 		log.Printf("ratchet [WARN] Pod %q: put its limits back after a change that the engine carried out too late: %v", podKey(pod), err)
 	}
-	caps, _, err := m.reserveLimits(ctx, want, had)
+	later := func(err error) bool {
+		entry(func(u *runningPodUsage) {
+			if !u.warned {
+				warn(err)
+			}
+			u.pod, u.had, u.waits, u.warned = pod, &had, true, true
+		})
+		return true
+	}
+
+	stored, known, err := m.storedLimits(ctx, pod)
 	if err != nil {
-		failed(err)
-		var tooMany *hostCPUsError
-		return !errors.Is(err, model.ErrUserQuotaExceeded) && !errors.As(err, &tooMany)
+		return later(err)
 	}
-	has, runs, err := m.updateCapsLocked(ctx, ps, pod, insp, caps)
-	if err == nil && !runs {
-		return true // it starts with the right ones
+	if known {
+		pod.CPULimit, pod.MemoryLimitMB = stored.CPULimit, stored.MemoryLimitMB
 	}
-	if err != nil {
-		failed(err)
-		m.recountLocked(ctx, pod, insp, err)
-	} else {
-		m.recordRunningPod(pod, insp.ID, has)
+	target := had
+	if limits := m.limits(pod); known {
+		target = podCaps{cpus: putBackTo(has.cpus, had.cpus, limits.cpus), memoryMB: putBackTo(has.memoryMB, had.memoryMB, limits.memoryMB)}
 	}
-	m.runningMu.Lock()
-	if u, ok := m.runningPods[podKey(pod)]; ok {
-		switch {
-		case errors.Is(err, errUpdateOpen):
-			u.unsettled, u.back = true, &back
-		case u.unsettled:
-			u.back = &back
-		default:
-			u.late = nil
+	uncapCPUs, uncapMemory := target.cpus <= 0 && has.cpus > 0, target.memoryMB <= 0 && has.memoryMB > 0
+	uncap := uncapCPUs || uncapMemory
+	if uncap && m.idleLocked(ctx, ps, insp.ID) {
+		if err := m.removeIdleLocked(ctx, ps, pod, insp.ID); err != nil {
+			return later(err)
 		}
-		m.runningPods[podKey(pod)] = u
+		return true
 	}
-	m.runningMu.Unlock()
+	if uncapCPUs {
+		target.cpus = has.cpus
+	}
+	if uncapMemory {
+		target.memoryMB = has.memoryMB
+	}
+	// settled enters the container as it is now: only a cap that is to go is left to do.
+	settled := func(has podCaps) bool {
+		entry(func(u *runningPodUsage) {
+			rest := has
+			if uncapCPUs {
+				rest.cpus = 0
+			}
+			if uncapMemory {
+				rest.memoryMB = 0
+			}
+			u.pod, u.podCaps, u.unsettled, u.late, u.had, u.waits = pod, has, false, openUpdates(u.late), &rest, uncap
+			if uncap && !u.warned {
+				warn(errors.New("it had none, which only a new container can have, so it keeps the late ones until it is idle"))
+			}
+			u.warned = uncap
+		})
+		return true
+	}
+	if target == has {
+		return settled(has)
+	}
+
+	want := pod
+	want.CPULimit, want.MemoryLimitMB = target.cpus, target.memoryMB
+	caps, _, err := m.reserveLimits(ctx, want, has)
+	if err != nil {
+		var tooMany *hostCPUsError
+		if !errors.Is(err, model.ErrUserQuotaExceeded) && !errors.As(err, &tooMany) {
+			return later(err)
+		}
+		warn(err)
+		return settled(has)
+	}
+	now, runs, err := m.updateCapsLocked(ctx, ps, pod, insp, caps)
+	switch {
+	case err == nil && !runs:
+		return true // it starts with the right ones
+	case errors.Is(err, errUpdateOpen):
+		return later(err)
+	case err != nil:
+		warn(err)
+		m.recountLocked(ctx, pod, insp, err)
+		open := false
+		entry(func(u *runningPodUsage) {
+			now = u.podCaps
+			if open = u.unsettled; open {
+				u.had = &had
+			}
+		})
+		if !open {
+			settled(now)
+		}
+	default:
+		settled(now)
+	}
 	m.fireVMStatus(m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true))
 	return true
+}
+
+// putBackTo is the cap that a container gets back which has has and had had, if limit is
+// stored. 0 is none.
+func putBackTo[T int64 | float64](has, had, limit T) T {
+	if has == had || limit <= 0 {
+		return had
+	}
+	return limit
 }
 
 // podCaps is the CPUs, in whole steps (cpuSteps), and the memory that a container may
@@ -477,6 +555,32 @@ func (m *SandboxManager) SetPodLister(fn func(ctx context.Context) ([]model.Pod,
 	m.counting = make(chan struct{}, 1)
 }
 
+// SetPodLookup registers a callback that returns a Pod as it is stored. What a caller of
+// the manager knows of a Pod can be older: a turn has it from its start.
+func (m *SandboxManager) SetPodLookup(fn func(ctx context.Context, podID string) (model.Pod, error)) {
+	m.quotaMu.Lock()
+	defer m.quotaMu.Unlock()
+	m.podLookup = fn
+}
+
+// storedLimits returns pod with the limits that are stored for it. ok is false if there is
+// no SetPodLookup. New limits are stored under ps.mu (ChangePodLimits), so for its holder
+// they stay the same.
+func (m *SandboxManager) storedLimits(ctx context.Context, pod model.Pod) (_ model.Pod, ok bool, err error) {
+	m.quotaMu.RLock()
+	fn := m.podLookup
+	m.quotaMu.RUnlock()
+	if fn == nil {
+		return pod, false, nil
+	}
+	stored, err := fn(ctx, pod.ID)
+	if err != nil {
+		return pod, false, fmt.Errorf("read the Pod's stored limits: %w", err)
+	}
+	pod.CPULimit, pod.MemoryLimitMB = stored.CPULimit, stored.MemoryLimitMB
+	return pod, true, nil
+}
+
 // countTimeout bounds one attempt of CountRunningPods.
 const countTimeout = 30 * time.Second
 
@@ -668,16 +772,26 @@ func (m *SandboxManager) recordRunningPod(pod model.Pod, cid string, caps podCap
 	m.setRunningIDLocked(podKey(pod), cid)
 }
 
-// recordChangedPod is recordRunningPod after a change of pod's limits: a change that was
-// given up before does not undo this one.
+// recordChangedPod is recordRunningPod after a change of pod's limits: what the container
+// has now is what it goes back to, not what it had before. A cap that is still to go stays
+// so, unless the Pod has a limit now.
 func (m *SandboxManager) recordChangedPod(pod model.Pod, cid string, caps podCaps) {
 	m.recordRunningPod(pod, cid, caps)
 	m.runningMu.Lock()
 	defer m.runningMu.Unlock()
-	if u := m.runningPods[podKey(pod)]; len(u.late) > 0 {
-		u.back = &caps
-		m.runningPods[podKey(pod)] = u
+	u := m.runningPods[podKey(pod)]
+	if u.had == nil {
+		return
 	}
+	had, limits := caps, m.limits(pod)
+	if u.waits && u.had.cpus <= 0 && limits.cpus <= 0 {
+		had.cpus = 0
+	}
+	if u.waits && u.had.memoryMB <= 0 && limits.memoryMB <= 0 {
+		had.memoryMB = 0
+	}
+	u.had, u.waits = &had, had != caps
+	m.runningPods[podKey(pod)] = u
 }
 
 // setRunningIDLocked notes which container an entry is for, if there is one. Caller must
@@ -709,8 +823,8 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps p
 	}
 	m.runningSeq++
 	old := m.runningPods[podKey(pod)]
-	if len(old.late) == 0 {
-		old.back = nil
+	if len(old.late) == 0 && !old.waits {
+		old.had, old.warned = nil, false
 	}
 	m.runningPods[podKey(pod)] = runningPodUsage{
 		seq:           m.runningSeq,
@@ -721,7 +835,9 @@ func (m *SandboxManager) setRunningPodLocked(pod model.Pod, booting bool, caps p
 		containerID:   old.containerID,
 		podCaps:       caps,
 		late:          old.late,
-		back:          old.back,
+		had:           old.had,
+		waits:         old.waits,
+		warned:        old.warned,
 	}
 	return m.runningSeq
 }

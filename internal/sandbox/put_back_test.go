@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -34,6 +35,16 @@ func (b *limitsBench) late(change func() error) {
 	}
 	land()
 	b.answered(b.a)
+}
+
+// stored gives the manager a store that has pod.
+func (b *limitsBench) stored(pod model.Pod) {
+	b.m.SetPodLookup(func(_ context.Context, id string) (model.Pod, error) {
+		if id != pod.ID {
+			return model.Pod{}, model.ErrNotFound
+		}
+		return pod, nil
+	})
 }
 
 func (b *limitsBench) reap(pod model.Pod) {
@@ -72,14 +83,17 @@ func TestCapsArePutBack(t *testing.T) {
 			}
 		}},
 		"refused since": {had: podCaps{2, 1024}, want: podCaps{2, 1024}, then: func(b *limitsBench, pod model.Pod) {
+			updates := 0
 			b.f.requestHook = func(_, path string) int {
 				if strings.HasSuffix(path, "/update") {
-					return http.StatusInternalServerError
+					if updates++; updates > 1 { // the first puts the caps back
+						return http.StatusInternalServerError
+					}
 				}
 				return 0
 			}
-			if _, err := b.change(pod, 1, 512); !errors.Is(err, model.ErrLimitsNotApplied) {
-				b.t.Fatal(err)
+			if _, err := b.change(pod, 1, 512); !errors.Is(err, model.ErrLimitsNotApplied) || updates != 2 {
+				b.t.Fatal(err, updates)
 			}
 			b.f.mu.Lock()
 			b.f.requestHook = nil
@@ -128,6 +142,7 @@ func TestCapsArePutBack(t *testing.T) {
 		b := newLimitsBench(t)
 		b.start(b.a)
 		b.m.BeginTurn(b.a.ID)
+		b.stored(withLimits(b.a, 2, 1024))
 		b.late(func() error { return b.m.ApplyPodLimits(context.Background(), withLimits(b.a, 2, 1024)) })
 		b.start(b.a) // by a turn that has the Pod as it was
 		b.has("settled", b.a, 2, 1024)
@@ -254,4 +269,173 @@ func TestBusyUnlessKnown(t *testing.T) {
 		t.Errorf("%v, stored %v", err, stored)
 	}
 	b.has("not removed", b.a, 1, 512)
+}
+
+// TestPutBackKnowsWhatIsStored: a turn uses the Pod with its limits from before they were
+// changed. That does not bring them back: not when a later change is carried out too late,
+// and even less when it never is.
+func TestPutBackKnowsWhatIsStored(t *testing.T) {
+	settle := brokenSettle
+	t.Cleanup(func() { brokenSettle = settle })
+	for _, lookup := range []bool{true, false} {
+		begin := func(t *testing.T) (b *limitsBench, old, now model.Pod) {
+			b = newLimitsBench(t)
+			b.quota = UserQuota{MaxTotalCPUs: 8, MaxTotalMemoryMB: 8192}
+			old, now = withLimits(b.a, 2, 1024), withLimits(b.a, 0.5, 256)
+			b.start(old)
+			b.m.BeginTurn(b.a.ID)
+			if _, err := b.change(old, 0.5, 256); err != nil {
+				t.Fatal(err)
+			}
+			if lookup {
+				b.stored(now)
+			}
+			b.start(old) // the turn's next call
+			return b, old, now
+		}
+		t.Run(fmt.Sprintf("too late, lookup %v", lookup), func(t *testing.T) {
+			b, old, now := begin(t)
+			b.landsLate(now, 3, 3072)
+			b.start(old)
+			b.reap(now)
+			b.has("settled", now, 0.5, 256)
+		})
+		t.Run(fmt.Sprintf("never, lookup %v", lookup), func(t *testing.T) {
+			b, _, now := begin(t)
+			brokenSettle = 0
+			lost := hangingEngine(t, b.m, b.f, func(r *http.Request) bool {
+				if strings.HasSuffix(r.URL.Path, "/update") {
+					panic(http.ErrAbortHandler)
+				}
+				return false
+			})
+			lost.Store(true)
+			if _, err := b.change(now, 1, 512); !errors.Is(err, model.ErrLimitsNotApplied) {
+				t.Fatal(err)
+			}
+			lost.Store(false)
+			b.reap(now)
+			b.has("settled", now, 0.5, 256)
+		})
+	}
+	t.Run("never, and other limits are stored", func(t *testing.T) {
+		brokenSettle = 0
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		b.stored(withLimits(b.a, 2, 1024))
+		b.m.runningMu.Lock()
+		u := b.m.runningPods[podKey(b.a)]
+		u.unsettled, u.had = true, &podCaps{1, 512}
+		b.m.runningPods[podKey(b.a)] = u
+		b.m.runningMu.Unlock()
+		b.reap(b.a)
+		b.has("settled", b.a, 1, 512)
+	})
+	t.Run("the store cannot be read", func(t *testing.T) {
+		logged := captureLog(t)
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.landsLate(b.a, 0.5, 256)
+		broken := errors.New("the disk is full")
+		b.m.SetPodLookup(func(context.Context, string) (model.Pod, error) { return b.a, broken })
+		b.reap(b.a)
+		b.start(b.a)
+		b.has("not known", b.a, 0.5, 256)
+		if n := strings.Count(logged(), "put its limits back"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+		broken = nil
+		b.reap(b.a)
+		b.has("once it can", b.a, 1, 512)
+	})
+}
+
+// TestLateCapOfAnUncappedContainer: the engine cannot take one away. The container is
+// replaced as soon as it is idle, and the log says once that it waits for that.
+func TestLateCapOfAnUncappedContainer(t *testing.T) {
+	begin := func(t *testing.T, pod podCaps) *limitsBench {
+		b := newLimitsBench(t)
+		b.quota = UserQuota{}
+		b.a = withLimits(b.a, pod.cpus, pod.memoryMB)
+		b.start(b.a)
+		b.landsLate(b.a, 0.25, 128)
+		return b
+	}
+	t.Run("no limits", func(t *testing.T) {
+		logged := captureLog(t)
+		b := begin(t, podCaps{})
+		for range 3 {
+			b.reap(b.a)
+			b.start(b.a)
+			b.has("busy", b.a, 0.25, 128)
+		}
+		if n := strings.Count(logged(), "until it is idle"); n != 1 {
+			t.Errorf("logged %d times, want once:\n%s", n, logged())
+		}
+		b.m.EndTurn(b.a.ID)
+		b.reap(b.a)
+		if containerOf(b.m, b.a) != "" {
+			t.Error("idle, but not removed")
+		}
+		b.start(b.a)
+		b.has("replaced", b.a, 0, 0)
+	})
+	t.Run("one limit", func(t *testing.T) {
+		b := begin(t, podCaps{1, 0})
+		b.reap(b.a)
+		b.has("the other is put back at once", b.a, 1, 128)
+		b.m.EndTurn(b.a.ID)
+		b.start(b.a)
+		b.has("replaced", b.a, 1, 0)
+	})
+	t.Run("changed meanwhile", func(t *testing.T) {
+		b := begin(t, podCaps{})
+		b.reap(b.a)
+		if _, err := b.change(b.a, 1.5, 0); err != nil {
+			t.Fatal(err)
+		}
+		now := withLimits(b.a, 1.5, 0)
+		b.has("still busy", now, 1.5, 128)
+		b.m.EndTurn(b.a.ID)
+		b.start(now)
+		b.has("replaced", now, 1.5, 0)
+	})
+	t.Run("both set meanwhile", func(t *testing.T) {
+		b := begin(t, podCaps{})
+		b.reap(b.a)
+		if _, err := b.change(b.a, 1.5, 700); err != nil {
+			t.Fatal(err)
+		}
+		cid := containerOf(b.m, b.a)
+		b.m.EndTurn(b.a.ID)
+		b.reap(b.a)
+		b.has("it has them", b.a, 1.5, 700)
+		if containerOf(b.m, b.a) != cid {
+			t.Error("replaced")
+		}
+	})
+}
+
+// TestOpenUpdateOfAPutBack: that of the crypt helper is given up in it, and ends with the
+// container like another.
+func TestOpenUpdateOfAPutBack(t *testing.T) {
+	probe := reapProbeTimeout
+	t.Cleanup(func() { reapProbeTimeout = probe })
+	b := newLimitsBench(t)
+	b.start(b.a)
+	b.landsLate(b.a, 1.5, 700)
+	s := b.stuckUpdates(func(path string) bool { return strings.Contains(path, "/ratchet-crypt-") })
+	b.a.Encrypted = true
+	reapProbeTimeout = 100 * time.Millisecond
+	ps := b.m.getPodState(podKey(b.a))
+	ps.mu.Lock()
+	b.m.settleCapsLocked(context.Background(), ps, b.a)
+	ps.mu.Unlock()
+	reapProbeTimeout = probe
+	b.has("put back", b.a, 1, 512)
+	s.becomes("the helper's", 1)
+	b.a.Encrypted = false
+	b.reset(b.a)
+	s.becomes("after a reset", 0)
 }

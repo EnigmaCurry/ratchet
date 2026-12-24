@@ -149,6 +149,7 @@ type SandboxManager struct {
 
 	quotaMu         sync.RWMutex
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
+	podLookup       func(ctx context.Context, podID string) (model.Pod, error) // under quotaMu
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
 	runningSeq      uint64
@@ -4972,7 +4973,19 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	defer unlock()
 	ctx, cancel := limitsTime(ctx)
 	defer cancel()
+	m.settleFirstLocked(ctx, ps, pod)
 	return m.applyPodLimitsLocked(ctx, ps, pod)
+}
+
+// settleFirstLocked settles what an earlier change of the Pod's limits left open, as far as
+// the engine is done with it, before another one. Caller must hold ps.mu.
+func (m *SandboxManager) settleFirstLocked(ctx context.Context, ps *podState, pod model.Pod) {
+	m.runningMu.Lock()
+	u, ok := m.runningPods[podKey(pod)]
+	m.runningMu.Unlock()
+	if ok {
+		m.settleCapsLocked(ctx, ps, u.pod)
+	}
 }
 
 // limitsTime bounds a change of limits, removals included, once the Pod is locked for it:
@@ -4996,6 +5009,7 @@ func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, sav
 	defer unlock()
 	lctx, cancel := limitsTime(lctx)
 	defer cancel()
+	m.settleFirstLocked(lctx, ps, pod)
 	insp, err := m.inspectPodContainer(lctx, pod)
 	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrForeignInstance) || (err == nil && !insp.State.Running) {
 		updated, err := save(ctx)
@@ -5086,13 +5100,13 @@ func (m *SandboxManager) restoreCapsLocked(ctx context.Context, ps *podState, po
 }
 
 // recountLocked enters pod with the caps its container has after a change of them, which
-// ended with err; before is the container as it was then. While that leaves open what the engine did, or will do, its place in the
-// quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
+// ended with err; before is the container as it was then. While that leaves open what the
+// engine did, or will do, its place in the quota stays as reserved, until settleCapsLocked. Caller must hold ps.mu.
 func (m *SandboxManager) recountLocked(ctx context.Context, pod model.Pod, before *ContainerInspect, err error) {
 	defer func() {
 		m.runningMu.Lock()
 		defer m.runningMu.Unlock()
-		m.setBackLocked(pod, containerCaps(before))
+		m.setHadLocked(podKey(pod), containerCaps(before))
 	}()
 	var answered *DockerError
 	if err == nil || errors.As(err, &answered) || errors.Is(err, errUpdateOpen) {
@@ -5148,6 +5162,29 @@ func (m *SandboxManager) applyPodLimitsLocked(ctx context.Context, ps *podState,
 	return nil
 }
 
+// idleLocked reports whether nothing uses the Pod's container cid. One of which the engine
+// cannot say what runs in it is not taken for idle. Caller must hold ps.mu.
+func (m *SandboxManager) idleLocked(ctx context.Context, ps *podState, cid string) bool {
+	if ps.activeTurns > 0 {
+		return false
+	}
+	top, err := m.docker.ContainerTop(ctx, cid)
+	return err == nil && countUserProcs(top) == 0
+}
+
+// removeIdleLocked removes pod's container cid, so that the next one starts with the right
+// caps. Caller must hold ps.mu.
+func (m *SandboxManager) removeIdleLocked(ctx context.Context, ps *podState, pod model.Pod, cid string) error {
+	if err := m.dropContainerLocked(ctx, ps, pod, cid); err != nil {
+		return err
+	}
+	m.removePodFirewallLocked(ctx, ps, pod)
+	ps.idleSince = nil
+	resetStatsLocked(ps)
+	m.fireVMStatus(m.reapedStatus(pod))
+	return nil
+}
+
 // updateCapsLocked gives pod's running container the caps that reserveLimits allowed, and
 // returns those it then has. An idle one that cannot get them while it runs is removed, so
 // that it starts with them: runs is false then. Caller must hold ps.mu.
@@ -5156,19 +5193,8 @@ func (m *SandboxManager) updateCapsLocked(ctx context.Context, ps *podState, pod
 	if caps == has {
 		return has, true, nil
 	}
-	// One of which the engine cannot say what runs in it is not taken for idle.
-	top, terr := m.docker.ContainerTop(ctx, insp.ID)
-	idle := terr == nil && ps.activeTurns == 0 && countUserProcs(top) == 0
-	remove := func() error {
-		if err := m.dropContainerLocked(ctx, ps, pod, insp.ID); err != nil {
-			return err
-		}
-		m.removePodFirewallLocked(ctx, ps, pod)
-		ps.idleSince = nil
-		resetStatsLocked(ps)
-		m.fireVMStatus(m.reapedStatus(pod))
-		return nil
-	}
+	idle := m.idleLocked(ctx, ps, insp.ID)
+	remove := func() error { return m.removeIdleLocked(ctx, ps, pod, insp.ID) }
 
 	// Docker's `/containers/{id}/update` ignores 0 values (cannot remove an
 	// existing cgroup cap back to unlimited). If a cap was cleared to 0 while
