@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // ErrNotFound is returned when a requested entity does not exist. It wraps
@@ -79,11 +80,18 @@ func Open(dbPath string) (*SQLiteStore, error) {
 
 	s := &SQLiteStore{db: db, activePrivileged: map[string]bool{}}
 
-	// The database keeps this one. The busy_timeout is set already, so it waits for a
-	// lock held by an overlapping process (e.g. a restarting daemon checkpointing WAL on
-	// close, or a concurrent CLI command).
+	// The database keeps this one. It waits for the lock of an overlapping process (e.g. a
+	// restarting daemon checkpointing WAL on close, or a concurrent CLI command), but not
+	// if several change a new database to WAL at once: SQLite then refuses at once all but
+	// one, whatever the busy_timeout.
 	var jm string
-	if err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); err != nil {
+	for began := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		var busy *sqlite.Error
+		if err = db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&jm); !errors.As(err, &busy) || busy.Code()&0xff != sqlite3.SQLITE_BUSY || time.Since(began) > model.StoreBusyTimeout {
+			break
+		}
+	}
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: pragma journal_mode: %w", err)
 	}

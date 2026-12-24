@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -239,6 +240,52 @@ func TestPragmasOfEveryConnection(t *testing.T) {
 			if got := countRows(t, s, `PRAGMA `+pragma); got != want {
 				t.Errorf("after %s cancelled while it waited: %s is %d, want %d", name, pragma, got, want)
 			}
+		}
+	}
+}
+
+// Many processes open a database that does not exist yet.
+func TestOpenNewDatabaseAtOnce(t *testing.T) {
+	if path := os.Getenv("RATCHET_TEST_OPEN"); path != "" {
+		for { // until all are there
+			if _, err := os.Stat(path + ".go"); err == nil {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		return
+	}
+	path := filepath.Join(t.TempDir(), "r.db")
+	const processes = 36
+	failed := make(chan string, processes)
+	for range processes {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenNewDatabaseAtOnce$")
+		cmd.Env = append(os.Environ(), "RATCHET_TEST_OPEN="+path)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if err := cmd.Wait(); err != nil {
+				failed <- out.String()
+				return
+			}
+			failed <- ""
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := os.WriteFile(path+".go", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range processes {
+		if out := <-failed; out != "" {
+			t.Error(out)
 		}
 	}
 }
