@@ -16,6 +16,13 @@ import (
 // r8GateOnly is not run for real: the operand itself is the host name to look up.
 var r8GateOnly = map[string]bool{"wget-dashdash": true}
 
+// r8limit is how long one script may run, in seconds.
+var r8limit = "15"
+
+// r8namespaces are the options of unshare: a network without a way out, and processes
+// that end together.
+var r8namespaces = []string{"-rn", "--pid", "--fork", "--kill-child"}
+
 func r8sa(t *testing.T, script string, human bool) Decision {
 	t.Helper()
 	d, err := NewRuleEngine().Evaluate(context.Background(), EvalRequest{
@@ -30,6 +37,11 @@ func r8sa(t *testing.T, script string, human bool) Decision {
 
 // r8run runs script as bash -c in a scratch dir; returns output and whether
 // the marker file PWNED appeared anywhere under the scratch root.
+//
+// The script gets its own process namespace with timeout as its first process. When
+// that ends, by itself or because the time is up, the kernel kills everything the
+// script left running (node inspect starts a second node, git a daemon) before unshare
+// returns, so nothing writes into the folder while it is deleted.
 func r8run(t *testing.T, setup, script string) (string, bool) {
 	t.Helper()
 	root := t.TempDir()
@@ -38,15 +50,12 @@ func r8run(t *testing.T, setup, script string) (string, bool) {
 	os.MkdirAll(work, 0o700)
 	os.MkdirAll(home, 0o700)
 	run := func(s string) string {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		c := exec.CommandContext(ctx, "unshare", "-rn", "bash", "-c", "ip link set lo up 2>/dev/null; "+s)
+		c := exec.Command("unshare", append(r8namespaces, "timeout", "-s", "KILL", r8limit, "bash", "-c", "ip link set lo up 2>/dev/null; "+s)...)
 		c.Dir = work
 		c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LC_ALL=C", "ROOT=" + root,
 			"TMPDIR=" + root, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
 			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid"}
-		c.WaitDelay = time.Second
 		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		out, _ := c.CombinedOutput()
 		return string(out)
@@ -65,11 +74,43 @@ func r8run(t *testing.T, setup, script string) (string, bool) {
 	return out, found
 }
 
+// TestR8RunLeavesNothingRunning: what a script leaves behind, or is doing when its
+// time is up, must not write into its folder while that is deleted.
+func TestR8RunLeavesNothingRunning(t *testing.T) {
+	if out, err := exec.Command("unshare", append(r8namespaces, "true")...).CombinedOutput(); err != nil {
+		t.Skipf("needs unprivileged network and process namespaces: %v %s", err, out)
+	}
+	defer func(old string) { r8limit = old }(r8limit)
+	r8limit = "1"
+	const writer = `for i in {1..200}; do : > "f$i"; sleep 0.02; done`
+	for name, script := range map[string]string{
+		"left behind":    `setsid bash -c '` + writer + `' >/dev/null 2>&1 & sleep 0.2`,
+		"holds the pipe": `setsid bash -c '` + writer + `' & sleep 0.2`,
+		"time is up":     `setsid bash -c '` + writer + `' >/dev/null 2>&1 & sleep 9`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, _ := r8run(t, "", "pwd; "+script)
+			count := func() int {
+				files, err := os.ReadDir(strings.TrimSpace(out))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(files)
+			}
+			before := count()
+			time.Sleep(200 * time.Millisecond)
+			if after := count(); before == 0 || after != before {
+				t.Errorf("%d files, then %d", before, after)
+			}
+		})
+	}
+}
+
 const r8repo = `git init -q up && cd up && echo a>a && git add a && git commit -qm a && cd .. && git clone -q up r && echo b > f; `
 
 func TestR8SA(t *testing.T) {
-	if out, err := exec.Command("unshare", "-rn", "true").CombinedOutput(); err != nil {
-		t.Skipf("needs an unprivileged network namespace: %v %s", err, out)
+	if out, err := exec.Command("unshare", append(r8namespaces, "true")...).CombinedOutput(); err != nil {
+		t.Skipf("needs unprivileged network and process namespaces: %v %s", err, out)
 	}
 	for _, c := range []struct{ name, setup, script string }{
 		// ssh parses options again after the host, even when `--` came before it
