@@ -861,7 +861,10 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		add("voice-legacy-key", "WARN", w)
 	}
 
-	// 8. Matrix bridge (only when enabled)
+	// 8. Rows of the database that a deleted Pod or bot left behind
+	checks = append(checks, orphanRowsDoctorChecks(ctx, cfg)...)
+
+	// 9. Matrix bridge (only when enabled)
 	return append(checks, matrixDoctorChecks(ctx, cfg, deps.HTTPClient)...)
 }
 

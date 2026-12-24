@@ -738,6 +738,24 @@ does not protect the volume of an idle Pod, which has no container.
 the Pods only, so those with an old name stay on the host. Run `ratchet doctor`
 before them, as they delete the database it compares with.
 
+## Left-over database rows
+
+Until 2026-12-24 (commit `56eb5cf`), one request that was cancelled at the wrong moment could switch
+off the database's foreign keys until Ratchet was restarted. A Pod or bot deleted
+in that time left its rows behind: bots, messages, schedules and others. Newer
+versions no longer do this, but do not remove what is there already.
+
+`ratchet doctor` counts such rows, per table, in a `db-orphans` line:
+
+```text
+[WARN] db-orphans             bots: 1 row of 1 deleted Pod; messages: 12 rows of 1 deleted Pod. ...
+```
+
+It prints numbers and table names only, reads the database without changing it,
+also beside a running server, and gives up after 10 seconds. It never fails for
+what it finds. Ratchet has no command that removes these rows. An `INFO` line
+counts messages that a deleted Pod sent to one that exists: those are in use.
+
 ## Optional services
 
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU
