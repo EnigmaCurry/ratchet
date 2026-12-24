@@ -439,3 +439,29 @@ func TestOpenUpdateOfAPutBack(t *testing.T) {
 	b.reset(b.a)
 	s.becomes("after a reset", 0)
 }
+
+// TestPutBackDoesNotWait: a Pod whose caps are to be put back can be used at once although
+// the engine has too many changes open.
+func TestPutBackDoesNotWait(t *testing.T) {
+	wait := updateSlotWait
+	t.Cleanup(func() { updateSlotWait = wait })
+	updateSlotWait = time.Hour
+	b := newLimitsBench(t)
+	b.start(b.a)
+	b.landsLate(b.a, 1.5, 700)
+	for range maxOpenUpdates {
+		b.m.docker.updates <- struct{}{}
+	}
+	endsIn(t, 5*time.Second, func(ctx context.Context) {
+		for range 3 {
+			if err := b.m.EnsurePodResources(ctx, b.a); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for range maxOpenUpdates {
+		<-b.m.docker.updates
+	}
+	b.start(b.a)
+	b.has("room", b.a, 1, 512)
+}

@@ -179,7 +179,7 @@ func (m *SandboxManager) putBackLocked(ctx context.Context, ps *podState, pod mo
 	if has == had {
 		return false // the engine did not make the change, whatever is stored
 	}
-	ctx, cancel := context.WithTimeout(ctx, reapProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, noSlotWaitKey{}, true), reapProbeTimeout)
 	defer cancel()
 	entry := func(change func(u *runningPodUsage)) {
 		m.runningMu.Lock()

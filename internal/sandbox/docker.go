@@ -973,6 +973,10 @@ var updateSlotWait = 5 * time.Second
 // yet to answer earlier ones.
 var errUpdateOpen = errors.New("the container engine has not answered an earlier change of limits yet; try again later, or stop the Pod first")
 
+// noSlotWaitKey is set in a context whose update is not to wait for one of the open ones to
+// end.
+type noSlotWaitKey struct{}
+
 // updateSlot takes the place of one more update, until release.
 func (c *DockerClient) updateSlot(ctx context.Context) (release func(), err error) {
 	if err := ctx.Err(); err != nil {
@@ -983,6 +987,9 @@ func (c *DockerClient) updateSlot(ctx context.Context) (release func(), err erro
 	case c.updates <- struct{}{}:
 		return release, nil
 	default:
+	}
+	if ctx.Value(noSlotWaitKey{}) != nil {
+		return nil, errUpdateOpen
 	}
 	timer := time.NewTimer(updateSlotWait)
 	defer timer.Stop()
