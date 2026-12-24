@@ -392,7 +392,7 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 			Status:    model.MailboxPending,
 			CreatedAt: now,
 		}); qerr != nil {
-			if errors.Is(qerr, model.ErrPodLocked) {
+			if errors.Is(qerr, model.ErrPodLocked) || errors.Is(qerr, model.ErrBotArchived) {
 				return false, false
 			}
 			e.recordLog("error", "actor", pod, bot, "Failed to enqueue restart recovery wake", qerr.Error())

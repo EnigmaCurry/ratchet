@@ -1,0 +1,287 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+func mustEnqueue(t *testing.T, s *SQLiteStore, botID, id, status string) {
+	t.Helper()
+	if _, err := s.EnqueueMailbox(context.Background(), model.MailboxEvent{ID: id, BotID: botID, RequestID: "req-" + id, Status: status}); err != nil {
+		t.Fatalf("enqueue %s: %v", id, err)
+	}
+}
+
+func mailboxStatus(t *testing.T, s *SQLiteStore, id string) string {
+	t.Helper()
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM mailbox_events WHERE id = ?`, id).Scan(&status); err != nil {
+		t.Fatalf("status of %s: %v", id, err)
+	}
+	return status
+}
+
+func setArchived(t *testing.T, s *SQLiteStore, botID string, archived bool) model.Bot {
+	t.Helper()
+	bot, err := s.GetBot(context.Background(), botID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot.Archived = archived
+	if bot, err = s.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("archived=%v: %v", archived, err)
+	}
+	return bot
+}
+
+func logOf(t *testing.T, s *SQLiteStore, botID string) []model.Message {
+	t.Helper()
+	msgs, err := s.ListMessages(context.Background(), botID, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+func TestArchiveDropsQueuedEvents(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	pod := mustCreatePod(t, s, "p")
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	other := mustCreateBot(t, s, pod.ID, "other")
+	task := mustCreateTask(t, s, bot, "one")
+	quiet := mustCreateTask(t, s, bot, "two")
+
+	for _, status := range []string{model.MailboxPending, model.MailboxProcessing, model.MailboxPausedHopLimit,
+		model.MailboxPausedBudget, model.MailboxAdmitting, model.MailboxDone, model.MailboxFailed} {
+		mustEnqueue(t, s, bot.ID, status, status)
+	}
+	mustEnqueue(t, s, task.ID, "task", model.MailboxPausedHopLimit)
+	mustEnqueue(t, s, other.ID, "other", model.MailboxPending)
+	if err := s.UpdateBotState(ctx, task.ID, model.BotStatePausedHops); err != nil {
+		t.Fatal(err)
+	}
+
+	archived := setArchived(t, s, bot.ID, true)
+
+	for id, want := range map[string]string{
+		model.MailboxPending: model.MailboxDropped, model.MailboxProcessing: model.MailboxDropped,
+		model.MailboxPausedHopLimit: model.MailboxDropped, model.MailboxPausedBudget: model.MailboxDropped,
+		model.MailboxAdmitting: model.MailboxDropped,
+		model.MailboxDone:      model.MailboxDone, model.MailboxFailed: model.MailboxFailed,
+		"task": model.MailboxDropped, "other": model.MailboxPending,
+	} {
+		if got := mailboxStatus(t, s, id); got != want {
+			t.Errorf("event %s is %q after archive, want %q", id, got, want)
+		}
+	}
+	if len(archived.ArchiveNotes) != 2 {
+		t.Fatalf("ArchiveNotes = %+v, want one for the bot and one for its task", archived.ArchiveNotes)
+	}
+	for i, c := range []struct{ botID, text string }{
+		{bot.ID, "Archived: 4 waiting events were dropped and will not be answered."},
+		{task.ID, "Archived: 1 waiting event was dropped and will not be answered."},
+	} {
+		log := logOf(t, s, c.botID)
+		if len(log) != 1 || log[0].EventType != model.EventSystemNotice || log[0].Sender != "ratchet" || !strings.Contains(log[0].Content, ">"+c.text+"<") {
+			t.Errorf("log of %s = %+v, want the note %q", c.botID, log, c.text)
+		} else if n := archived.ArchiveNotes[i]; n.Seq != log[0].Seq || n.BotID != c.botID {
+			t.Errorf("note %d = %+v, stored %+v", i, n, log[0])
+		}
+	}
+	for _, id := range []string{quiet.ID, other.ID} {
+		if log := logOf(t, s, id); len(log) != 0 {
+			t.Errorf("a note in the log of %s, which had nothing dropped: %+v", id, log)
+		}
+	}
+	if b, _ := s.GetBot(ctx, task.ID); b.State != model.BotStateSleeping {
+		t.Errorf("task state = %q with no paused event left, want sleeping", b.State)
+	}
+
+	if restored := setArchived(t, s, bot.ID, false); len(restored.ArchiveNotes) != 0 {
+		t.Errorf("unarchive wrote notes: %+v", restored.ArchiveNotes)
+	}
+	if ids, _ := s.ListBotsWithPendingMailbox(ctx); len(ids) != 1 || ids[0] != other.ID {
+		t.Errorf("bots with pending events after unarchive = %v, want only the other bot", ids)
+	}
+	if n, _ := s.ResumePausedMailbox(ctx, bot.ID); n != 0 {
+		t.Errorf("%d paused events resumed after unarchive", n)
+	}
+	if n, _ := s.ResumeBudgetPausedMailbox(ctx, bot.ID); n != 0 {
+		t.Errorf("%d budget-paused events resumed after unarchive", n)
+	}
+}
+
+// TestDroppedEventStaysDropped: a turn or an admission that still holds a dropped
+// event can not bring it back, not even after unarchiving.
+func TestDroppedEventStaysDropped(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
+	mustEnqueue(t, s, bot.ID, "ev", model.MailboxProcessing)
+	setArchived(t, s, bot.ID, true)
+	setArchived(t, s, bot.ID, false)
+
+	for status, want := range map[string]error{
+		model.MailboxPending: model.ErrBotArchived, model.MailboxPausedBudget: model.ErrBotArchived,
+		model.MailboxDone: nil, model.MailboxFailed: nil,
+	} {
+		if err := s.UpdateMailboxStatus(ctx, "ev", status); !errors.Is(err, want) {
+			t.Errorf("UpdateMailboxStatus(%s) = %v, want %v", status, err, want)
+		}
+		if got := mailboxStatus(t, s, "ev"); got != model.MailboxDropped {
+			t.Fatalf("event is %q after %s, want dropped", got, status)
+		}
+	}
+	if err := s.UpdateMailboxStatus(ctx, "gone", model.MailboxPending); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown event: %v, want ErrNotFound", err)
+	}
+	// The same delivery again does not run it either.
+	again, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, RequestID: "req-ev"})
+	if err != nil || !again.Deduplicated || again.Status != model.MailboxDropped {
+		t.Errorf("redelivery = %+v, %v; want the dropped event", again, err)
+	}
+}
+
+func TestArchivedBotTakesNoEvent(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
+	task := mustCreateTask(t, s, bot, "one")
+	setArchived(t, s, bot.ID, true)
+	late := mustCreateTask(t, s, bot, "created during the archive")
+
+	for _, id := range []string{bot.ID, task.ID, late.ID} {
+		for _, req := range []string{"", "req"} {
+			for _, status := range []string{model.MailboxPending, model.MailboxAdmitting, model.MailboxPausedHopLimit, model.MailboxPausedBudget} {
+				if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: id, RequestID: req, Status: status}); !errors.Is(err, model.ErrBotArchived) {
+					t.Errorf("enqueue %s (request %q) for %s: %v, want ErrBotArchived", status, req, id, err)
+				}
+			}
+		}
+	}
+	if n := countRows(t, s, `SELECT COUNT(*) FROM mailbox_events`); n != 0 {
+		t.Errorf("%d events stored for an archived bot", n)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: "gone", PodID: bot.PodID}); !IsForeignKeyViolation(err) {
+		t.Errorf("enqueue for a deleted bot: %v, want a foreign key error", err)
+	}
+}
+
+// TestEnqueueRacesArchive: each event is either stored, dropped and counted, or
+// refused. None stays queued.
+func TestEnqueueRacesArchive(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	pod := mustCreatePod(t, s, "p")
+	for round := 0; round < 10; round++ {
+		bot := mustCreateBot(t, s, pod.ID, fmt.Sprintf("b%d", round))
+		var wg sync.WaitGroup
+		stored := make([]int, 4)
+		first := make(chan struct{}, len(stored))
+		for w := range stored {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 5000; i++ {
+					ev := model.MailboxEvent{BotID: bot.ID}
+					if w%2 == 0 {
+						ev.RequestID = fmt.Sprintf("%d-%d", w, i)
+					}
+					_, err := s.EnqueueMailbox(ctx, ev)
+					if errors.Is(err, model.ErrBotArchived) {
+						return
+					}
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if stored[w]++; i == 0 {
+						first <- struct{}{}
+					}
+				}
+			}()
+		}
+		<-first
+		notes := setArchived(t, s, bot.ID, true).ArchiveNotes
+		wg.Wait()
+		total := 0
+		for _, n := range stored {
+			total += n
+		}
+		if n := countRows(t, s, `SELECT COUNT(*) FROM mailbox_events WHERE bot_id = ? AND status = ?`, bot.ID, model.MailboxDropped); n != total {
+			t.Fatalf("%d of %d accepted events were dropped", n, total)
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0].Content, fmt.Sprintf(": %d waiting event", total)) {
+			t.Fatalf("notes = %+v, want one that counts %d", notes, total)
+		}
+	}
+}
+
+// TestUnarchiveDropsOldQueue: an older version left the events of an archived bot
+// queued.
+func TestUnarchiveDropsOldQueue(t *testing.T) {
+	s := newTestStore(t)
+	bot := mustCreateBot(t, s, mustCreatePod(t, s, "p").ID, "b")
+	mustEnqueue(t, s, bot.ID, "e1", model.MailboxPending)
+	mustEnqueue(t, s, bot.ID, "e2", model.MailboxPausedHopLimit)
+	if _, err := s.db.Exec(`UPDATE bots SET archived = 1 WHERE id = ?`, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored := setArchived(t, s, bot.ID, false)
+	if len(restored.ArchiveNotes) != 1 || !strings.Contains(restored.ArchiveNotes[0].Content, "2 waiting events") {
+		t.Errorf("notes = %+v, want one that counts 2", restored.ArchiveNotes)
+	}
+	for _, id := range []string{"e1", "e2"} {
+		if got := mailboxStatus(t, s, id); got != model.MailboxDropped {
+			t.Errorf("%s is %q after unarchive, want dropped", id, got)
+		}
+	}
+}
+
+// TestArchiveNoteIsSealed: the note of an encrypted Pod is stored sealed, and
+// without the key neither the archive nor the drop happens.
+func TestArchiveNoteIsSealed(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	kr := vault.New()
+	s.SetKeyring(kr)
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "enc", DisplayName: "Enc", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek := []byte(strings.Repeat("k", 32))
+	kr.UnlockPodWithDEK(pod, append([]byte(nil), dek...))
+	bot := mustCreateBot(t, s, pod.ID, "b")
+	mustEnqueue(t, s, bot.ID, "ev", model.MailboxPending)
+
+	kr.LockPod(pod.ID)
+	locked := bot
+	locked.Archived = true
+	if _, err := s.UpdateBot(ctx, locked); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("archive with the Pod locked: %v, want ErrPodLocked", err)
+	}
+	if got := mailboxStatus(t, s, "ev"); got != model.MailboxPending {
+		t.Fatalf("event is %q after a refused archive, want pending", got)
+	}
+
+	kr.UnlockPodWithDEK(pod, dek)
+	setArchived(t, s, bot.ID, true)
+	var raw string
+	if err := s.db.QueryRow(`SELECT content FROM messages WHERE bot_id = ?`, bot.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	if !vault.IsEncryptedPodText(raw) {
+		t.Errorf("note stored as plain text: %q", raw)
+	}
+	if log := logOf(t, s, bot.ID); len(log) != 1 || !strings.Contains(log[0].Content, "1 waiting event was") {
+		t.Errorf("log = %+v, want the note", log)
+	}
+}

@@ -625,7 +625,7 @@ func (e *Engine) enqueueApprovalRefusalWake(ctx context.Context, pod model.Pod, 
 		Status:    model.MailboxPending,
 		CreatedAt: now,
 	})
-	if err == nil {
+	if e.noteIfDropped(pod, bot, err) == nil {
 		e.wake(bot.ID)
 	}
 }

@@ -9,8 +9,8 @@ import (
 // EndBot stops all work of a bot that is about to be deleted or archived, and
 // of its child tasks: it cancels their turns and aborts their monitors, and from
 // then on no turn, compaction or monitor starts for them. The caller deletes or
-// archives the bot and then calls release, which ends the hold; if that failed,
-// events queued meanwhile wake the bot again.
+// archives the bot, which drops its queued events, and then calls release, which
+// ends the hold; if that failed, events queued meanwhile wake the bot again.
 //
 // StopBot is not enough for this. It cancels only a turn that has registered its
 // cancel function, so a turn just claimed, or an event queued while the bot was

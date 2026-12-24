@@ -409,7 +409,29 @@ const (
 	MailboxPausedBudget   = "paused_budget"
 	MailboxDone           = "done"
 	MailboxFailed         = "failed"
+	// MailboxDropped is final: the bot was archived before the event was dealt with.
+	MailboxDropped = "dropped"
 )
+
+// ArchiveDropNote is the note in a bot's log that n events were dropped because
+// the bot was archived. It has the role "user", like the notice after a restart, so
+// that the bot too knows not to answer the messages above it after unarchiving.
+func ArchiveDropNote(botID, podID, podSlug string, n int, at time.Time) Message {
+	events := "1 waiting event was"
+	if n != 1 {
+		events = fmt.Sprintf("%d waiting events were", n)
+	}
+	return Message{
+		BotID:     botID,
+		PodID:     podID,
+		Role:      "user",
+		EventType: EventSystemNotice,
+		Sender:    "ratchet",
+		Content: fmt.Sprintf(`<event type="system_notice" pod=%q from="ratchet" time=%q>Archived: %s dropped and will not be answered.</event>`,
+			podSlug, at.UTC().Format(time.RFC3339), events),
+		CreatedAt: at,
+	}
+}
 
 // Pod represents an isolated workspace, container, network, and bot namespace.
 type Pod struct {
@@ -558,6 +580,10 @@ type Bot struct {
 	TaskFallbackNoticedKey string           `json:"-"`                                 // dedup key ("<model_id>:<cause>") for task model fallback notice
 	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
+
+	// ArchiveNotes is set only on what UpdateBot returns: the notes it put in the
+	// logs of the bot and its tasks about events dropped at archive.
+	ArchiveNotes []Message `json:"-"`
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.

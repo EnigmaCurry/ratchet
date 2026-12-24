@@ -296,7 +296,10 @@ func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 	return bots, rows.Err()
 }
 
-// UpdateBot persists every mutable bot field (identified by ID).
+// UpdateBot persists every mutable bot field (identified by ID). Archiving drops the
+// queued events of the bot and its tasks in the same transaction, and notes that in
+// their logs (Bot.ArchiveNotes). So does unarchiving, for events that an older
+// version left queued.
 func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
 	if bot.ID == "" {
 		return model.Bot{}, fmt.Errorf("store: bot id must not be empty")
@@ -324,9 +327,10 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	var existingEnvRaw string
 	var encInt int
 	var existingSortOrder int
+	var podSlug string
 	err = s.db.QueryRowContext(ctx,
-		`SELECT b.env_json, p.encrypted, b.sort_order FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
-		bot.ID).Scan(&existingEnvRaw, &encInt, &existingSortOrder)
+		`SELECT b.env_json, p.encrypted, b.sort_order, p.slug FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
+		bot.ID).Scan(&existingEnvRaw, &encInt, &existingSortOrder, &podSlug)
 	if err == sql.ErrNoRows {
 		return model.Bot{}, ErrNotFound
 	}
@@ -345,6 +349,15 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	// name collision during rename/archive/unarchive rolls back atomically.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return model.Bot{}, err
+	}
+	// Read again under the write lock: the bot may have been archived since.
+	var wasArchived bool
+	if err := tx.QueryRowContext(ctx, `SELECT archived FROM bots WHERE id = ?`, bot.ID).Scan(&wasArchived); err != nil {
+		tx.Rollback()
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
 		return model.Bot{}, err
 	}
 	res, err := tx.ExecContext(ctx,
@@ -368,8 +381,15 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 	// Cascade a parent rename/archive/unarchive to its child tasks, preserving
 	// each task's own open/closed status (only name and archived change).
-	if prev.Name != bot.Name || prev.Archived != bot.Archived {
+	if prev.Name != bot.Name || wasArchived != bot.Archived {
 		if err := cascadeParentNameToTasks(ctx, tx, bot.ID, bot.Name, bot.Archived); err != nil {
+			tx.Rollback()
+			return model.Bot{}, err
+		}
+	}
+	var notes []model.Message
+	if wasArchived != bot.Archived {
+		if notes, err = s.dropQueuedEvents(ctx, tx, bot, podSlug, encInt != 0); err != nil {
 			tx.Rollback()
 			return model.Bot{}, err
 		}
@@ -401,7 +421,9 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		}
 	}
 
-	return s.GetBot(ctx, bot.ID)
+	updated, err := s.GetBot(ctx, bot.ID)
+	updated.ArchiveNotes = notes
+	return updated, err
 }
 
 // UpdateBotState sets a bot's runtime state.

@@ -629,7 +629,7 @@ Step 1 (backlog #162) adds Model Context Protocol (MCP) support without adding a
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
 - **`messages_fts`**: SQLite FTS5 virtual table indexing `messages(content)` filtered by `bot_id`, kept by triggers on `messages`. Opening the database replaces a trigger only if it differs, in one transaction, so a server that writes meanwhile loses nothing, and indexes messages that are missing (0.4 s for 200,000 messages if none is), in batches of at most 500 messages or 1 MB, between which a server can write. Every transaction of the store that can write takes the write lock when it begins, and so waits for another process (up to 30 s, `model.StoreBusyTimeout`, as every connection to the database does) instead of failing at once. The server has one connection, so meanwhile it answers only what needs no database, such as `/healthz`; after 5 s it logs that a write has not finished. Each connection gets its pragmas (`busy_timeout`, `foreign_keys`, `synchronous`) from the data source name, because one whose call was cancelled is replaced by a new one. Opening a database that is up to date takes no write lock. `ratchet doctor`, `auth users`, `auth sessions`, `llm list`, `llm grants` and `llm usage` open the database read-only, without migrations.
 - **`checkpoints`**: `id` (PK), `bot_id` (FK), `covered_through_seq`, `summary_markdown`, `token_estimate`, `created_at`.
-- **`mailbox_events`**: `id` (PK), `bot_id` (FK), `pod_id` (FK), `sender_pod_id` (nullable FK), `event_type`, `payload_json`, `chain_id`, `hop_count`, `status`, `created_at`. An event with status `admitting` is being taken in: its message is not stored yet. Those that a server left so are removed when the next one starts (`ratchet serve` only: another command can open the database while a server takes one in).
+- **`mailbox_events`**: `id` (PK), `bot_id` (FK), `pod_id` (FK), `sender_pod_id` (nullable FK), `event_type`, `payload_json`, `chain_id`, `hop_count`, `status`, `created_at`. An event with status `admitting` is being taken in: its message is not stored yet. Those that a server left so are removed when the next one starts (`ratchet serve` only: another command can open the database while a server takes one in). `dropped` is final: the bot was archived before the event was dealt with (see "Archiving drops the queue"); `done` means that a turn had it.
 - **`webhooks`**: `id` (PK), `slug` (UNIQUE), `pod_id` (FK), `target_bot_id` (FK), `secret_mode` (`bearer`, `hmac_sha256`), `secret_value`, `prompt_template`, `enabled`, `last_triggered_at`.
 - **`schedules`**: `id` (PK), `bot_id` (FK), `kind` (`once`, `cron`), `spec`, `prompt`, `next_run_at`, `enabled`.
 - **`pod_preview_bookmarks`**: `id` (PK), `pod_id` (`REFERENCES pods(id) ON DELETE CASCADE`), `name` and `path` (`enc:v1:...` sealed under the Pod DEK on encrypted Pods), `port`, `sort_order`, `created_at`. `pods.preview_key` (unique when set) holds the random label used in the Pod's preview hostnames.
@@ -688,6 +688,25 @@ stateDiagram-v2
   (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
   untouched. A task of an archived parent is hidden from the sidebar, and
   reopening one whose parent is archived returns `409`.
+- **Archiving drops the queue:** the transaction in `UpdateBot` that archives a bot
+  also sets every unfinished `mailbox_events` row of the bot and its tasks to
+  `dropped`: `pending`, `paused_hop_limit`, `paused_budget`, the `processing` ones
+  of a turn that the archive cancels, and `admitting`. Each log that lost events gets
+  one `system_notice` with their number ("Archived: 2 waiting events were dropped and
+  will not be answered."), nothing of their content. The note has the role `user`,
+  like the notice after a restart, so that the bot knows after unarchiving not to
+  answer the messages above it. A message accepted just before the archive so stays
+  in the log, unanswered.
+  - *No way back:* `UpdateMailboxStatus` never changes a `dropped` row, so neither a
+    turn that puts back an event it had claimed nor an admission that finishes late
+    can queue it again. Unarchiving and restarting Ratchet wake nothing.
+  - *Late events:* `EnqueueMailbox` refuses an archived bot (or a task of one) with
+    `ErrBotArchived` in the `INSERT` itself, whatever the source: user, Matrix,
+    webhook (`409`), another bot, timer, monitor, process exit, approval, restart
+    notice. If the message was stored just before the archive, the refused delivery
+    writes the note for it.
+  - *Unarchiving* drops likewise what an older version left queued.
+  - Deleting a bot or a Pod deletes its events with it.
 - **Permanent delete is closed-only:** `DELETE /api/bots/{taskID}` on an open
   task returns `409` ("task must be closed before it can be permanently
   deleted"); a closed task deletes with `204` (its messages, mailbox,

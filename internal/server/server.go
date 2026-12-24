@@ -2740,10 +2740,19 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		req.Env = existing.Env
 	}
 
+	archiving := req.Archived && !existing.Archived
+	if archiving && s.deps.Actor != nil {
+		defer s.endBotForArchive(r, existing.ID)()
+		req.State = model.BotStateSleeping
+	}
 	updated, err := s.deps.Store.UpdateBot(r.Context(), req)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	s.publishArchiveNotes(updated)
+	if archiving && s.deps.Matrix != nil {
+		s.deps.Matrix.OnBotArchived(r.Context(), updated.ID)
 	}
 	s.applyBotLiveState(&updated)
 	if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil && s.isPodLocked(pod) {
@@ -3444,12 +3453,7 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Archived && s.deps.Actor != nil {
-		// Held until the bot is stored as archived, which keeps it from waking
-		// from then on. Its monitors end here; unarchiving does not restart them.
-		defer s.deps.Actor.EndBot(bot.ID)()
-		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
-			aprActor.CancelBotBashApprovals(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()))
-		}
+		defer s.endBotForArchive(r, bot.ID)()
 		bot.State = model.BotStateSleeping
 		bot.CurrentActivity = ""
 	}
@@ -3479,10 +3483,12 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 	}
 	wasArchived := bot.Archived
 	bot.Archived = req.Archived
-	if _, err := s.deps.Store.UpdateBot(r.Context(), bot); err != nil {
+	stored, err := s.deps.Store.UpdateBot(r.Context(), bot)
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishArchiveNotes(stored)
 	if !wasArchived && bot.Archived && s.deps.Matrix != nil {
 		s.deps.Matrix.OnBotArchived(r.Context(), bot.ID)
 	}
@@ -3501,6 +3507,28 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// endBotForArchive ends the work of a bot about to be archived. The bot is held
+// until release is called, once it is stored as archived, which keeps it from waking
+// from then on. Its monitors end here; unarchiving does not restart them.
+func (s *Server) endBotForArchive(r *http.Request, botID string) (release func()) {
+	release = s.deps.Actor.EndBot(botID)
+	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+		aprActor.CancelBotBashApprovals(r.Context(), botID, s.deps.UserFromContext(r.Context()))
+	}
+	return release
+}
+
+// publishArchiveNotes shows the notes that UpdateBot put in the logs of a bot and
+// its tasks when it dropped their queued events.
+func (s *Server) publishArchiveNotes(bot model.Bot) {
+	if s.deps.Hub == nil {
+		return
+	}
+	for _, m := range bot.ArchiveNotes {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
+	}
 }
 
 func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
@@ -5264,6 +5292,10 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 	}
 	requestID := model.FormatWebhookRequestID(wh, extractWebhookDeliveryID(r.Header))
 	mb, err := s.deps.Actor.DeliverWebhook(r.Context(), wh, headers, string(body), requestID)
+	if errors.Is(err, model.ErrBotArchived) {
+		writeError(w, http.StatusConflict, msgBotArchived)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

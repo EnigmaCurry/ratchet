@@ -139,6 +139,9 @@ func TestArchiveAndDeleteHoldBot(t *testing.T) {
 	do(http.MethodPost, path+"/archive", `{"archived":true}`, http.StatusOK, "end", "archived=true", "release")
 	do(http.MethodPost, path+"/archive", `{"archived":false}`, http.StatusOK, "archived=false")
 	do(http.MethodPost, path+"/archive", `{"archived":true}`, http.StatusOK, "end", "archived=true", "release")
+	do(http.MethodPut, path, `{"archived":false}`, http.StatusOK, "archived=false")
+	do(http.MethodPut, path, `{"archived":true}`, http.StatusOK, "end", "archived=true", "release")
+	do(http.MethodPut, path, `{"description":"d"}`, http.StatusOK, "archived=true")
 	do(http.MethodDelete, path, "", http.StatusNoContent, "end", "delete", "release")
 }
 

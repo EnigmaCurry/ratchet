@@ -130,7 +130,13 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		return model.Message{}, err
 	}
 	defer vault.ZeroBytes(dek)
+	return insertMessage(ctx, s.db, msg, encFlag, dek)
+}
 
+// insertMessage stores msg, sealed with dek if encFlag is set, and returns it with
+// its seq.
+func insertMessage(ctx context.Context, exe dbExecer, msg model.Message, encFlag bool, dek []byte) (model.Message, error) {
+	var err error
 	content := msg.Content
 	reasoning := msg.ReasoningContent
 	toolCallsJSON := marshalToolCalls(msg.ToolCalls)
@@ -158,7 +164,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		}
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	res, err := exe.ExecContext(ctx,
 		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, tool_error_resolved, tool_error_resolution, blob_id, origin, token_estimate, created_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.BotID, msg.PodID, msg.Role, msg.EventType, msg.Sender, nullableString(msg.SenderPodID),
