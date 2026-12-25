@@ -1285,11 +1285,8 @@ func (s *fakeStore) EnsureUser(ctx context.Context, id, username, role string) (
 	return model.User{ID: id, Username: username, Role: role}, nil
 }
 func (s *fakeStore) ListUsers(ctx context.Context) ([]model.User, error) { return nil, nil }
-func (s *fakeStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
-	return model.User{ID: id, Username: username, DisplayName: displayName, Email: email}, nil
-}
-func (s *fakeStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.User, error) {
-	return u, nil
+func (s *fakeStore) EditUser(context.Context, string, func(model.User, int) (model.UserChange, error)) (before, after model.User, err error) {
+	return before, after, nil
 }
 func (s *fakeStore) CountUsers(ctx context.Context) (int, error)        { return 0, nil }
 func (s *fakeStore) CountActiveAdmins(ctx context.Context) (int, error) { return 0, nil }

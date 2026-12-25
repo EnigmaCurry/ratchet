@@ -1708,8 +1708,9 @@ type Store interface {
 	GetUserByUsername(ctx context.Context, username string) (User, error)
 	EnsureUser(ctx context.Context, id, username, role string) (User, error)
 	ListUsers(ctx context.Context) ([]User, error)
-	UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (User, error)
-	UpdateUserAdmin(ctx context.Context, u User) (User, error)
+	// EditUser writes the settings that edit names, and no others, as EditPod does.
+	// activeAdmins counts the admins that are not disabled, at that moment too.
+	EditUser(ctx context.Context, id string, edit func(current User, activeAdmins int) (UserChange, error)) (before, after User, err error)
 	CountUsers(ctx context.Context) (int, error)
 	CountActiveAdmins(ctx context.Context) (int, error)
 	GetFirstActiveAdmin(ctx context.Context) (User, error)

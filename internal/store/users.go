@@ -170,55 +170,107 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]model.User, error) {
 	return out, rows.Err()
 }
 
-// UpdateUserProfile updates a user's self-service customizable profile fields.
-func (s *SQLiteStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
+// EditUser writes the settings of a user that edit names, as model.Store says.
+func (s *SQLiteStore) EditUser(ctx context.Context, id string, edit func(current model.User, activeAdmins int) (model.UserChange, error)) (before, after model.User, err error) {
 	id = strings.TrimSpace(id)
-	username = normalizeUsername(username)
-	if username == "" {
-		return model.User{}, fmt.Errorf("store: username must not be empty")
-	}
-	if len(username) > 128 {
-		return model.User{}, fmt.Errorf("store: username too long")
-	}
-	displayName = strings.TrimSpace(displayName)
-	if displayName == "" {
-		displayName = username
-	}
-	email = strings.TrimSpace(email)
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE users SET username = ?, display_name = ?, email = ?, updated_at = ? WHERE id = ?`,
-		username, displayName, email, toNanos(nowUTC()), id,
-	)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return model.User{}, fmt.Errorf("store: username %q already exists", username)
+		return before, after, err
+	}
+	defer tx.Rollback()
+	read := func(u *model.User) error {
+		err := scanUser(tx.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id), u)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
 		}
-		return model.User{}, err
+		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.User{}, ErrNotFound
+	if err := read(&before); err != nil {
+		return before, after, err
 	}
-	return s.GetUser(ctx, id)
+	var admins int
+	if err := tx.QueryRowContext(ctx, activeAdminsSQL).Scan(&admins); err != nil {
+		return before, after, err
+	}
+	c, err := edit(before, admins)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns []string
+	var args []any
+	set := func(column string, value any) { columns, args = append(columns, column), append(args, value) }
+	username := before.Username
+	if c.Username != nil {
+		if username = normalizeUsername(*c.Username); username == "" {
+			return before, after, fmt.Errorf("store: username must not be empty")
+		} else if len(username) > 128 {
+			return before, after, fmt.Errorf("store: username too long")
+		}
+		set("username", username)
+	}
+	if c.DisplayName != nil {
+		name := strings.TrimSpace(*c.DisplayName)
+		if name == "" {
+			name = username
+		}
+		set("display_name", name)
+	}
+	if c.Email != nil {
+		set("email", strings.TrimSpace(*c.Email))
+	}
+	if c.Role != nil {
+		set("role", normalizeUserRole(*c.Role))
+	}
+	if c.Disabled != nil {
+		set("disabled", boolInt(*c.Disabled))
+	}
+	if c.AllowPrivateLLMEndpoints != nil {
+		set("allow_private_llm_endpoints", boolInt(*c.AllowPrivateLLMEndpoints))
+	}
+	if c.MaxPods != nil {
+		set("max_pods", *c.MaxPods)
+	}
+	if c.MaxRunningPods != nil {
+		set("max_running_pods", *c.MaxRunningPods)
+	}
+	if c.MaxTotalCPUs != nil {
+		set("max_total_cpus", *c.MaxTotalCPUs)
+	}
+	if c.MaxTotalMemoryMB != nil {
+		set("max_total_memory_mb", *c.MaxTotalMemoryMB)
+	}
+	if len(columns) == 0 {
+		return before, before, tx.Commit()
+	}
+	set("updated_at", toNanos(nowUTC()))
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET `+strings.Join(columns, " = ?, ")+` = ? WHERE id = ?`, append(args, id)...); err != nil {
+		if isUniqueViolation(err) {
+			return before, after, fmt.Errorf("store: username %q already exists", username)
+		}
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
 }
 
-// UpdateUserAdmin updates admin-managed role, disabled flag, and resource quotas.
+// UpdateUserProfile writes the three settings of a profile. For tests; see EditUser.
+func (s *SQLiteStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
+	_, u, err := s.EditUser(ctx, id, func(model.User, int) (model.UserChange, error) {
+		return model.UserChange{Username: &username, DisplayName: &displayName, Email: &email}, nil
+	})
+	return u, err
+}
+
+// UpdateUserAdmin writes all settings that are an admin's. For tests; see EditUser.
 func (s *SQLiteStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.User, error) {
-	u.ID = strings.TrimSpace(u.ID)
-	if u.ID == "" {
-		return model.User{}, fmt.Errorf("store: user id must not be empty")
-	}
-	u.Role = normalizeUserRole(u.Role)
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE users SET role = ?, disabled = ?, allow_private_llm_endpoints = ?, max_pods = ?, max_running_pods = ?, max_total_cpus = ?, max_total_memory_mb = ?, updated_at = ? WHERE id = ?`,
-		u.Role, boolInt(u.Disabled), boolInt(u.AllowPrivateLLMEndpoints), u.MaxPods, u.MaxRunningPods, u.MaxTotalCPUs, u.MaxTotalMemoryMB, toNanos(nowUTC()), u.ID,
-	)
-	if err != nil {
-		return model.User{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.User{}, ErrNotFound
-	}
-	return s.GetUser(ctx, u.ID)
+	_, u, err := s.EditUser(ctx, u.ID, func(model.User, int) (model.UserChange, error) {
+		return model.UserChange{Role: &u.Role, Disabled: &u.Disabled, AllowPrivateLLMEndpoints: &u.AllowPrivateLLMEndpoints, MaxPods: &u.MaxPods,
+			MaxRunningPods: &u.MaxRunningPods, MaxTotalCPUs: &u.MaxTotalCPUs, MaxTotalMemoryMB: &u.MaxTotalMemoryMB}, nil
+	})
+	return u, err
 }
 
 // CountUsers returns the total number of registered user accounts.
@@ -230,10 +282,12 @@ func (s *SQLiteStore) CountUsers(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+const activeAdminsSQL = `SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0`
+
 // CountActiveAdmins returns the number of enabled admin accounts.
 func (s *SQLiteStore) CountActiveAdmins(ctx context.Context) (int, error) {
 	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0`).Scan(&n); err != nil {
+	if err := s.db.QueryRowContext(ctx, activeAdminsSQL).Scan(&n); err != nil {
 		return 0, err
 	}
 	return n, nil
