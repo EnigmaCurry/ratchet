@@ -75,8 +75,18 @@ func webhookSecretDoctorChecks(ctx context.Context, cfg config.Config) []doctorC
 	for _, warning := range webhookWarnings(faults) {
 		checks = append(checks, line("WARN", warning)...)
 	}
+	unread := ""
+	if n := faults.Unreadable; n > 0 {
+		unread = plural(n, "webhook secret") + " could not be read"
+	}
+	if checks == nil && unread != "" {
+		return line("PASS", fmt.Sprintf("every enabled webhook has a known mode and, if its secret can be read, one of at least %d characters; %s", model.MinWebhookSecret, unread))
+	}
 	if checks == nil {
 		return line("PASS", fmt.Sprintf("every enabled webhook has a secret of at least %d characters and a known mode", model.MinWebhookSecret))
+	}
+	if unread != "" {
+		checks = append(line("INFO", unread+", so not judged"), checks...)
 	}
 	return checks
 }

@@ -875,7 +875,8 @@ and the end do not count, so a secret of only those is refused too.
 
 A shorter secret that is stored keeps working, and the other settings of its webhook can be
 changed without a new one. The log of each start and `ratchet doctor` name the enabled
-webhooks that have one, but not the secret. One that cannot be read is not judged.
+webhooks that have one, but not the secret. One that cannot be read is not judged;
+`ratchet doctor` says how many these are.
 
 ```text
 [WARN] webhook-secrets        1 webhook with a short secret (under 16 characters), which still works but is easier to guess: "github" (id 6f1c..., Pod 0b7e...). ...
