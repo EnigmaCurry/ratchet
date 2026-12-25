@@ -105,6 +105,29 @@ export function followSkills(root, before, after) {
   }
 }
 
+// disabledSkills is stored, the disabled skills of a record, with what the user changed in
+// the boxes. A skill that the dialog does not list stays as it is.
+export function disabledSkills(root, stored) {
+  const changed = new Map([...root.querySelectorAll('input[name="skill"]')].filter(isTouched).map((el) => [el.value, el.checked]));
+  const kept = (stored || []).filter((name) => changed.get(name) !== true);
+  return [...kept, ...[...changed].filter(([name, on]) => !on && !kept.includes(name)).map(([name]) => name)];
+}
+
+// mergeConfig puts into stored, a config as the server has it now, what differs between now
+// and shown: the config that the form makes, and the one it made of the values it opened
+// with. known is the config that the form opened with. Unless chosen, the user set none of
+// the values, and one that someone else changed since stays.
+export function mergeConfig({ stored, known, shown, now, chosen }) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const out = { ...stored };
+  for (const key of new Set([...Object.keys(shown), ...Object.keys(now)])) {
+    if (same(now[key], shown[key]) || (!chosen && !same(stored[key], known[key]))) continue;
+    if (now[key] === undefined) delete out[key];
+    else out[key] = now[key];
+  }
+  return out;
+}
+
 // isChanged says whether the user changed a control of a form as it was made or last
 // followed the record.
 export function isChanged(el) {

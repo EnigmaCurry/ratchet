@@ -7,13 +7,13 @@ import vm from "node:vm";
 import * as settingsForm from "./settings-form.js";
 import { syncBashWritesNote } from "./bash-approval.js";
 
-const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave } = settingsForm;
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig } = settingsForm;
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
 
 // A form, as far as the dialogs look at it.
-const text = (name, value, tagName = "INPUT") => ({ name, type: tagName === "INPUT" ? "text" : "textarea", tagName, value, defaultValue: value, events: [], dispatchEvent(e) { this.events.push(e.type); }, closest: () => null });
+const text = (name, value, tagName = "INPUT") => ({ name, type: tagName === "INPUT" ? "text" : "textarea", tagName, value, defaultValue: value, events: [], dataset: {}, on: {}, addEventListener(type, f) { this.on[type] = f; }, dispatchEvent(e) { this.events.push(e.type); }, closest: () => null });
 const box = (name, checked, value = "on") => ({ ...text(name, value), type: "checkbox", checked, defaultChecked: checked });
 const select = (name, value) => ({ ...text(name, value, "SELECT"), type: "select-one", innerHTML: `options for ${value}`, defaultValue: undefined });
 const formOf = (...els) => ({
@@ -83,16 +83,39 @@ test("a save leaves out what nobody changed", () => {
   assert.deepEqual(leaveOutUnchanged({ name: "a", on: false, lock: 1, effort: "low" }, form, { lock: "auto_lock_hours" }), { on: false });
 });
 
+test("a skill that the dialog does not list stays disabled", () => {
+  const form = formOf(box("skill", true, "a"), box("skill", false, "b"), box("skill", false, "by the Pod"));
+  noteShown(form);
+  assert.deepEqual(disabledSkills(form, ["b", "gone"]), ["b", "gone"]);
+  form.els[0].checked = false;
+  form.els[1].checked = true;
+  assert.deepEqual(disabledSkills(form, ["b", "gone"]), ["gone", "a"]);
+  assert.deepEqual(disabledSkills(form, ["a", "gone"]), ["a", "gone"]);
+});
+
+test("the options of an avatar that were not set here stay as they are stored", () => {
+  const known = { ratchetTheme: "amber", ratchetColors: { a: 1 } };
+  const stored = { ratchetTheme: "lime", ratchetColors: { a: 2 }, shader: "s" };
+  // Another head alone: the options of that head are new, those of the old one stay.
+  assert.deepEqual(mergeConfig({ stored, known, shown: known, now: { ...known, preset: "agent" }, chosen: false }), { ...stored, preset: "agent" });
+  // The values that a head starts with do not replace those that someone set meanwhile.
+  assert.deepEqual(mergeConfig({ stored: { preset: "guard" }, known: {}, shown: {}, now: { preset: "agent", shape: "oval" }, chosen: false }), { preset: "guard", shape: "oval" });
+  // One option, set here, and one taken away.
+  assert.deepEqual(mergeConfig({ stored, known, shown: { ...known, headShape: "crt" }, now: { ratchetTheme: "red", headShape: "crt" }, chosen: true }), { ratchetTheme: "red", shader: "s" });
+});
+
 // tab is a browser tab with the dialog of bot b1 open. It shows what the tab knew of it.
 function tab(known) {
   const kv = (t) => Object.fromEntries(t.split("\n").filter(Boolean).map((l) => l.split("=")));
-  const render = (b) => formOf(text("name", b.name), text("description", b.description), text("system_prompt", b.system_prompt, "TEXTAREA"), Object.assign(text("env", Object.entries(b.env).map((e) => e.join("=")).join("\n"), "TEXTAREA"), { id: "bot-env" }));
+  const render = (b) => formOf(text("name", b.name), Object.assign(text("display_name", b.display_name || ""), { id: "bot-display-name-input" }), ...(b.skills || []).map((n) => box("skill", !(b.disabled_skills || []).includes(n), n)), Object.assign(text("rat_theme", JSON.parse(b.avatar_config || "{}").ratchetTheme || ""), { id: "bot-rat-theme" }), text("description", b.description), text("system_prompt", b.system_prompt, "TEXTAREA"), Object.assign(text("env", Object.entries(b.env).map((e) => e.join("=")).join("\n"), "TEXTAREA"), { id: "bot-env" }));
   const p = {
     ...settingsForm, syncBashWritesNote: (_el, b) => { p.note = b.bash_writes_note || ""; }, note: "", sent: [], bot: known, structuredClone, setTimeout: (f) => { p.later = f; return 1; }, clearTimeout() {}, Event,
     document: { activeElement: null, querySelector: () => null, createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
     findBot: () => p.bot, findPodForBot: () => ({ id: "p1" }), isPodLocked: () => false, openBotModal: render, esc: String, kvToObj: kv, toast: (m) => { p.toasted = m; },
-    collectBotBody: (f) => ({ name: f.get("name").value, description: f.get("description").value, system_prompt: f.get("system_prompt").value, env: kv(f.get("env").value) }),
-    api: async (_url, { body }) => {
+    parseAvatarConfigObject: (t) => JSON.parse(t || "{}"),
+    collectBotBody: (f) => ({ disabled_skills: disabledSkills(f, f._botRecord.disabled_skills), avatar_config: JSON.stringify({ ...JSON.parse(f._botRecord.avatar_config || "{}"), ratchetTheme: f.get("rat_theme").value }), display_name: f.get("display_name").value, name: f.get("name").value, description: f.get("description").value, system_prompt: f.get("system_prompt").value, env: kv(f.get("env").value) }),
+    api: async (_url, { body } = {}) => {
+      if (!body) return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}) };
       p.sent.push(JSON.parse(JSON.stringify(body)));
       if (p.fail) throw p.fail;
       return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}), ...body };
@@ -169,6 +192,28 @@ test("what the dialog loads into a field is not sent, what the user changed mean
   p.settle(p.form, () => { p.form.get("system_prompt").value = "filled in"; });
   await p.save();
   assert.deepEqual(p.sent, [{ description: "mine" }]);
+});
+
+test("a skill or an avatar option saved without events changes only itself", async () => {
+  const p = tab({ ...EMPTY, skills: ["s1", "s2"], disabled_skills: ["unlisted"], avatar_config: '{"ratchetTheme":"amber"}' });
+  p.server = { disabled_skills: ["unlisted", "s2", "unlisted 2"], avatar_config: '{"ratchetTheme":"amber","chestIcon":"bolt"}' };
+  p.form.els.find((el) => el.value === "s1").checked = false;
+  p.form.get("rat_theme").value = "red";
+  await p.save();
+  assert.deepEqual(p.sent, [{ disabled_skills: ["unlisted", "s2", "unlisted 2", "s1"], avatar_config: '{"ratchetTheme":"red","chestIcon":"bolt"}' }]);
+  assert.equal(p.form.els.find((el) => el.value === "s2").checked, false, "the box follows");
+  await p.save();
+  assert.equal(p.sent.length, 1, "it is not sent again");
+});
+
+test("nor is it sent again from a dialog that was closed", async () => {
+  const p = tab({ ...EMPTY, skills: ["s1"], disabled_skills: ["unlisted"] });
+  p.server = { disabled_skills: ["unlisted", "more"] };
+  p.form.els.find((el) => el.value === "s1").checked = false;
+  p.form.isConnected = false;
+  await p.save();
+  await p.save();
+  assert.deepEqual(p.sent, [{ disabled_skills: ["unlisted", "more", "s1"] }]);
 });
 
 test("the heading of a Pod's dialog follows its name, also of a locked Pod", () => {

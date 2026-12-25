@@ -34,7 +34,7 @@ import {
 } from "/bash-approval.js";
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
-  leaveOutUnchanged, showStaleSave,
+  leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -23603,6 +23603,7 @@ function openBotModal(existing, podId, opts = {}) {
         const res = await api(`/api/skills?${params}`);
         loaded(() => {
           listEl.innerHTML = renderSkillChecks(res.skills || []);
+          noteShown(listEl);
           listEl.closest("[data-skill-section]").dataset.loaded = "1";
         });
       } catch (e) {
@@ -27769,15 +27770,14 @@ function collectBotBody(form) {
   const botId = form.dataset.botId || "";
   const body = collectBot(form);
   const skillSection = form.querySelector("[data-skill-section]");
-  if (skillSection && skillSection.dataset.loaded === "1") {
+  if (botId) {
+    body.disabled_skills = disabledSkills(form, (form._botRecord || findBot(botId) || {}).disabled_skills);
+  } else if (skillSection && skillSection.dataset.loaded === "1") {
     const disabled = [];
     $$('input[name="skill"]', form).forEach((cb) => {
       if (!cb.checked) disabled.push(cb.value);
     });
     body.disabled_skills = disabled;
-  } else if (botId) {
-    const ex = form._botRecord || findBot(botId);
-    body.disabled_skills = ex ? ex.disabled_skills || [] : [];
   }
   return body;
 }
@@ -27809,7 +27809,7 @@ function wireBotAutosave(form, bot) {
   form._botRecord = structuredClone({ ...bot, tasks: [] });
   noteShown(form);
   const st = { form, botId: form.dataset.botId, saved: collectBotBody(form), timer: 0, saving: false, again: false, waits: false, savedAny: false };
-  botAutosave = st;
+  botAutosave = form._botAutosave = st;
   const schedule = (ms) => {
     clearTimeout(st.timer);
     st.timer = setTimeout(() => void runBotAutosave(st), ms);
@@ -27832,7 +27832,7 @@ function wireBotAutosave(form, bot) {
 // settleBotForm lets fn change fields of the form that the user did not: what is not the
 // user's own change by then counts as saved, and is not sent.
 function settleBotForm(form, fn) {
-  const st = botAutosave && botAutosave.form === form ? botAutosave : null;
+  const st = form && form._botAutosave;
   if (!st) {
     fn();
     return;
@@ -27898,6 +27898,20 @@ function resetBotModelFields(st) {
   st.again = true; // what else was changed is still to be saved
 }
 
+// onLatestBot makes a save fit what the server has by now. The disabled skills and the avatar's
+// options are each stored as a whole: only what was changed in the dialog changes in them.
+async function onLatestBot(st, body) {
+  if (!("disabled_skills" in body || "avatar_config" in body)) return;
+  const chosen = touched(st.form).some((el) => el.dataset.ratColor || /^(ge_|rat_|phosphor_)/.test(el.name) || el.id === "bot-rat-chest-svg");
+  const known = st.form._botRecord;
+  const latest = await api(`/api/bots/${encodeURIComponent(st.botId)}`);
+  if ("disabled_skills" in body) body.disabled_skills = disabledSkills(st.form, latest.disabled_skills);
+  if ("avatar_config" in body && (latest.avatar_config || "") !== (known.avatar_config || "")) {
+    const [stored, was, shown, now] = [latest.avatar_config, known.avatar_config, st.saved.avatar_config, body.avatar_config].map(parseAvatarConfigObject);
+    body.avatar_config = JSON.stringify(mergeConfig({ stored, known: was, shown, now, chosen }));
+  }
+}
+
 async function runBotAutosave(st) {
   clearTimeout(st.timer);
   st.timer = 0;
@@ -27921,6 +27935,7 @@ async function runBotAutosave(st) {
   st.saving = true;
   if (botAutosave === st) setBotAutosaveStatus("Saving…");
   try {
+    await onLatestBot(st, body);
     let updated;
     try {
       updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
@@ -27940,16 +27955,20 @@ async function runBotAutosave(st) {
         throw e;
       }
     }
-    Object.assign(st.saved, body);
-    for (const [el, value] of sent) el._shown = value;
+    for (const key of Object.keys(body)) st.saved[key] = now[key];
     st.savedAny = true;
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
-    if (updated && typeof updated === "object") {
-      if (bot) takeRecord(bot, updated, BOT_FIELDS);
-      if (botAutosave === st) followOpenBotDialog();
-    }
+    settleBotForm(st.form, () => {
+      for (const [el, value] of sent) el._shown = value;
+      const known = st.form._botRecord;
+      if (updated && typeof updated === "object") {
+        if (bot) takeRecord(bot, updated, BOT_FIELDS);
+        if (botAutosave === st) followOpenBotDialog();
+      }
+      if (known && st.form._botRecord === known) Object.assign(known, body); // a closed dialog follows nothing
+    });
     const builtinEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-builtin-system-prompt") : null;
     const podId = (st.form && st.form.dataset && st.form.dataset.podId) || (bot && bot.pod_id) || "";
     if (builtinEl && builtinEl.isConnected && podId && "disable_auto_tasks" in body) {
