@@ -433,3 +433,35 @@ func TestUnlockDuringLock(t *testing.T) {
 	}
 	h.want("in all", "lock p", "cancel p")
 }
+
+// What an earlier process left in an encrypted Pod is ended before the first unlock, or at
+// the start, but never in a Pod that is unlocked by then.
+func TestLockedAtStart(t *testing.T) {
+	h := newAutoLockHarness(t)
+	h.lockSlots = make(chan struct{}, 1)
+	began, goOn := make(chan string, 1), make(chan struct{})
+	h.lock = func(podID string) error {
+		if len(h.noted()) == 1 {
+			began <- podID
+			<-goOn
+		}
+		return nil
+	}
+	h.open("early")
+	h.LockedAtStart([]model.Pod{{ID: "a", Encrypted: true}, {ID: "b", Encrypted: true}, {ID: "plain"}, {ID: "early", Encrypted: true}})
+	h.start(time.Hour)
+	first := <-began
+	other := map[string]string{"a": "b", "b": "a"}[first]
+	if err := soon(t, "unlock", async(func() error { return h.unlock(t.Context(), other) })); err != nil {
+		t.Error(err)
+	}
+	close(goOn)
+	for end := time.Now().Add(10 * time.Second); len(h.SweepExpired()) > 0 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	h.want("in all", "lock "+first, "lock "+other, "cancel "+other)
+	if !h.usable(other) || !h.usable("early") {
+		t.Error("an unlocked Pod was locked")
+	}
+}

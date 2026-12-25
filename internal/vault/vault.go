@@ -100,7 +100,7 @@ type Vault struct {
 	readPod        func(ctx context.Context, podID string) (model.Pod, error)
 	onLock         func(podID string) error // see OnLock
 	unlocked       map[string]*unlockedPodEntry
-	due            map[string]struct{} // locked by the end of their time or LockPodAndFinish, and onLock is still to be done
+	due            map[string]struct{} // locked by the end of their time, LockPodAndFinish or LockedAtStart, and onLock is still to be done
 	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
 	locking        map[string]struct{} // the Pods that lockExpired has begun with
 	lockSlots      chan struct{}       // of maxLockWork
@@ -600,11 +600,26 @@ func (v *Vault) OnLock(fn func(podID string) error) {
 	v.onLock = fn
 }
 
-// StartAutoLocker runs a background loop that locks expired unlocked Pods (see OnLock).
+// LockedAtStart is for the start of the process, with all Pods: what an earlier process left
+// running in an encrypted one is still to be ended, by the auto-locker or before its first
+// unlock. A Pod that is unlocked already is left alone.
+func (v *Vault) LockedAtStart(pods []model.Pod) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, p := range pods {
+		if _, unlocked := v.unlocked[p.ID]; p.Encrypted && !unlocked {
+			v.due[p.ID] = struct{}{}
+		}
+	}
+}
+
+// StartAutoLocker runs a background loop that locks expired unlocked Pods (see OnLock), at
+// once for the first time.
 func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
+	v.lockExpired(ctx)
 	go func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()

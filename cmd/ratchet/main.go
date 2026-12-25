@@ -435,15 +435,12 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_services", PodID: ev.PodID, Payload: ev})
 	})
 	sb.StartReaper(ctx)
-	vt.StartAutoLocker(ctx, 15*time.Second)
 	if pods, perr := st.ListPods(ctx); perr == nil {
+		vt.LockedAtStart(pods)
 		go func(pods []model.Pod) {
 			for _, p := range pods {
-				// Every encrypted Pod starts locked on Ratchet startup/restart:
-				// immediately tear down any leftover container from a previous daemon run.
 				if p.Encrypted {
-					_ = sb.ResetPodVM(ctx, p)
-					continue
+					continue // see LockedAtStart
 				}
 				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
 					_ = sb.ResetPodVM(ctx, p)
@@ -453,6 +450,7 @@ func main() {
 			}
 		}(pods)
 	}
+	vt.StartAutoLocker(ctx, 15*time.Second)
 	if err := engine.Start(ctx); err != nil {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}
