@@ -205,6 +205,21 @@ func insertEvent(ctx context.Context, exe dbExecer, ev model.MailboxEvent, paylo
 	return nil
 }
 
+// updateEventPayload gives a stored event that a turn works on another payload (sealed if
+// need be), or refuses with model.ErrBotArchived.
+func updateEventPayload(ctx context.Context, exe dbExecer, ev model.MailboxEvent, payload string) error {
+	res, err := exe.ExecContext(ctx, `UPDATE mailbox_events SET payload_json = ? WHERE id = ? AND status <> ?`, payload, ev.ID, model.MailboxDropped)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return model.ErrBotArchived
+	}
+	return nil
+}
+
 // markEventAppended notes in an event's payload that its message is in the log, under
 // seq, so that whoever takes the event again does not store the message again.
 func markEventAppended(ctx context.Context, tx *sql.Tx, id string, seq int64, encFlag bool, dek []byte) error {

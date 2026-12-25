@@ -48,6 +48,72 @@ func (h *realRecoveryHarness) approved(t *testing.T, id string) model.MailboxEve
 	return ev
 }
 
+// The bot is told that an approved command did not run, and its turn is then cut short. It
+// is not told again, and the command does not run after all.
+func TestNotRunIsToldOnce(t *testing.T) {
+	for _, cause := range []string{"claim fails", "lock"} {
+		for _, then := range []string{"three budget pauses", "ended but not archived"} {
+			t.Run(cause+", "+then, func(t *testing.T) {
+				ctx := context.Background()
+				h := newRealRecoveryHarness(t)
+				eng := h.newEngine()
+				st := &faultStore{SQLiteStore: h.st}
+				eng.deps.Store = st
+				pod, id := openCard(t, h, eng)
+				inCall, goOn := make(chan struct{}), make(chan struct{})
+				h.llm.mu.Lock()
+				if then == "three budget pauses" {
+					spent := &model.GrantBudgetExceededError{ModelRowID: "m1", PauseReason: "exhausted", TokenLimit: 1, TokensUsed: 2, BudgetPeriod: "day", ResetAt: time.Now().Add(time.Hour)}
+					h.llm.errs = []error{spent, spent, spent}
+				} else {
+					h.llm.onCall = func(n int, _ model.ChatRequest) {
+						if n == 2 {
+							close(inCall)
+							<-goOn
+						}
+					}
+				}
+				h.llm.mu.Unlock()
+				h.approved(t, id)
+				if cause == "lock" {
+					h.vt.LockPod("p")
+				} else {
+					f := func(what string) error {
+						if what == "claim" {
+							return errBrokenStore
+						}
+						return nil
+					}
+					st.fail.Store(&f)
+				}
+				h.unlock(pod, eng)
+				if then == "three budget pauses" {
+					for n := 2; n <= 4; n++ {
+						waitFor(t, func() bool {
+							p, err := h.st.GetBotBudgetPause(ctx, "b")
+							return err == nil && p != nil && h.llm.requestCount() == n && !h.isRunning(eng, "b")
+						}, "the pause")
+						st.fail.Store(nil)
+						eng.ResumeBudgetPausedForGrant(ctx, "u1", "m1")
+					}
+				} else {
+					<-inCall
+					st.fail.Store(nil)
+					release := eng.EndBot("b")
+					close(goOn)
+					release()
+				}
+				waitFor(t, func() bool {
+					log := h.log(t, "b")
+					return log[len(log)-1].Content == "done" && !h.isRunning(eng, "b")
+				}, "the bot to answer")
+				waitIdle(t, h, eng, "b")
+				h.outcome(t, "b", id, "did NOT run", 0, model.BashApprovalStatusCancelled)
+			})
+		}
+	}
+}
+
 // Nothing that was approved before an unlock of an encrypted Pod runs after it, however the
 // Pod came to be locked, also if the bot is woken the moment the key is there.
 func TestUnlockCancelsApprovedCommand(t *testing.T) {

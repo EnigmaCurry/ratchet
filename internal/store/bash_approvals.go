@@ -674,7 +674,7 @@ func (s *SQLiteStore) decideBashApproval(ctx context.Context, id, botID, targetS
 	raw.decidedBy = decidedBy
 	raw.decidedAt = nowNanos
 	apr := raw.toModel(payload)
-	if err := writeApprovalRecord(ctx, tx, apr, record, encFlag, dek); err != nil {
+	if err := writeApprovalRecord(ctx, tx, apr, record, insertEvent, encFlag, dek); err != nil {
 		return model.BashApproval{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -684,7 +684,8 @@ func (s *SQLiteStore) decideBashApproval(ctx context.Context, id, botID, targetS
 }
 
 // writeApprovalRecord writes what record makes of apr, sealed with dek if encFlag is set.
-func writeApprovalRecord(ctx context.Context, tx *sql.Tx, apr model.BashApproval, record model.BashApprovalRecorder, encFlag bool, dek []byte) error {
+// putEvent stores the event: insertEvent, or updateEventPayload.
+func writeApprovalRecord(ctx context.Context, tx *sql.Tx, apr model.BashApproval, record model.BashApprovalRecorder, putEvent func(context.Context, dbExecer, model.MailboxEvent, string) error, encFlag bool, dek []byte) error {
 	if record == nil {
 		return nil
 	}
@@ -699,7 +700,7 @@ func writeApprovalRecord(ctx context.Context, tx *sql.Tx, apr model.BashApproval
 				return err
 			}
 		}
-		if err := insertEvent(ctx, tx, *rec.Event, payload); err != nil {
+		if err := putEvent(ctx, tx, *rec.Event, payload); err != nil {
 			return err
 		}
 	}
@@ -815,7 +816,52 @@ func (s *SQLiteStore) MarkBashApprovalInterrupted(ctx context.Context, id string
 	if _, err := tx.ExecContext(ctx, `UPDATE bash_approvals SET status = ? WHERE id = ?`, raw.status, id); err != nil {
 		return err
 	}
-	if err := writeApprovalRecord(ctx, tx, raw.toModel(payload), record, encFlag, dek); err != nil {
+	if err := writeApprovalRecord(ctx, tx, raw.toModel(payload), record, insertEvent, encFlag, dek); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CancelUnstartedBashApproval cancels an approved command that will not run, together with
+// the notice of it: ev, the event that was to run it, becomes the event of that notice. One
+// that is cancelled already keeps its DecidedBy. On a locked encrypted Pod it returns
+// model.ErrPodLocked.
+func (s *SQLiteStore) CancelUnstartedBashApproval(ctx context.Context, id string, ev model.MailboxEvent, cancelledBy string, now time.Time, record model.BashApprovalRecorder) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var encInt int
+	if err := tx.QueryRowContext(ctx, `SELECT encrypted FROM pods WHERE id = ?`, ev.PodID).Scan(&encInt); err != nil {
+		return err
+	}
+	encFlag, dek, err := s.resolveDEK(ev.PodID, encInt != 0)
+	if err != nil {
+		return err
+	}
+	defer vault.ZeroBytes(dek)
+	apr := model.BashApproval{ID: id}
+	raw, err := scanRawBashApproval(tx.QueryRowContext(ctx, `SELECT `+bashApprovalColumns+` FROM bash_approvals WHERE id = ?`, id))
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	} else if err == nil {
+		switch raw.status {
+		case model.BashApprovalStatusApproved:
+			raw.status, raw.decidedBy, raw.decidedAt = model.BashApprovalStatusCancelled, cancelledBy, toNanos(now)
+			if _, err := tx.ExecContext(ctx, `UPDATE bash_approvals SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?`,
+				raw.status, raw.decidedBy, raw.decidedAt, id); err != nil {
+				return err
+			}
+		case model.BashApprovalStatusCancelled:
+		default:
+			return model.ErrBashApprovalNotApproved
+		}
+		if payload, err := openApprovalPayload(encFlag, dek, raw.podID, raw.payloadRaw); err == nil {
+			apr = raw.toModel(payload)
+		}
+	}
+	if err := writeApprovalRecord(ctx, tx, apr, record, updateEventPayload, encFlag, dek); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -876,7 +922,7 @@ func (s *SQLiteStore) ExpireBashApproval(ctx context.Context, id string, now tim
 	raw.decidedBy = "system:timeout"
 	raw.decidedAt = nowNanos
 	apr := raw.toModel(payload)
-	if err := writeApprovalRecord(ctx, tx, apr, record, encFlag, dek); err != nil {
+	if err := writeApprovalRecord(ctx, tx, apr, record, insertEvent, encFlag, dek); err != nil {
 		return model.BashApproval{}, false, err
 	}
 	if err := tx.Commit(); err != nil {

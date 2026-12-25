@@ -623,10 +623,15 @@ func (e *Engine) approvalNotice(pod model.Pod, apr model.BashApproval, decidedBy
 // addRefusal adds to rec the notice that a command did not run, and the event for it.
 func (e *Engine) addRefusal(rec *model.BashApprovalRecord, pod model.Pod, apr model.BashApproval, decidedBy, body string, now time.Time) {
 	ev := approvalEvent(apr, decidedBy, now)
+	e.addNotice(rec, ev, parseInboxPayload(ev.Payload), pod, apr, decidedBy, body, now)
+}
+
+// addNotice adds to rec a notice of what became of apr, and ev, of which p is the payload,
+// as the event for it.
+func (e *Engine) addNotice(rec *model.BashApprovalRecord, ev model.MailboxEvent, p inboxPayload, pod model.Pod, apr model.BashApproval, decidedBy, body string, now time.Time) {
 	notice := e.approvalNotice(pod, apr, decidedBy, body, now)
 	// The payload carries the text too: compaction can take the message out of the prompt.
-	p := parseInboxPayload(ev.Payload)
-	p.Content = notice.Content
+	p.Content, p.ApprovalDecision = notice.Content, apr.Status
 	ev.Payload, _ = json.Marshal(p)
 	notice.OfEvent = ev.ID
 	rec.Messages, rec.Event = append(rec.Messages, notice), &ev
@@ -808,36 +813,42 @@ func (e *Engine) claimApproved(ctx context.Context, aprStore model.BashApprovalS
 
 // notStarted handles an approved command that could not be claimed because of cause. It
 // reports whether the bot has something to go on with: the output of the command if it ran
-// in a turn that was cut short, or the notice, stored here, that it did not run. It returns
-// an error if the event must be kept.
+// in a turn that was cut short, or the notice, stored here, that it did not run. With that
+// notice the approval ends and ev becomes its event, so the bot is told once and the
+// command cannot run later. It returns an error if the event must be kept.
 func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStore, pod model.Pod, ev *model.MailboxEvent, p inboxPayload, cause error) (told bool, err error) {
 	if errors.Is(cause, model.ErrPodLocked) {
 		return false, cause
 	}
 	why := "it could not be started (" + cause.Error() + ")"
-	command := ""
 	apr, err := aprStore.GetBashApproval(ctx, p.ApprovalID)
 	switch {
 	case errors.Is(err, model.ErrPodLocked):
 		return false, err
-	case err != nil:
-		apr = model.BashApproval{ID: p.ApprovalID, BotID: ev.BotID, PodID: ev.PodID, Payload: model.BashApprovalPayload{ChainID: ev.ChainID, HopCount: ev.HopCount}}
+	case err != nil: // told without the command
 	case apr.Status == model.BashApprovalStatusExecuted, apr.Status == model.BashApprovalStatusRunning && e.isExecuting(apr.ID):
 		return true, nil
 	case cancelledByLock(apr):
 		why = "it was cancelled because the Pod was locked"
-	case apr.Status != model.BashApprovalStatusApproved && apr.Status != model.BashApprovalStatusRunning:
+	case apr.Status != model.BashApprovalStatusApproved:
 		return false, nil
 	}
-	if apr.Payload.Command != "" {
-		command = fmt.Sprintf("\nCommand (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
-	}
-	notice := e.approvalNotice(pod, apr, p.Sender, fmt.Sprintf("Approved command (%s) did NOT run: %s.%s", apr.ID, why, command), e.now())
-	saved, err := e.deps.Store.AppendMessage(ctx, notice)
-	if err != nil {
+	var rec model.BashApprovalRecord
+	now := e.now()
+	if err := aprStore.CancelUnstartedBashApproval(ctx, p.ApprovalID, *ev, "system:not_started", now, func(apr model.BashApproval) *model.BashApprovalRecord {
+		apr.BotID, apr.PodID, apr.Status = ev.BotID, ev.PodID, model.BashApprovalStatusCancelled
+		apr.Payload.ChainID, apr.Payload.HopCount = ev.ChainID, ev.HopCount
+		body := fmt.Sprintf("Approved command (%s) did NOT run: %s.", apr.ID, why)
+		if apr.Payload.Command != "" {
+			body += fmt.Sprintf("\nCommand (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+		}
+		e.addNotice(&rec, *ev, p, pod, apr, p.Sender, body, now)
+		return &rec
+	}); err != nil {
 		return false, cause
 	}
-	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: ev.BotID, Payload: saved})
+	ev.Payload = rec.Event.Payload
+	e.publishApprovalRecord(&rec)
 	return true, nil
 }
 

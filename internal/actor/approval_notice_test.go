@@ -232,6 +232,13 @@ func (s *faultStore) AppendMessage(ctx context.Context, m model.Message) (model.
 	return s.SQLiteStore.AppendMessage(ctx, m)
 }
 
+func (s *faultStore) CancelUnstartedBashApproval(ctx context.Context, id string, ev model.MailboxEvent, by string, now time.Time, rec model.BashApprovalRecorder) error {
+	if err := s.err("message"); err != nil {
+		return err
+	}
+	return s.SQLiteStore.CancelUnstartedBashApproval(ctx, id, ev, by, now, rec)
+}
+
 // The store fails as an approved command is to run. It runs once after all, or the bot is
 // told that it did not.
 func TestApprovedCommandWhenStoreFails(t *testing.T) {

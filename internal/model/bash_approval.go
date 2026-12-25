@@ -509,6 +509,11 @@ type BashApprovalStore interface {
 	MarkBashApprovalExecuted(ctx context.Context, id string) error
 	// MarkBashApprovalInterrupted fails with ErrBashApprovalNotApproved if it is not running.
 	MarkBashApprovalInterrupted(ctx context.Context, id string, record BashApprovalRecorder) error
+	// CancelUnstartedBashApproval ends an approved command that will not run. The recorded
+	// event is ev, which is stored already, with the payload it gets. The approval that
+	// record gets has only an ID if it cannot be read. Fails with
+	// ErrBashApprovalNotApproved if it is neither approved nor cancelled.
+	CancelUnstartedBashApproval(ctx context.Context, id string, ev MailboxEvent, cancelledBy string, now time.Time, record BashApprovalRecorder) error
 	ExpireBashApproval(ctx context.Context, id string, now time.Time, record BashApprovalRecorder) (BashApproval, bool, error)
 	ListExpiredPendingBashApprovalRefs(ctx context.Context, podID string, now time.Time) ([]BashApprovalRef, error)
 	ListRunningBashApprovalRefs(ctx context.Context, podID string) ([]BashApprovalRef, error)
