@@ -540,13 +540,17 @@ func (m *SandboxManager) DialPodCDP(ctx context.Context, pod model.Pod, wake boo
 
 // StopPodCDP terminates any running Pod-local headless Chromium process and
 // cleans up its /tmp profile and HOME/XDG dirs. It never wakes a sleeping Pod
-// and never touches the Vault keyring.
+// and never touches the Vault keyring. It gives up when ctx ends.
 func (m *SandboxManager) StopPodCDP(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
-	ps.cdpMu.Lock()
+	if err := ps.cdpMu.lockWithin(ctx); err != nil {
+		return err
+	}
 	defer ps.cdpMu.Unlock()
 
-	ps.mu.Lock()
+	if err := ps.mu.lockWithin(ctx); err != nil {
+		return err
+	}
 	ps.cdpPort = 0
 	ps.mu.Unlock()
 

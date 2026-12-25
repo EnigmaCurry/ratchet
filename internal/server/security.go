@@ -1025,6 +1025,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
 		return
 	}
+	r = r.WithContext(s.deps.Vault.UnlockBegins(r.Context()))
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1074,7 +1075,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 
 	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(r.Context(), pod, vaultPriv, method, usedCredIDB64)
 	if errors.Is(err, vault.ErrStaysLocked) {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	if err != nil {
@@ -1155,29 +1156,15 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 	// Pod DEK so stale approvals never auto-run on a future unlock and their
 	// cancelled decision rows can still be written sealed to the timeline
 	// (pending rows remain sealed intact).
-	cancelApproved := func() {
-		ctx := context.WithoutCancel(r.Context())
-		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
-			aprActor.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_locked")
-		} else if aprStore := s.bashApprovalStore(); aprStore != nil {
-			_, _ = aprStore.CancelApprovedBashApprovalsByPod(ctx, pod.ID, "system:pod_locked", time.Now().UTC())
-		}
+	ctx := context.WithoutCancel(r.Context())
+	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+		aprActor.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_locked")
+	} else if aprStore := s.bashApprovalStore(); aprStore != nil {
+		_, _ = aprStore.CancelApprovedBashApprovalsByPod(ctx, pod.ID, "system:pod_locked", time.Now().UTC())
 	}
-	cancelApproved()
-	s.deps.Vault.LockPod(pod.ID)
-	cancelApproved() // those approved between the two
-	// Unmount the plaintext workspace at once, before anything that may
-	// wait (ResetPodVM waits for the Pod's lock).
-	if d, ok := s.deps.Sandbox.(encryptedWorkspaceDetacher); ok {
-		d.DetachEncryptedWorkspace(r.Context(), pod)
-	}
-	s.podSSH.ClosePod(pod.ID)
-	s.ClosePodPreviewTunnels(pod.ID)
-	s.ClosePodCDPSessions(pod.ID)
-	s.purgePodTTSSummaries(r.Context(), pod.ID)
-	if s.deps.Sandbox != nil {
-		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
-	}
+	// The rest is finishPodLock's, also for what was approved since. What of it fails is
+	// tried again by the auto-locker, which logs it.
+	_ = s.deps.Vault.LockPodAndFinish(pod.ID)
 	st := s.podVMStatus(r.Context(), pod)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
@@ -1348,10 +1335,4 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 		resp["recovery_key"] = recoveryKey
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// encryptedWorkspaceDetacher is the sandbox's DetachEncryptedWorkspace:
-// unmount an encrypted Pod's plaintext without waiting for the Pod's lock.
-type encryptedWorkspaceDetacher interface {
-	DetachEncryptedWorkspace(ctx context.Context, pod model.Pod)
 }

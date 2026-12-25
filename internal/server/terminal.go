@@ -312,13 +312,9 @@ func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.SetPodUnlockOrigin(pod.ID, "webauthn", credIDB64)
 	}
 
-	until, err := s.deps.Vault.ReupPodUnlock(pod, time.Duration(req.Hours*float64(time.Hour)))
+	until, err := s.reupPodUnlock(r.Context(), pod.ID, time.Duration(req.Hours*float64(time.Hour)))
 	if err != nil {
-		if errors.Is(err, model.ErrPodLocked) {
-			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
-		} else {
-			writeError(w, http.StatusInternalServerError, err.Error())
-		}
+		s.writeStoreError(w, err)
 		return
 	}
 	s.publishPodVMStatus(r.Context(), pod)
@@ -327,6 +323,17 @@ func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 		"unlocked_until":    until,
 		"auto_lock_seconds": s.deps.Vault.PodAutoLockSeconds(pod),
 	})
+}
+
+// reupPodUnlock is the Vault's ReupPodUnlock with the Pod as it is stored now: the key check
+// before it takes time, and the Pod's auto-lock time can have been changed meanwhile.
+func (s *Server) reupPodUnlock(ctx context.Context, podID string, minDuration time.Duration) (time.Time, error) {
+	defer s.lockPodAutoLock(podID)()
+	pod, err := s.deps.Store.GetPod(ctx, podID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return s.deps.Vault.ReupPodUnlock(pod, minDuration)
 }
 
 // wsBinaryWriter adapts a *wsConn into an io.Writer emitting binary frames.

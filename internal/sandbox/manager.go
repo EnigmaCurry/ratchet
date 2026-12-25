@@ -296,12 +296,12 @@ func (m *SandboxManager) fireBootErrorLocked(pod model.Pod, uerr error) {
 
 type podState struct {
 	key string // podKey, also before pod is known
-	mu  sync.Mutex
+	mu  waitMutex
 	// buildMu serializes per-Pod derived image builds without holding ps.mu
 	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
 	// never acquire ps.mu while holding ps.buildMu.
 	buildMu sync.Mutex
-	cdpMu   sync.Mutex
+	cdpMu   waitMutex
 	// shaderSlot is a one-slot semaphore serializing shader renders
 	// (RenderShaderPage) per Pod, so a waiter can give up when its ctx ends.
 	// Created by getPodState; never held while waiting for ps.mu.
@@ -5449,7 +5449,9 @@ func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid 
 // ResetPodVM removes the stateless container (and its ratchet-fw sidecar),
 // preserving the workspace volume. It goes on without its client, but the wait
 // for the Pod counts as part of it (removalContext): requests that their clients
-// gave up do not hold the Pod one after the other.
+// gave up do not hold the Pod one after the other. If whoever uses the Pod does not let go
+// of it in that time, it gives up. It returns an error if the container or the workspace of
+// an encrypted Pod may still be there.
 func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
@@ -5464,17 +5466,21 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()
-	ps.mu.Lock()
+	err := ps.mu.lockWithin(ctx)
 	doneAborting()
+	if err != nil {
+		return fmt.Errorf("sandbox: Pod %q is still in use: %w", podKey(pod), err)
+	}
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
 	// of another instance stops the reset before anything of this Pod's
 	// state is torn down (backlog #135).
+	var mounted error
 	if pod.Encrypted {
-		if err := m.stopCryptHelperLocked(ctx, pod); errors.Is(err, ErrForeignInstance) {
-			return err
+		if mounted = m.unmountCryptHelper(ctx, pod); errors.Is(mounted, ErrForeignInstance) {
+			return mounted
 		}
 	}
 	ids := m.podContainerIDs(ps, pod)
@@ -5505,6 +5511,9 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	resetStatsLocked(ps)
 	markJobsKilledLocked(ps)
 	m.fireVMStatus(m.reapedStatus(pod))
+	if mounted != nil && !m.cryptHelperGone(ctx, pod) { // not removed with the container either
+		return mounted
+	}
 	return nil
 }
 

@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // SetPreviewClock replaces the clock preview tickets and sessions use.
@@ -114,4 +116,17 @@ func (s *Server) FirewallWritePods() int {
 	s.firewallWrites.mu.Lock()
 	defer s.firewallWrites.mu.Unlock()
 	return len(s.firewallWrites.pods)
+}
+
+// CacheTTSSummary puts the summary of a bot's message into the cache.
+func (s *Server) CacheTTSSummary(botID, summary string) { s.cacheTTSSummary(botID+":1", summary) }
+
+// CachedTTSSummary is what the cache has for that message.
+func (s *Server) CachedTTSSummary(botID string) string {
+	summary, _ := s.cachedTTSSummary(botID + ":1")
+	return summary
+}
+
+func (s *Server) DeletePodAndResources(ctx context.Context, pod model.Pod) error {
+	return s.deletePodAndResources(ctx, pod)
 }

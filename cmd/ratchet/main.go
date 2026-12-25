@@ -437,45 +437,12 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_services", PodID: ev.PodID, Payload: ev})
 	})
 	sb.StartReaper(ctx)
-	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) error {
-		pod, gerr := st.GetPod(ctx, podID)
-		if errors.Is(gerr, store.ErrNotFound) {
-			return nil
-		}
-		if gerr != nil {
-			log.Printf("ratchet [WARN] auto-lock of pod %s is not finished, it stays locked: %v", podID, gerr)
-			return gerr
-		}
-		// The key is gone: unmount the plaintext workspace first.
-		sb.DetachEncryptedWorkspace(ctx, pod)
-		srv.ClosePodSSHSessions(podID)
-		srv.ClosePodPreviewTunnels(podID)
-		srv.ClosePodCDPSessions(podID)
-		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
-			for _, b := range bots {
-				engine.StopBot(b.ID)
-			}
-		}
-		if tasks, terr := st.ListTasksByPod(ctx, pod.ID); terr == nil {
-			for _, tk := range tasks {
-				engine.StopBot(tk.ID)
-			}
-		}
-		engine.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")
-		_ = sb.ResetPodVM(ctx, pod)
-		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
-			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})
-		}
-		return nil
-	})
 	if pods, perr := st.ListPods(ctx); perr == nil {
+		vt.LockedAtStart(pods)
 		go func(pods []model.Pod) {
 			for _, p := range pods {
-				// Every encrypted Pod starts locked on Ratchet startup/restart:
-				// immediately tear down any leftover container from a previous daemon run.
 				if p.Encrypted {
-					_ = sb.ResetPodVM(ctx, p)
-					continue
+					continue // see LockedAtStart
 				}
 				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
 					_ = sb.ResetPodVM(ctx, p)
@@ -485,6 +452,7 @@ func main() {
 			}
 		}(pods)
 	}
+	vt.StartAutoLocker(ctx, 15*time.Second)
 	if err := engine.Start(ctx); err != nil {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}
@@ -685,6 +653,8 @@ func runVaultReset(args []string) int {
 	}
 
 	if len(encPods) > 0 {
+		// Also if not all of it succeeds.
+		defer fmt.Println("If a Ratchet server is running, restart it now: until then it can still have the keys of the deleted Pods in memory (`just vault-reset` restarts it by itself).")
 		sb, serr := sandbox.NewManager(cfg)
 		if serr != nil {
 			fmt.Fprintf(os.Stderr, "ratchet vault-reset: warning: could not connect to Docker (%v); deleting DB records only\n", serr)

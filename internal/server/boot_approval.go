@@ -194,12 +194,21 @@ func (s *Server) lockPodLimits(podID string) (unlock func()) {
 	return sync.OnceFunc(p.limits.Unlock)
 }
 
-// podPolicyState has the lock of lockPodPolicy, that of lockPodLimits, and how often the
-// Pod's policy was saved, or found and relied on by an import, under the first.
+// lockPodAutoLock is held while a Pod's auto-lock time is saved, or read, and given to the
+// Vault, so that the Vault has the one that was saved last. Take it after the other two.
+func (s *Server) lockPodAutoLock(podID string) (unlock func()) {
+	p := s.podPolicy(podID)
+	p.autoLock.Lock()
+	return p.autoLock.Unlock
+}
+
+// podPolicyState has the locks of lockPodPolicy, lockPodLimits and lockPodAutoLock, and how
+// often the Pod's policy was saved, or found and relied on by an import, under the first.
 type podPolicyState struct {
 	sync.Mutex
-	limits  sync.Mutex
-	changes atomic.Int64
+	limits   sync.Mutex
+	autoLock sync.Mutex
+	changes  atomic.Int64
 }
 
 func (s *Server) podPolicy(podID string) *podPolicyState {

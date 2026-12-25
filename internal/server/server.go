@@ -189,6 +189,9 @@ func New(deps Deps) *Server {
 	if pcSetter, ok := deps.Actor.(interface{ SetPreviewController(model.PreviewController) }); ok {
 		pcSetter.SetPreviewController(s)
 	}
+	if deps.Vault != nil {
+		deps.Vault.OnLock(s.finishPodLock)
+	}
 	s.registerRoutes()
 	return s
 }
@@ -1696,15 +1699,14 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		if created.Encrypted && s.deps.Vault != nil {
 			s.deps.Vault.LockPod(created.ID)
 		}
-		_ = s.deps.Store.DeletePod(r.Context(), created.ID)
+		if derr := s.deps.Store.DeletePod(r.Context(), created.ID); derr == nil && s.deps.Vault != nil {
+			s.deps.Vault.ForgetPod(created.ID)
+		}
 		writeError(w, http.StatusInternalServerError, "create default bot: "+err.Error())
 		return
 	}
 
-	if created.Encrypted && len(initialDEK) == 32 && s.deps.Vault != nil {
-		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
-		created.Locked = false
-	}
+	created.Locked = s.isPodLocked(created) // its owner can have locked it since CreatePod
 	s.decoratePod(&created)
 	writeJSON(w, http.StatusCreated, created)
 	return created.ID
@@ -1842,7 +1844,13 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 
 	var before model.Pod // as it was when this was saved
 	applies := false     // its firewall policy
+	// Any other save leaves the Vault's time alone, which can be longer than the stored one
+	// after a "+24h".
+	namesAutoLock := existing.Encrypted && s.deps.Vault != nil && (body.Pod.AutoLockSeconds > 0 || change.AutoLockSeconds != nil)
 	save := func(ctx context.Context) (updated model.Pod, err error) {
+		if namesAutoLock {
+			defer s.lockPodAutoLock(existing.ID)()
+		}
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
@@ -1858,7 +1866,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			s.firewallWrites.failed(existing.ID, firewall)
 			firewall = nil
 		}
-		if saved && updated.Encrypted && s.deps.Vault != nil {
+		if saved && namesAutoLock {
 			s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 		}
 		return updated, err
@@ -2293,7 +2301,7 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	gone = err == nil || s.podGone(pod.ID)
 	if gone && s.deps.Vault != nil {
-		s.deps.Vault.ForgetPod(pod.ID) // for an unlock meanwhile
+		s.deps.Vault.ForgetPod(pod.ID) // if it is not gone, the auto-locker finishes the lock
 	}
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)

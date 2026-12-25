@@ -1013,3 +1013,30 @@ else:
 	assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t, "Playwright chrome fallback", fbArgs)
 	runStop()
 }
+
+// To stop the browser of a Pod does not take longer than the caller allows.
+func TestStopPodCDPGivesUp(t *testing.T) {
+	m, _, pod, _ := bootEncryptedPod(t, nil)
+	ps := m.getPodState(podKey(pod))
+	for _, mu := range []*waitMutex{&ps.mu, &ps.cdpMu} {
+		mu.Lock()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		stopped := make(chan error, 1)
+		go func() { stopped <- m.StopPodCDP(ctx, pod) }()
+		select {
+		case err := <-stopped:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%v, want that its time is over", err)
+			}
+			mu.Unlock()
+		case <-time.After(5 * time.Second):
+			t.Error("still waiting")
+			mu.Unlock()
+			<-stopped
+		}
+		cancel()
+	}
+	if err := m.StopPodCDP(t.Context(), pod); err != nil {
+		t.Error(err)
+	}
+}

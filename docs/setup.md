@@ -906,6 +906,26 @@ The key and the recovery key are fine, and no data is lost.
 - Otherwise repair the cause (free disk space, the owner and mode of the data directory, the
   mount), and unlock again. A restart is only needed if the errors go on.
 
+The same holds for a Pod that was locked when its time was over while the container engine
+(Docker, Podman) did not answer: what ran in the Pod must be ended first, so it can only be
+unlocked once the engine works again. Ratchet tries again every 15 seconds and logs
+`the auto-lock of pod ... is not finished` with the reason, at first and then every 10
+minutes, and `... is finished now` in the end; there is nothing else to do.
+
+## Auto-lock and suspend
+
+The auto-lock time of an encrypted Pod does not go on while the machine that Ratchet runs on
+is suspended: a Pod with 2 hours left before the suspend has 2 hours left after it, whatever
+time the web UI shows. If the machine can be suspended, use **Lock Pod** before, or
+restart Ratchet: that locks all Pods.
+
+## After a Vault reset
+
+`just vault-reset` deletes the encrypted Pods and then restarts Ratchet. If you run
+`ratchet vault-reset` yourself, restart a running server afterwards: it is not told of the
+reset, so the key of a deleted Pod that was unlocked stays in its memory until the Pod's
+auto-lock time is over or the server is restarted.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

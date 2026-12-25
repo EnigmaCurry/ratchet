@@ -202,3 +202,48 @@ func TestPreviewCDPIdleTimeoutNeverKillsReconnectedBrowser(t *testing.T) {
 		mgr.closePod(pod.ID, "stopped")
 	}
 }
+
+// To close the preview of a Pod, as a lock does, does not wait for ever for the browser: not
+// for one who starts it, nor for its end.
+func TestClosePodGivesUpOnBrowser(t *testing.T) {
+	limit := stopPodCDPTimeout
+	defer func() { stopPodCDPTimeout = limit }()
+	stopPodCDPTimeout = 50 * time.Millisecond
+	for _, hangs := range []string{"start", "end"} {
+		goOn, ended := make(chan struct{}), make(chan struct{}, 1)
+		sb := &raceLifecycleSandbox{stopHook: func(string) {
+			if hangs == "end" {
+				<-goOn
+			}
+			ended <- struct{}{}
+		}}
+		srv := &Server{}
+		mgr := &previewCDPManager{s: srv, sandbox: sb, nowFn: time.Now, sessions: map[string]*podCDPSession{}, podGates: map[string]*sync.Mutex{}, podPorts: map[string]int{}}
+		mgr.sweepIntervalNs.Store(int64(time.Hour))
+		srv.previewCDP = mgr
+		mgr.getOrCreateSession(model.Pod{ID: "p"}, "u", "")
+		gate := mgr.podLifecycleLock("p")
+		if hangs == "start" {
+			gate.Lock()
+		}
+		closed := make(chan struct{})
+		go func() { srv.ClosePodCDPSessions("p"); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Errorf("the %s of the browser hangs: still waiting", hangs)
+		}
+		if hangs == "start" {
+			gate.Unlock()
+		}
+		close(goOn)
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Errorf("the %s of the browser hung: it is not ended afterwards", hangs)
+		}
+		<-closed
+		gate.Lock() // the rest is done
+		gate.Unlock()
+	}
+}
