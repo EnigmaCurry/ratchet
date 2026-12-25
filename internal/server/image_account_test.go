@@ -354,7 +354,7 @@ func TestTunnelErrorsShowUsersNoDetails(t *testing.T) {
 	const said = "echo 'tunneler@home: Permission denied' >&2"
 	for name, does := range map[string][]string{
 		"no connection": {said},
-		"answer with the path": {"read method path version", `text="Cannot serve $path"`,
+		"answer with the path": {"read method path version", `text="Cannot serve $path, %2Fsecretpath or secretpath to tunneler"`,
 			`printf 'HTTP/1.1 400 Bad\r\nConnection: close\r\nContent-Length: %s\r\n\r\n%s' "${#text}" "$text"`, "exec cat >/dev/null"},
 		"broken answer": {"read line", `printf 'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{'`, said},
 	} {

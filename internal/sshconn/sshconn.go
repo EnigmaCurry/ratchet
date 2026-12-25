@@ -12,12 +12,15 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
@@ -110,7 +113,8 @@ func (e *sshError) Unwrap() error { return e.err }
 
 // PublicError returns err, of a request to baseURL, as someone may read it who must not know
 // more of an ssh:// address of the server's than its host: an error of the tunnel, or of the
-// request itself, is only logged, and an answer that has the path of the address loses it.
+// request itself, is only logged, and an answer of the service behind it loses the user and
+// the path of the address.
 func PublicError(baseURL string, err error) error {
 	address, ok := strings.CutPrefix(TrimURL(baseURL), "ssh://")
 	if err == nil || !ok {
@@ -122,18 +126,70 @@ func PublicError(baseURL string, err error) error {
 		log.Printf("ratchet [ERROR] a request through an ssh tunnel failed: %v", err)
 		return errors.New("the server's connection to this service failed; an administrator finds the reason in the server's log")
 	}
-	text := err.Error()
-	if i := strings.Index(address, "/"); i >= 0 {
-		for _, path := range []string{address[i:], strings.TrimSuffix(address[i:], "/v1")} { // Caramel's is without /v1
-			if path != "" && path != "/v1" {
-				text = strings.ReplaceAll(text, path, "/…")
-			}
-		}
-	}
+	text := hideAddress(address, err.Error())
 	if text == err.Error() {
 		return err
 	}
+	log.Printf("ratchet [ERROR] a service behind an ssh tunnel answered: %v", err)
 	return errors.New(text)
+}
+
+// hideAddress returns text without the user and the path of address, [user@]host[:port][/path]:
+// neither the whole path nor a part of it, in upper or lower case, with any character written
+// as it is, percent-encoded (also more than once) or as JSON may write it. A part named v1 stays.
+func hideAddress(address, text string) string {
+	hostPort, path, _ := strings.Cut(address, "/")
+	words := []string{hostPort[:max(strings.LastIndex(hostPort, "@"), 0)]}
+	whole, after := "", ""
+	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return strings.ContainsRune("/?#&=", r) }) {
+		if part != "v1" {
+			whole += `(?:\\*/|%(?:25)*2F)` + spellings(part)
+			_, after = around(part)
+			words = append(words, part)
+		}
+	}
+	if whole != "" {
+		text = regexp.MustCompile("(?i)"+whole+after).ReplaceAllString(text, "/…")
+	}
+	slices.SortFunc(words, func(a, b string) int { return len(b) - len(a) })
+	for _, word := range words {
+		if word != "" {
+			before, after := around(word)
+			text = regexp.MustCompile("(?i)"+before+spellings(word)+after).ReplaceAllString(text, "${1}…")
+		}
+	}
+	return text
+}
+
+// spellings is a regular expression for word.
+func spellings(word string) string {
+	if plain, err := url.PathUnescape(word); err == nil {
+		word = plain
+	}
+	var expr strings.Builder
+	for _, r := range word {
+		expr.WriteString("(?:" + regexp.QuoteMeta(string(r)) + "|")
+		for _, b := range []byte(string(r)) {
+			fmt.Fprintf(&expr, "%%(?:25)*%02X", b)
+		}
+		expr.WriteString("|")
+		for _, u := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&expr, `\\+u%04X`, u)
+		}
+		expr.WriteString(")")
+	}
+	return expr.String()
+}
+
+var shortWord = regexp.MustCompile(`^\w{1,2}$`)
+
+// around has what must stand before word in a text, as the first group of a regular expression,
+// and after it. A letter or two are in most other words, so they count only on their own.
+func around(word string) (before, after string) {
+	if shortWord.MatchString(word) {
+		return `(^|\W|%(?:25)*[0-9A-F]{2}|\\u[0-9A-F]{4}|\\[a-z])`, `\b`
+	}
+	return "()", ""
 }
 
 // Dial starts ssh with args and returns a connection over its stdin and stdout.

@@ -787,11 +787,8 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		ReferenceMIME:  refMIME,
 		InputFidelity:  inputFidelity,
 	})
-	if err != nil {
-		if !e.isAdmin(tc.ctx, tc.pod.CreatedBy) {
-			err = sshconn.PublicError(baseURL, err)
-		}
-		return "", err
+	if err != nil { // also in an admin's Pod, whose members read the timeline
+		return "", sshconn.PublicError(baseURL, err)
 	}
 	if len(res.Data) == 0 {
 		return "", fmt.Errorf("image generation returned empty data")

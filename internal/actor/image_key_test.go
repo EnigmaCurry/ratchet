@@ -165,15 +165,15 @@ func TestGenerateImageToolSSHForAdminsOnly(t *testing.T) {
 	}
 }
 
-// TestGenerateImageToolTunnelError: only a bot of an admin's says why the server's tunnel
-// failed.
+// TestGenerateImageToolTunnelError: no bot says why a tunnel failed, also not one of an
+// admin's, whose Pod can have other members.
 func TestGenerateImageToolTunnelError(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho 'tunneler@home: no' >&2\nexit 255\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for role, details := range map[string]bool{model.UserRoleAdmin: true, model.UserRoleUser: false} {
+	for _, role := range []string{model.UserRoleAdmin, model.UserRoleUser} {
 		env, ctx := newTestEnv(t)
 		env.store.users = map[string]model.User{"ryan": {ID: "ryan", Role: role}}
 		cfg := &env.engine.deps.Cfg
@@ -185,7 +185,7 @@ func TestGenerateImageToolTunnelError(t *testing.T) {
 		}
 		tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: env.addBot("bot-1", "pod-1", "worker"), chainID: "c"}
 		_, err := env.engine.toolGenerateImage(tc, map[string]any{"prompt": "p"})
-		if err == nil || strings.Contains(err.Error(), "tunneler") != details || strings.Contains(err.Error(), "secretpath") != details {
+		if err == nil || strings.Contains(err.Error(), "tunneler") || strings.Contains(err.Error(), "secretpath") || !strings.Contains(err.Error(), "administrator") {
 			t.Errorf("%s: %v", role, err)
 		}
 	}
