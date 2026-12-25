@@ -1064,6 +1064,14 @@ test("an approved file write that was stopped says so, not that it failed", () =
   assert.equal(context.detect("write_file", "Wrote 3 bytes to a."), null);
 });
 
+test("the pill of a decision wraps: it can be a sentence with a long name", () => {
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  for (const box of [".bash-approval-head-right", ".bash-approval-audit"]) {
+    const rule = css.split("}").find((r) => r.includes(`${box} .pill`) && r.includes("white-space: normal"));
+    assert.match(rule || "", /overflow-wrap: anywhere/, box);
+  }
+});
+
 test("a path on the card shows every space, tab and line break", () => {
   const code = (s) => `<span class="hidden-char">${s}</span>`;
   for (const [path, want] of [

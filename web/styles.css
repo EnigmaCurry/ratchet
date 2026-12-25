@@ -8068,6 +8068,21 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   gap: 6px;
   flex-wrap: wrap;
 }
+/* What was decided can be a sentence, with a long name in it. */
+.bash-approval-head-right .pill,
+.bash-approval-title .pill,
+.bash-approval-audit .pill {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bash-approval-title,
+.bash-approval-head-right {
+  min-width: 0;
+  max-width: 100%;
+}
 .bash-approval-head-right {
   display: flex;
   align-items: center;
