@@ -584,3 +584,24 @@ func TestArchivedBotTakesNoSecretOrAnswer(t *testing.T) {
 		t.Fatalf("SubmitSecret for the unarchived bot = %v", err)
 	}
 }
+
+// StopBot ends a turn also while a loop holds the engine's mutex, as it does while it reads
+// the database: that can wait for the very turn.
+func TestStopBotWithoutEngineMutex(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	turn, cancel := context.WithCancel(ctx)
+	defer cancel()
+	env.engine.mu.Lock()
+	env.engine.setCancel("b", cancel)
+	stopped := make(chan bool, 1)
+	go func() { stopped <- env.engine.StopBot("b") }()
+	select {
+	case <-turn.Done():
+	case <-time.After(5 * time.Second):
+		t.Error("StopBot waits for the engine's mutex")
+	}
+	env.engine.mu.Unlock()
+	if !<-stopped {
+		t.Error("StopBot found no turn")
+	}
+}

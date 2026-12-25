@@ -344,12 +344,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxPending)
 		return
 	}
-	e.cancels[botID] = cancel
+	e.setCancel(botID, cancel)
 	e.compactCancels[botID] = cancelCompact
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
-		delete(e.cancels, botID)
+		e.setCancel(botID, nil)
 		delete(e.compactCancels, botID)
 		e.mu.Unlock()
 		cancel()

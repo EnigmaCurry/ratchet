@@ -753,7 +753,8 @@ stateDiagram-v2
     back if it fails. Stop ends the wait for a busy database, and the task stays open,
     also if other writes of the server wait. For this, what the Stop request reads
     before it is let through (session, user, bot, Pod, membership) has a read-only
-    connection of its own (`ForStop`). So Stop also goes through for someone whose
+    connection of its own (`ForStop`), and how to cancel a turn has a mutex of its own
+    (`cancelMu`): the engine's is held during some reads. So Stop also goes through for someone whose
     access is being taken away by a write that still waits, which does no harm. All
     other requests share one connection: one that comes while that write waits queues
     behind it, and is judged by what it has changed. Stop is answered when it has stored the bot's
