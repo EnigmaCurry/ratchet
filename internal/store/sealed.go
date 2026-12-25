@@ -167,12 +167,15 @@ func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err er
 		err = rows.Err()
 		rows.Close()
 	}
+	// Also if that failed: on a full disk the log otherwise keeps the space that it took,
+	// about the size of the database, for as long as the server runs.
+	var busy, frames, copied int
+	cerr := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied)
 	if err != nil {
 		return false, fmt.Errorf("store: rewrite the database: %w", err)
 	}
-	var busy, frames, copied int
-	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied); err != nil {
-		return false, fmt.Errorf("store: empty the log of the database: %w", err)
+	if cerr != nil {
+		return false, fmt.Errorf("store: empty the log of the database: %w", cerr)
 	}
 	if busy != 0 {
 		return false, errors.New("store: another process uses the database, so its log is not emptied")
