@@ -668,6 +668,73 @@ func TestSweepOfTmp(t *testing.T) {
 	})
 }
 
+// TestSweepCost: a write starts as many processes in a full /tmp and a full target folder as in
+// empty ones, also when all names there are of our form. Any process of the Pod can make them.
+func TestSweepCost(t *testing.T) {
+	eachRunner(t, "cost", func(t *testing.T, runner func(cmd []string)) {
+		bin, tmp, ws := t.TempDir(), t.TempDir(), t.TempDir()
+		started := filepath.Join(t.TempDir(), "started")
+		for _, tool := range []string{"cat", "chmod", "dirname", "find", "mkdir", "mv", "readlink", "rm", "stat", "wc"} {
+			shim := "#!/bin/sh\necho " + tool + " >> '" + started + "'\nPATH=${PATH#*:}\nexec " + tool + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, tool), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write := func(links string) int {
+			t.Helper()
+			ec := writeFileExec(filepath.Join(ws, "f"), 1, links)
+			runner(ec.Cmd)
+			ec.Cmd[2] = strings.Replace(ec.Cmd[2], "PATH=", "PATH="+bin+":", 1)
+			if out, err := runAtomicWriteCmd(nil, ec, withTMPDIR(ec.Cmd, tmp), "n"); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			tools := readOrEmpty(started)
+			if err := os.Remove(started); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Count(tools, "\n")
+		}
+		plant := func(age time.Duration) (paths []string) {
+			at := time.Now().Add(-age)
+			for i := range 300 {
+				for _, p := range []string{filepath.Join(tmp, "ratchet-write-"), filepath.Join(ws, ".f.ratchet-tmp-"), filepath.Join(ws, ".ratchet-tmp-")} {
+					p = fmt.Sprintf("%s%d-%016x", p, i+1, i)
+					if err := os.WriteFile(p, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(p, at, at); err != nil {
+						t.Fatal(err)
+					}
+					paths = append(paths, p)
+				}
+			}
+			return paths
+		}
+		for _, links := range []string{pathFollow, pathExact} {
+			write(links) // the target is there from now on
+			empty := write(links)
+			fresh := plant(time.Minute)
+			if full := write(links); full != empty {
+				t.Errorf("links %q: %d processes with %d fresh files, %d without", links, full, len(fresh), empty)
+			}
+			for _, p := range fresh {
+				if _, err := os.Lstat(p); err != nil {
+					t.Fatalf("a fresh file went: %v", err)
+				}
+			}
+			stale := plant(2 * time.Hour)
+			if full := write(links); full > empty+4 {
+				t.Errorf("links %q: %d processes to remove %d files, %d without them", links, full, len(stale), empty)
+			}
+			for _, p := range stale {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("a stale file is still there: %v", err)
+				}
+			}
+		}
+	})
+}
+
 // TestExactWrite: a write that was allowed for one path lands there or changes nothing,
 // whatever has become a link since, before the write starts or while its data arrives.
 func TestExactWrite(t *testing.T) {

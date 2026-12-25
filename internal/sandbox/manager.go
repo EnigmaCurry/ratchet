@@ -3765,17 +3765,18 @@ mkdir -p -- "$d" || fail "cannot create $d"
 # Sweep the temporary files a write killed mid-stream (SIGKILL, as when a
 # reset removes the container) left in $d, or in /tmp for a folder without
 # write access: only an exact match of our patterns that is a regular file of
-# ours, untouched for an hour.
-for o in "$d"/.*.ratchet-tmp-* "$d"/.ratchet-tmp-* "${TMPDIR:-/tmp}"/ratchet-write-*; do
-	case ${o##*/} in
-	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | .ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | ratchet-write-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-	*) continue ;;
-	esac
-	case ${o##*/} in *.ratchet-tmp-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | ratchet-write-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) continue ;; esac
-	if [ -f "$o" ] && [ ! -L "$o" ] && [ -O "$o" ] && [ -n "$(find "$o" -prune -mmin +60 2>/dev/null)" ]; then
-		rm -f -- "$o"
-	fi
-done
+# ours, untouched for an hour. One find for each folder, whatever it holds.
+h=[0-9a-f][0-9a-f][0-9a-f][0-9a-f]
+h=$h$h$h$h u=$(stat -L -c %u /proc/self 2>/dev/null)
+sweep() {
+	f=$1
+	shift
+	find "$f/." ! -name . -prune -type f \( "$@" \) -user "$u" -mmin +60 -exec rm -f -- {} + 2>/dev/null
+}
+if [ -n "$u" ]; then
+	sweep "$d" \( -name ".?*.ratchet-tmp-[0-9]*-$h" -o -name ".ratchet-tmp-[0-9]*-$h" \) ! -name "*.ratchet-tmp-*[!0-9]*-$h"
+	sweep "${TMPDIR:-/tmp}" -name "ratchet-write-[0-9]*-$h" ! -name "ratchet-write-*[!0-9]*-$h"
+fi
 inplace=
 b=${t##*/}
 # A name too long to take the suffix within NAME_MAX (255 bytes) gets the
