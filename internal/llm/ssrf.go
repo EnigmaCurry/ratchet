@@ -269,7 +269,7 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 }
 
 // SameOrigin reports whether two URL strings share the exact same origin: the
-// scheme, the host as wireHost has it, and the effective port.
+// scheme, the same effective port, and a host spelled the same or the same to wireHost.
 func SameOrigin(rawA, rawB string) bool {
 	uA, errA := url.Parse(strings.TrimSpace(rawA))
 	uB, errB := url.Parse(strings.TrimSpace(rawB))
@@ -378,6 +378,9 @@ func newHTTPClient(policy URLPolicy, timeout time.Duration, disableKeepAlives bo
 func sameOriginHostPort(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
+	}
+	if h := a.Hostname(); h != "" && h == b.Hostname() { // sent the same, whatever that is
+		return effectivePort(a) == effectivePort(b)
 	}
 	hA, okA := wireHost(a)
 	hB, okB := wireHost(b)

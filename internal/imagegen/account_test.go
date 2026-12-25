@@ -35,6 +35,8 @@ func TestSameServer(t *testing.T) {
 		{"ssh://me@img", "ssh://you@img", false},
 		{"ssh://", "ssh://", false},
 		{"http://%", "http://%", false},
+		{"http://BÜCHER.example/v1", "http://BÜCHER.example/v2", true},
+		{"http://BÜCHER.example", "http://bücher.example", false},
 	} {
 		if imagegen.SameServer(c.a, c.b) != c.same || imagegen.SameServer(c.b, c.a) != c.same {
 			t.Errorf("%q and %q: want %v", c.a, c.b, c.same)
