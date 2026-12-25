@@ -15,14 +15,14 @@ const code = [
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
 
-function page(pods = []) {
+function page(pods = [], more = "") {
   const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc: String, escAttr: String, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
   for (const name of ["RUNNING", "IDLE", "LOCKED", "UNLOCKED"]) p[`POD_${name}_EMOJI`] = name;
   p.handlePodVMStatus = (ev) => {
     p.told.push(ev);
     p.takeVMStatus(p.state.pods.find((x) => x.id === ev.pod_id), ev.payload);
   };
-  vm.runInNewContext(code, p);
+  vm.runInNewContext(more || code, p);
   return p;
 }
 const UNKNOWN = { state: "unknown", error: "the sandbox did not answer in time" };
@@ -103,4 +103,102 @@ test("the page asks again until the sandbox answers", async () => {
   await p.timers[1]();
   assert.equal(pods[1].vm_status.state, "idle_grace");
   assert.equal(p.timers.length, 2, "nothing left to ask");
+});
+
+// open is the page with the header, the live top and the Container tab of a Pod; p.top is what
+// the server answers to its request.
+function open(status, { live = true, tab = false } = {}) {
+  const pod = { id: "p", vm_status: status };
+  const p = page([pod], "0");
+  const els = {};
+  for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = { innerHTML: "" };
+  const pane = { dataset: {} };
+  const root = { querySelector: (sel) => (tab && (!sel.includes("[data-last-known]") || pane.dataset.lastKnown) ? pane : null) };
+  Object.assign(p, {
+    pod, els, pane, header: "", headers: 0, services: 0, podTop: { podId: live ? "p" : null, vm: null, sort: "cpu", filter: "" },
+    $: (sel) => (sel === "#modal-root" ? root : els[sel] || null),
+    api: async (url) => (url === "/api/pods/p/top" ? p.top : p.list),
+    renderSidebar() {}, syncPodSettingsHints() {}, terminalCtrlsForPod: () => [], updateGlobalAutoLockBannerSlot() {}, getVisibleTileLeaves: () => [],
+    syncAutoLockWarnings() {}, syncPodTerminalsOnVMStatus() {}, loadPodVolumeUsage() {}, fetchPodServices() {}, isPodOwner: () => false,
+    normalizeBashApprovalPolicy: () => ({}), bootHeldNoticeHTML: () => "", renderPodVolumeUsageStat: () => "", renderPodServicesPanel: () => "",
+    renderHeader() { p.headers++; p.header = (pod.vm_status || {}).tmux_active ? p.terminalDot(pod.vm_status) : ""; },
+  });
+  const more = [
+    code,
+    slice("function processStateBadge(", "function renderPodTopGauges("), slice("async function fetchPodTop(", "async function killPodPid("),
+    slice("function fmtTimePlus(", "function processStateBadge("),
+    slice("async function loadPodVMPane(", "// Disk used by the Pod's"), slice("function handlePodVMStatus(", "// takeVMStatus makes"),
+  ];
+  vm.runInContext(more.join("\n"), p);
+  p.renderHeader();
+  p.ask = async (answer) => { p.top = answer; await p.fetchPodTop("p"); };
+  p.event = (payload) => p.handlePodVMStatus({ pod_id: "p", payload });
+  return p;
+}
+const ACTIVE = { state: "active", tmux_active: true, processes: [{ pid: 7, command: "tmux" }] };
+
+test("the terminal dot of the tile switcher is marked and cleared with the row", async () => {
+  const p = open(ACTIVE, { live: false });
+  assert.doesNotMatch(p.header, /stale/);
+  p.event(UNKNOWN);
+  assert.match(p.header, /stale.*last known/);
+  p.event(UNKNOWN);
+  assert.equal(p.headers, 2, "it is not made again for nothing");
+  p.list = [{ id: "p", vm_status: ACTIVE }]; // asked again
+  await p.timers[0]();
+  assert.doesNotMatch(p.header, /stale/);
+  p.event({ state: "active" });
+  assert.equal(p.header, "");
+});
+
+test("a live top that is open when the sandbox stops answering says so, until it answers", async () => {
+  for (const [status, says] of [[ACTIVE, /tmux/], [{ state: "reaped" }, /was stopped when last known/]]) {
+    const p = open(status);
+    const shown = () => Object.values(p.els).map((el) => el.innerHTML).join("\n");
+    await p.ask(status);
+    assert.match(shown(), /Live \(2s\)/);
+    assert.doesNotMatch(shown(), /last known|No answer/);
+    for (let i = 0; i < 2; i++) {
+      await p.ask(UNKNOWN);
+      assert.match(p.els["#pod-top-gauges"].innerHTML, new RegExp(`${status.state} \\(last known\\)`));
+      assert.match(p.els["#pod-top-live"].innerHTML, /No answer from the sandbox/);
+      assert.match(p.els["#pod-top-tbody"].innerHTML, says);
+      assert.doesNotMatch(shown(), /Live \(2s\)|Container is stopped/);
+      assert.match(p.podTerminalButton(p.pod), /last known/, "the row too");
+    }
+    await p.ask(status);
+    assert.match(shown(), /Live \(2s\)/);
+    assert.doesNotMatch(shown() + p.header, /last known|No answer|stale/);
+  }
+});
+
+test("a paused live top follows whether the sandbox answers, and keeps its processes", async () => {
+  const p = open(ACTIVE);
+  await p.ask(ACTIVE);
+  p.podTop.paused = true;
+  p.event({ state: "active", tmux_active: true });
+  p.event(UNKNOWN);
+  assert.match(p.els["#pod-top-gauges"].innerHTML, /last known/);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /tmux/);
+  await p.ask(UNKNOWN);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /tmux/, "an event without processes came between");
+  p.event({ state: "active", tmux_active: true });
+  assert.doesNotMatch(p.els["#pod-top-gauges"].innerHTML, /last known/);
+  const none = open(undefined);
+  await none.ask(UNKNOWN);
+  assert.match(none.els["#pod-top-tbody"].innerHTML, /did not answer in time/);
+});
+
+test("the Container tab shows the last known state, and loads again when the sandbox answers", async () => {
+  for (const [status, says] of [[ACTIVE, /active \(last known\)[^]*tmux/], [{ state: "reaped" }, /was stopped when last known/], [undefined, /Not known: the sandbox does not answer/]]) {
+    const p = open(status, { live: false, tab: true });
+    p.top = UNKNOWN;
+    await p.loadPodVMPane("p", p.$("#modal-root"));
+    assert.match(p.pane.innerHTML, says);
+    p.top = ACTIVE;
+    p.event(ACTIVE);
+    await new Promise((r) => setTimeout(r));
+    assert.doesNotMatch(p.pane.innerHTML, /last known|Not known/);
+    assert.equal(p.pane.dataset.lastKnown, undefined);
+  }
 });

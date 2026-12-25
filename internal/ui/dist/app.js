@@ -19976,7 +19976,11 @@ async function loadPodVMPane(podId, root) {
   // Read again for the panel: it is the one place that shows every service.
   void fetchPodServices(podId);
   try {
-    const vm = await api(`/api/pods/${podId}/top`);
+    let vm = await api(`/api/pods/${podId}/top`);
+    const unknown = Boolean(vm && vm.state === "unknown");
+    if (unknown) pane.dataset.lastKnown = podId; // loaded again with the next answer
+    else delete pane.dataset.lastKnown;
+    if (unknown || vmStatusUnknown(state.pods.find((p) => p.id === podId))) vm = takeTop(podId, vm);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
     const hiddenSys = ((vm && vm.processes) || []).filter(isSystemProc).length;
     const isLocked = vm.state === "locked" || vm.locked;
@@ -19985,7 +19989,9 @@ async function loadPodVMPane(podId, root) {
       : vm.image_quarantined
         ? `<tr><td colspan="10"><div class="pod-top-sleep" data-sandbox-image-status="quarantined">⚠ ${esc(SANDBOX_IMAGE_AWAITING)} — the container will not start until an admin approves the image or the owner resets it to the server default (Runtime tab).</div></td></tr>`
       : vm.state === "reaped"
-        ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call.</div></td></tr>`
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}${vm.stale ? "Container was stopped when last known: the sandbox does not answer." : "Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call."}</div></td></tr>`
+      : vm.state === "unknown"
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">Not known: the sandbox does not answer.</div></td></tr>`
         : renderPodTopRows(rows, vm, podId, true);
     const lockActionBtn = vm.encrypted
       ? isLocked
@@ -22434,13 +22440,7 @@ async function fetchPodTop(podId) {
   if (podTop.inflight) return;
   podTop.inflight = true;
   try {
-    const vm = await api(`/api/pods/${podId}/top`);
-    podTop.vm = vm;
-    const pod = state.pods.find((p) => p.id === podId);
-    if (pod) pod.vm_status = vm;
-    syncPodSettingsHints();
-    renderSidebar();
-    renderPodTopUI();
+    takeTop(podId, await api(`/api/pods/${podId}/top`));
   } catch (e) {
     const note = $("#pod-top-note");
     if (note) note.innerHTML = `<span class="muted small">${esc(e.message)}</span>`;
@@ -22455,7 +22455,8 @@ function renderPodTopUI() {
   const gauges = $("#pod-top-gauges");
   if (gauges) gauges.innerHTML = renderPodTopGauges(vm);
   const live = $("#pod-top-live");
-  if (live) live.innerHTML = podTop.paused ? `<span class="lamp-dot paused"></span> Paused` : `<span class="lamp-dot"></span> Live (2s)`;
+  const silent = vmStatusUnknown({ vm_status: vm });
+  if (live) live.innerHTML = podTop.paused ? `<span class="lamp-dot paused"></span> Paused` : silent ? `<span class="lamp-dot stale"></span> No answer from the sandbox` : `<span class="lamp-dot"></span> Live (2s)`;
   const pauseBtn = $("#pod-top-pause-btn");
   if (pauseBtn) pauseBtn.textContent = podTop.paused ? "▶ Live (2s)" : "⏸ Pause";
   renderPodTopTableOnly();
@@ -22489,7 +22490,11 @@ function renderPodTopTableOnly() {
   const systemHidden = podTop.showInit ? 0 : all.filter(isSystemProc).length;
   const filtered = podTopFilteredSorted(vm, podTop);
   if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
-  if (note) note.innerHTML = systemHidden > 0 ? `<span class="muted small">${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden</span>` : "";
+  const notes = [
+    vm.stale ? "Processes when last known: the sandbox does not answer" : "",
+    systemHidden > 0 ? `${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden` : "",
+  ].filter(Boolean);
+  if (note) note.innerHTML = notes.length ? `<span class="muted small">${notes.join(" · ")}</span>` : "";
 }
 
 async function killPodPid(el, pid, signal) {
@@ -22499,13 +22504,7 @@ async function killPodPid(el, pid, signal) {
   if (force && !confirm(`Force KILL PID ${pid}?`)) return;
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
-    if (podTop.podId === podId) {
-      podTop.vm = vm;
-      renderPodTopUI();
-    }
-    const pod = state.pods.find((p) => p.id === podId);
-    if (pod) pod.vm_status = vm;
-    renderSidebar();
+    takeTop(podId, vm);
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -27135,15 +27134,7 @@ async function compactBot(botId) {
 async function resetVM(podId) {
   try {
     const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
-    const pod = state.pods.find((x) => x.id === podId);
-    if (pod && st) {
-      takeVMStatus(pod, st);
-      renderSidebar();
-    }
-    if (podTop.podId === podId && st) {
-      podTop.vm = st;
-      renderPodTopUI();
-    }
+    if (st) takeTop(podId, st);
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -42484,6 +42475,7 @@ function handlePodVMStatus(ev) {
   if (!podId) return;
   const pod = state.pods.find((x) => x.id === podId);
   if (pod) {
+    const before = pod.vm_status;
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
@@ -42499,7 +42491,7 @@ function handlePodVMStatus(ev) {
     const wasTermActiveBeforeLock = terminalCtrlsForPod(podId).some(
       (c) => c.ws && (c.status === "live" || c.status === "connecting")
     );
-    renderSidebar();
+    showVMStatus(pod, before);
 
     // Scrub chat state while locked, and drop the chat log + composer on every
     // tile showing a bot in this Pod.
@@ -42563,6 +42555,42 @@ function takeVMStatus(pod, vm, was = pod.vm_status) {
     pod.vm_status = { ...was, encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined, stale: true };
   }
   askForVMStatusLater();
+}
+
+// showVMStatus shows the status of pod, which was before, wherever the page has it.
+function showVMStatus(pod, before) {
+  renderSidebar();
+  const now = pod.vm_status || {};
+  const was = before || {};
+  // The tile switcher has a dot for the terminal.
+  if (Boolean(was.tmux_active) !== Boolean(now.tmux_active) || Boolean(was.stale) !== Boolean(now.stale)) renderHeader();
+  const top = podTop.podId === pod.id ? podTop.vm : null;
+  if (top && (top.state === "unknown" || Boolean(top.stale) !== Boolean(now.stale))) {
+    podTop.vm = top.state === "unknown" ? now : { ...top, stale: now.stale }; // it can be paused
+    renderPodTopUI();
+  }
+  const modalRoot = $("#modal-root");
+  const pane = modalRoot && !vmStatusUnknown(pod) && modalRoot.querySelector('[data-pane="vm"][data-last-known]');
+  if (pane && pane.dataset.lastKnown === pod.id) void loadPodVMPane(pod.id, modalRoot);
+}
+
+// takeTop is for an answer with the processes of a Pod, and returns what to show of it. While
+// the sandbox does not answer, those that the live top has stay.
+function takeTop(podId, vm) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const top = podTop.podId === podId ? podTop.vm : null;
+  if (pod) {
+    const before = pod.vm_status;
+    takeVMStatus(pod, vm, before && top && top.processes ? { ...before, processes: top.processes } : before);
+    vm = pod.vm_status;
+    syncPodSettingsHints();
+    showVMStatus(pod, before);
+  }
+  if (podTop.podId === podId) {
+    podTop.vm = vm;
+    renderPodTopUI();
+  }
+  return vm;
 }
 
 const vmStatusUnknown = (pod) => Boolean(pod && pod.vm_status && (pod.vm_status.stale || pod.vm_status.state === "unknown"));

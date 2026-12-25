@@ -49,6 +49,7 @@ const base = {
   esc: (s) => String(s), escAttr: (s) => String(s),
   nestedTasks: () => [], mountedTileEls: new Map(), activePodBots: () => [], podThreads: () => [],
   getPodAutoLockExpiringInfo: () => null, vmPill: () => "", podTerminalButton: () => "", selectedBot: () => null,
+  $: () => null, podTop: { podId: null },
   Date, JSON, Promise, Map, Set, Array, Object, String, Boolean, Number, Math, console,
 };
 // Any other name is a stand-in that does nothing and returns an empty list.

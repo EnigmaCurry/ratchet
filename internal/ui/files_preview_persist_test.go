@@ -135,7 +135,7 @@ const sb = {
   persistTileLayout() { calls.persist++; },
   renderMain() {},
   // handlePodVMStatus's other parts (an unlock or lock over SSE).
-  renderSidebar() {}, renderHeader() {}, sendPresence() {}, selectedPod: () => null, syncPodSettingsHints() {},
+  $: () => null, podTop: { podId: null }, renderSidebar() {}, renderHeader() {}, sendPresence() {}, selectedPod: () => null, syncPodSettingsHints() {},
   purgeLockedPodClientState: (podId) => sb.purgeLockedPodFiles(podId),
   terminalCtrlsForPod: () => [], teardownPodPreviewsForLock() {}, disposePodTerminals() {},
   terminalTileHost: () => null, renderTerminalLocked() {}, updateGlobalAutoLockBannerSlot() {},
