@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,6 +226,54 @@ func TestBashPolicySaveWithHungSandbox(t *testing.T) {
 	}
 	if saved != 2 {
 		t.Errorf("%d events with the Pod, want 2", saved)
+	}
+}
+
+// TestSlowSaveSendsNoOlderPod: of two saves, the first waits longer for the sandbox and sends
+// its event last. That has the newer settings too.
+func TestSlowSaveSendsNoOlderPod(t *testing.T) {
+	for path, body := range map[string]string{"/bash-approval-policy": `{"mode":"all"}`, "": `{"bash_approval_policy":{"mode":"all"}}`} {
+		env := newStaleEnv(t)
+		pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = "/api/pods/" + pod.ID + path
+		asked, release := make(chan struct{}), make(chan struct{})
+		var first sync.Once
+		env.sb.quotaCPUs = 1.5
+		env.sb.onStatus = func() { first.Do(func() { close(asked); <-release }) }
+		old := len(env.hub.events())
+		slow := make(chan *httptest.ResponseRecorder, 1)
+		go func() { slow <- env.put(path, body) }()
+		select {
+		case <-asked:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: the sandbox is not asked", path)
+		}
+		// By the store, as a request would wait for the same sync.Once.
+		newer := &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff}
+		_, saved, err := env.st.EditPod(t.Context(), pod.ID, func(model.Pod) (model.PodChange, error) {
+			return model.PodChange{BashApprovalPolicy: &newer}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: saved})
+		close(release)
+		if rec := <-slow; rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"all"`) {
+			t.Errorf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		var modes []string
+		var last model.Pod
+		for _, ev := range env.hub.events()[old:] {
+			if p, ok := ev.Payload.(model.Pod); ok && ev.Type == "pod_updated" {
+				modes, last = append(modes, p.BashApprovalPolicy.Mode), p
+			}
+		}
+		if !slices.Equal(modes, []string{"off", "off"}) || last.QuotaCPUCap != 1.5 {
+			t.Errorf("%s: events with %v, %v CPUs", path, modes, last.QuotaCPUCap)
+		}
 	}
 }
 

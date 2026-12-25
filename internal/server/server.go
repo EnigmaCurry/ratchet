@@ -28,6 +28,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
@@ -1938,7 +1939,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	if s.deps.Hub != nil { // for the other windows that show the Pod
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: updated})
+		shown := actor.StoredNow(r.Context(), s.deps.Store, updated)
+		s.decoratePod(&shown)
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: shown})
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

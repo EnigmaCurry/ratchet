@@ -291,6 +291,34 @@ func TestAlwaysAllowEventHasTheQuotaCaps(t *testing.T) {
 	}
 }
 
+// TestAlwaysAllowEventIsNoOlder: what someone else saves while the sandbox is asked for the
+// quota caps is in the event too, which comes after theirs.
+func TestAlwaysAllowEventIsNoOlder(t *testing.T) {
+	g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+	g.say(t, model.BotStateWaitingInput, writeCall(sshConfig, "Host a\n", false))
+	events, stop := g.hub.Subscribe()
+	defer stop()
+	theirs := "Theirs"
+	g.sandbox.podStatus = func() model.PodVMStatus {
+		if _, _, err := g.st.EditPod(context.Background(), g.pod.ID, func(model.Pod) (model.PodChange, error) {
+			return model.PodChange{DisplayName: &theirs}, nil
+		}); err != nil {
+			t.Error(err)
+		}
+		return model.PodVMStatus{QuotaCPUCap: 1.5}
+	}
+	g.resolve(t, model.BashApprovalActionRequest{Decision: "approve", AlwaysAllow: true})
+	for len(events) > 0 {
+		if pod, ok := (<-events).Payload.(model.Pod); ok {
+			if pod.DisplayName != theirs || pod.QuotaCPUCap != 1.5 || len(pod.BashApprovalPolicy.Rules) != 1 {
+				t.Errorf("%q, %v CPUs, %+v", pod.DisplayName, pod.QuotaCPUCap, pod.BashApprovalPolicy)
+			}
+			return
+		}
+	}
+	t.Error("no event with the Pod")
+}
+
 // TestFileApprovalModes: off asks for nothing, and all for control files whatever the rules are.
 func TestFileApprovalModes(t *testing.T) {
 	g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff}}, map[string]string{"GIT_SSH_COMMAND": "ssh -F $X"})
