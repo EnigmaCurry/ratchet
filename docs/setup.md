@@ -492,7 +492,9 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
   them again and pair devices again.
 - **Upgrade notes, webhooks**: a webhook now needs a secret. Those that were created
-  without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret).
+  without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret). Also, a `secret_mode` other
+  than `bearer` and `hmac_sha256` is refused: see
+  [Webhooks with an unknown mode](#webhooks-with-an-unknown-mode).
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -850,10 +852,17 @@ start and `ratchet doctor` name them if they are enabled:
 For each of them:
 
 - Look at what the bot did after its webhook messages, if others could know the address.
-- Delete the webhook in the **Webhooks** tab of the Pod and create it again with a secret, or
-  keep it and send one: `PUT /api/webhooks/<id>` with `{"secret_value": "..."}`. A good one
-  is the output of `openssl rand -hex 32`.
+- Enter a secret: **Edit** in the **Webhooks** tab of the Pod, or `PUT /api/webhooks/<id>` with
+  `{"secret_value": "..."}`. A good one is the output of `openssl rand -hex 32`.
 - Enter the same secret at the service that sends the deliveries.
+
+## Webhooks with an unknown mode
+
+Until 2026-12-25 the API stored any `secret_mode`. A webhook with another one than `bearer` or
+`hmac_sha256` never accepted a delivery, and still answers `401` to each. Now such a mode is
+refused with `400`, and the log of each start and `ratchet doctor` name the enabled webhooks
+that have one. Choose the mode that the sender uses: **Edit** in the **Webhooks** tab of the
+Pod, or `PUT /api/webhooks/<id>` with `{"secret_mode": "hmac_sha256"}`.
 
 ## Lost secrets key
 

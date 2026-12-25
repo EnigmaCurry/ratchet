@@ -132,7 +132,7 @@ func TestOldWebhookWithoutSecret(t *testing.T) {
 				}
 				refused("after the start")
 
-				if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 1 || whs[0].ID != "w" {
+				if whs, _, err := env.st.EnabledWebhooksThatRefuse(t.Context()); err != nil || len(whs) != 1 || whs[0].ID != "w" {
 					t.Errorf("without a secret: %+v, %v", whs, err)
 				}
 				for _, body := range []string{`{"secret_mode":"hmac_sha256"}`, `{"secret_mode":"bearer"}`, `{"secret_mode":"hmac_sha256","secret_value":""}`, `{"enabled":true}`, `{"slug":"i"}`, `{"prompt_template":"x","enabled":false}`, `{"secret_value":"\u0000"}`} {
@@ -145,7 +145,7 @@ func TestOldWebhookWithoutSecret(t *testing.T) {
 						t.Errorf("disable: %d %s", rec.Code, rec.Body)
 					}
 				}
-				if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 0 {
+				if whs, _, err := env.st.EnabledWebhooksThatRefuse(t.Context()); err != nil || len(whs) != 0 {
 					t.Errorf("when disabled: %+v, %v", whs, err)
 				}
 				if rec := env.put("/api/webhooks/w", `{"enabled":true}`); !needsSecret(rec) {
@@ -178,7 +178,40 @@ func TestWebhookWithUnreadableSecret(t *testing.T) {
 	if rec := env.do(t, http.MethodPost, "/api/webhooks/h", `{}`); rec.Code != http.StatusInternalServerError {
 		t.Errorf("a delivery: %d %s", rec.Code, rec.Body)
 	}
-	if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 0 {
+	if whs, _, err := env.st.EnabledWebhooksThatRefuse(t.Context()); err != nil || len(whs) != 0 {
 		t.Errorf("without a secret: %+v, %v", whs, err)
+	}
+}
+
+// TestWebhookModeMustBeKnown: a mode that no delivery is checked in is refused, and a webhook
+// that has one can be changed otherwise, disabled, and given a mode that there is.
+func TestWebhookModeMustBeKnown(t *testing.T) {
+	env, hooks, bot := hookEnv(t)
+	unknown := func(rec *httptest.ResponseRecorder) bool {
+		return rec.Code == http.StatusBadRequest && strings.Contains(rec.Body.String(), "unknown secret_mode: it is bearer or hmac_sha256")
+	}
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "h", PodID: bot.PodID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"other", "HMAC_SHA256", "bearer "} {
+		if rec := env.do(t, http.MethodPost, hooks, `{"slug":"i","target_bot_id":"`+bot.ID+`","secret_value":"s","secret_mode":"`+mode+`"}`); !unknown(rec) {
+			t.Errorf("create %q: %d %s", mode, rec.Code, rec.Body)
+		}
+		if rec := env.put("/api/webhooks/"+wh.ID, `{"slug":"i","secret_mode":"`+mode+`"}`); !unknown(rec) {
+			t.Errorf("change to %q: %d %s", mode, rec.Code, rec.Body)
+		}
+	}
+	if got, err := env.st.GetWebhook(t.Context(), wh.ID); err != nil || got.Slug != "h" || got.SecretMode != "bearer" {
+		t.Errorf("stored %+v, %v", got, err)
+	}
+	inDatabase(t, env, `UPDATE webhooks SET secret_mode = 'other'`)
+	if _, whs, err := env.st.EnabledWebhooksThatRefuse(t.Context()); err != nil || len(whs) != 1 {
+		t.Errorf("of an unknown mode: %+v, %v", whs, err)
+	}
+	for _, body := range []string{`{"slug":"i","secret_mode":"other"}`, `{"enabled":false}`, `{"enabled":true,"secret_mode":"hmac_sha256"}`} {
+		if rec := env.put("/api/webhooks/"+wh.ID, body); rec.Code != http.StatusOK {
+			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+		}
 	}
 }

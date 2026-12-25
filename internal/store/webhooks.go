@@ -41,6 +41,9 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 	if model.NoWebhookSecret(wh.SecretValue) {
 		return model.Webhook{}, model.ErrWebhookNeedsSecret
 	}
+	if !model.KnownWebhookSecretMode(wh.SecretMode) {
+		return model.Webhook{}, model.ErrWebhookSecretMode
+	}
 	if wh.ID == "" {
 		wh.ID = newUUID()
 	}
@@ -124,25 +127,28 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	return whs, rows.Err()
 }
 
-// EnabledWebhooksWithoutSecret returns the enabled webhooks of existing Pods that an older
-// version stored without a secret, by slug. They accept no delivery.
-func (s *SQLiteStore) EnabledWebhooksWithoutSecret(ctx context.Context) ([]model.Webhook, error) {
+// EnabledWebhooksThatRefuse returns the enabled webhooks of existing Pods that an older
+// version stored without a secret, and those with an unknown secret_mode, each by slug. They
+// accept no delivery. One with both faults is in both.
+func (s *SQLiteStore) EnabledWebhooksThatRefuse(ctx context.Context) (noSecret, unknownMode []model.Webhook, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE enabled != 0 AND pod_id IN (SELECT id FROM pods) ORDER BY slug`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var whs []model.Webhook
 	for rows.Next() {
 		var wh model.Webhook
 		if err := s.scanWebhook(rows, &wh); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !wh.SecretUnreadable && model.NoWebhookSecret(wh.SecretValue) {
-			whs = append(whs, wh)
+			noSecret = append(noSecret, wh)
+		}
+		if !model.KnownWebhookSecretMode(wh.SecretMode) {
+			unknownMode = append(unknownMode, wh)
 		}
 	}
-	return whs, rows.Err()
+	return noSecret, unknownMode, rows.Err()
 }
 
 // EditWebhook writes the settings of a webhook that edit names, as model.Store says. One
@@ -195,6 +201,9 @@ func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(curr
 		if onlyEnabled := c == (model.WebhookChange{Enabled: c.Enabled}); enabled || !onlyEnabled {
 			return before, after, model.ErrWebhookNeedsSecret
 		}
+	}
+	if c.SecretMode != nil && !model.KnownWebhookSecretMode(*c.SecretMode) {
+		return before, after, model.ErrWebhookSecretMode
 	}
 	if len(columns.names) == 0 {
 		return before, before, tx.Commit()

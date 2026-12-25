@@ -137,7 +137,7 @@ func TestStoredSecretsAreSealed(t *testing.T) {
 			if err := s.UpsertUserSettings(ctx, model.UserSettings{User: "ryan", ImageAPIKey: image}); err != nil {
 				t.Fatal(err)
 			}
-			if wh, err := s.CreateWebhook(ctx, model.Webhook{ID: "w", Slug: "w", PodID: pod.ID, TargetBotID: bot.ID, SecretValue: hook}); err != nil || wh.SecretValue != hook {
+			if wh, err := s.CreateWebhook(ctx, model.Webhook{ID: "w", Slug: "w", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: hook}); err != nil || wh.SecretValue != hook {
 				t.Fatal(wh, err)
 			}
 			if dev, err := s.CreatePushDevice(ctx, model.PushDevice{ID: "d", User: "ryan", Endpoint: "e", P256DH: public, AuthSecret: auth, DeviceSecretHash: "h"}); err != nil || dev.AuthSecret != auth {

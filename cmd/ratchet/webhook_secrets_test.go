@@ -68,7 +68,17 @@ func TestDoctorWebhookSecrets(t *testing.T) {
 	}
 
 	many := make([]model.Webhook, 25)
-	if got := webhooksWithoutSecret(many); !strings.Contains(got, "25 webhooks") || !strings.Contains(got, "and 5 more") {
-		t.Error(got)
+	got := webhookWarnings(many, many)
+	if len(got) != 2 {
+		t.Fatal(got)
 	}
+	for _, warning := range got {
+		if !strings.Contains(warning, "25 webhooks") || !strings.Contains(warning, "and 5 more") {
+			t.Error(warning)
+		}
+	}
+
+	execDB(t, cfg.DBPath, `DELETE FROM webhooks WHERE id IN ('w4', 'w5')`)
+	execDB(t, cfg.DBPath, insert+`('w6', 'odd', 'p', 'b', 'HMAC', 'SECRET', '', 1), ('w7', 'later', 'p', 'b', 'x', 'SECRET', '', 0)`)
+	check("WARN", "1 webhook with an unknown secret_mode", `"odd" (id w6, Pod p, mode "HMAC")`, "every delivery is refused", "docs/setup.md")
 }
