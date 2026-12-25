@@ -325,7 +325,7 @@ Pods holding high-value credentials (such as `infra` SSH keys or cloud API token
   - **Time Asleep Does Not Count:** The window is measured with the system's monotonic clock, which on Linux stands still while the machine is suspended (a laptop or a paused virtual machine). A Pod unlocked before a suspend therefore stays unlocked for the rest of its window after it, longer than the time shown. The wall clock is not used as well, since a correction of it, for example by NTP after a start with a wrong time, would lock Pods earlier than their setting. Lock Pods before suspending the machine.
   - **Unlock of a Pod That Changes Meanwhile:** An unlock can wait for minutes, so it reads the Pod again when its turn comes, and also heeds what changes until the key is set. A changed auto-lock duration applies to the new unlock; the unlock of a Pod deleted meanwhile fails with `404` and leaves no key in RAM.
   - **Unlock Needs a Database That Can Be Written:** At each unlock of a locked Pod, and before its key can be used, Ratchet cancels the commands that were approved before the lock and have not started. If that fails the Pod stays locked. An unlock waits for the database at most until its request ends, and does not hold up the unlock of another Pod by anything but the database itself, which all writes share.
-  - **Behavior While Locked (`🔒`) & Deletion Guard:** Interactive `SendUserMessage` / `SubmitInterviewReply` requests return HTTP `423 Locked` (automatically opening the WebAuthn touch prompt in the UI and delivering the message once unlocked), while inbound webhooks and scheduled timers remain safely queued in `pending` mailbox status until the next unlock. Deleting an encrypted Pod (`DELETE /api/pods/{podID}`) always requires fresh hardware-key touch re-authentication (or Offline Recovery Key) even while the Pod is unlocked in RAM. While locked, an encrypted Pod omits its bot roster entirely: `GET /api/pods`, `GET /api/pods/{podID}`, and `GET /api/pods/{podID}/bots` all return `bots: []` (and the sidebar shows no bot rows or "+" new-bot button) until the Pod is unlocked; `POST /api/pods/{podID}/bots`, `GET /api/bots/{botID}`, and `PUT /api/bots/{botID}` return `423 Locked`.
+  - **Behavior While Locked (`🔒`) & Deletion Guard:** Interactive `SendUserMessage` / `SubmitInterviewReply` requests return HTTP `423 Locked` (automatically opening the WebAuthn touch prompt in the UI and delivering the message once unlocked), while inbound webhooks and scheduled timers remain safely queued in `pending` mailbox status until the next unlock. Deleting an encrypted Pod (`DELETE /api/pods/{podID}`) always requires fresh hardware-key touch re-authentication (or Offline Recovery Key) even while the Pod is unlocked in RAM. A delete of any Pod fails, and keeps the Pod, while the engine cannot remove its containers and volume (it is down, or the Pod stays in use): without the Pod nothing would remove them. The volume goes only when all of the Pod's containers are gone, so a Pod that is kept for them has its workspace still. While locked, an encrypted Pod omits its bot roster entirely: `GET /api/pods`, `GET /api/pods/{podID}`, and `GET /api/pods/{podID}/bots` all return `bots: []` (and the sidebar shows no bot rows or "+" new-bot button) until the Pod is unlocked; `POST /api/pods/{podID}/bots`, `GET /api/bots/{botID}`, and `PUT /api/bots/{botID}` return `423 Locked`.
 
 ### 4.5 Pod Preview (Owner-Only HTTP Proxy Into a Pod Port)
 Pods publish no ports. With `RATCHET_PREVIEW_DOMAIN` set, a Pod's owner can open an HTTP server listening on the Pod's loopback address, in a **🌐 Preview** tile or in a tab. The page a Pod serves is treated as hostile: it may be written by a bot, or by whatever the bot fetched.
@@ -1152,7 +1152,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   packages. The Pod is read again just before that container is made, so a
   setting its owner saves meanwhile counts. An import that fails later leaves the
   settings in place, and its error names those it stored (not with
-  `rollback_on_error`, which deletes the Pod). When the image with the packages
+  `rollback_on_error`, which deletes the Pod). If who began the import does not own the Pod
+  any more, or that cannot be checked, `rollback_on_error` keeps it too, and its owner is
+  told so. That is checked before the Pod's bots are ended, and again when nobody uses the
+  Pod any more, before anything of it is removed. When the image with the packages
   cannot be built, the files are restored but no restored script or service runs:
   the next start builds the image again and runs them. The answer says so in
   `warnings`, with the build error. The resource limits (CPU, memory) are applied
@@ -1215,7 +1218,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   also names the step.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Over the quota:** if the owner's quota does not let the Pod run, the import answers `429` and says so, and
-  `rollback_on_error` removes the Pod as after any other failure.
+  `rollback_on_error` removes the Pod as after any other failure of an import whose
+  requester still owns it.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
   `parent_bot_id` through it.

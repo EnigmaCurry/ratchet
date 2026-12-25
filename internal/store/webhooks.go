@@ -135,10 +135,10 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 type WebhookFaults struct {
 	NoSecret, UnknownMode []model.Webhook // these accept no delivery
 	ShortSecret           []model.Webhook // but not none; these work
+	Unreadable            int             // whose secret cannot be read, and so is not judged
 }
 
-// WebhookFaults returns those that an older version stored. A secret that cannot be read is
-// not judged.
+// WebhookFaults returns those that an older version stored, and how many it cannot judge.
 func (s *SQLiteStore) WebhookFaults(ctx context.Context) (faults WebhookFaults, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE enabled != 0 AND pod_id IN (SELECT id FROM pods) ORDER BY slug`)
 	if err != nil {
@@ -151,7 +151,7 @@ func (s *SQLiteStore) WebhookFaults(ctx context.Context) (faults WebhookFaults, 
 			return faults, err
 		}
 		if wh.SecretUnreadable {
-			// not judged
+			faults.Unreadable++
 		} else if model.NoWebhookSecret(wh.SecretValue) {
 			faults.NoSecret = append(faults.NoSecret, wh)
 		} else if model.ShortWebhookSecret(wh.SecretValue) {

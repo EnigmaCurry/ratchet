@@ -160,6 +160,7 @@ type lockHarness struct {
 	vt  *vault.Vault
 	srv *server.Server
 	fa  *fakeActor
+	sb  *fakeSandbox
 	pod model.Pod
 	dek []byte
 }
@@ -173,8 +174,9 @@ func newLockHarness(t *testing.T) *lockHarness {
 	}
 	t.Cleanup(func() { st.Close() })
 	h := &lockHarness{lockFaults: &lockFaults{}, st: st, vt: vault.New(), dek: bytes.Repeat([]byte("k"), 32), fa: &fakeActor{st: st}}
+	h.sb = newFakeSandbox()
 	h.srv = server.New(server.Deps{Cfg: config.Config{AuthMode: "proxy", DataDir: filepath.Join(tmp, "data"), WebAuthnRPID: lockRPID, WebAuthnOrigin: "https://" + lockRPID}, Store: lockFaultStore{st, h.lockFaults},
-		Sandbox: lockFaultSandbox{newFakeSandbox(), h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
+		Sandbox: lockFaultSandbox{h.sb, h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
 	st.SetKeyring(h.vt)
 	h.pod = model.Pod{ID: "p", Slug: "p", CreatedBy: "u@example.com", Encrypted: true, EncryptedDEK: "x", AutoLockSeconds: 3600}
 	h.vt.UnlockPodWithDEK(h.pod, h.dek)
@@ -644,5 +646,42 @@ func TestSessionThatExpiresDoesNotHitUnlock(t *testing.T) {
 				t.Errorf("%d resets, still to be done %v", h.count(), h.due())
 			}
 		})
+	}
+}
+
+// The settings of a Pod are saved just when its time has run out. What runs in it ends, and an
+// unlock during that waits for it and is not hit. A Pod whose lock is done is left alone.
+func TestSaveOfExpiredPodDoesNotHitUnlock(t *testing.T) {
+	h := newLockHarness(t)
+	unlocked := make(chan bool, 1)
+	var once sync.Once
+	h.lockFaults.mu.Lock()
+	h.hook = func() {
+		once.Do(func() {
+			go func() { unlocked <- !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() }()
+			time.Sleep(100 * time.Millisecond)
+			if _, usable := h.vt.PeekPodDEK("p"); usable {
+				t.Error("unlocked while the Pod is being reset")
+			}
+		})
+	}
+	h.lockFaults.mu.Unlock()
+	h.expire()
+	h.put(t, `{"display_name": "new"}`)
+	select {
+	case ok := <-unlocked:
+		if !ok {
+			t.Error("not unlocked after the lock")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing was ended in the Pod")
+	}
+	if h.count() != 1 || h.due() {
+		t.Errorf("%d resets, still to be done %v", h.count(), h.due())
+	}
+	h.do(http.MethodPost, "/lock", "")
+	h.put(t, `{"display_name": "newer"}`)
+	if h.count() != 2 {
+		t.Errorf("%d resets, want 2: a Pod whose lock is done was reset", h.count())
 	}
 }

@@ -875,7 +875,8 @@ and the end do not count, so a secret of only those is refused too.
 
 A shorter secret that is stored keeps working, and the other settings of its webhook can be
 changed without a new one. The log of each start and `ratchet doctor` name the enabled
-webhooks that have one, but not the secret. One that cannot be read is not judged.
+webhooks that have one, but not the secret. One that cannot be read is not judged;
+`ratchet doctor` says how many these are.
 
 ```text
 [WARN] webhook-secrets        1 webhook with a short secret (under 16 characters), which still works but is easier to guess: "github" (id 6f1c..., Pod 0b7e...). ...
@@ -954,6 +955,13 @@ restart Ratchet: that locks all Pods.
 `ratchet vault-reset` yourself, restart a running server afterwards: it is not told of the
 reset, so the key of a deleted Pod that was unlocked stays in its memory until the Pod's
 auto-lock time is over or the server is restarted.
+
+A Pod whose containers or volume cannot be removed, as when the container engine is down, is
+kept with its workspace, files and chats: the volume is not touched while a container of the
+Pod is left. If only its record in the database cannot be deleted, its data is gone, but it is
+still listed. The command names such Pods with the reason and ends with status `3`, and no Vault is
+reset: the old security keys are still enrolled and still work until a later run succeeds.
+Run it again when the cause is repaired.
 
 ## Events left by a budget pause
 

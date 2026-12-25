@@ -1874,6 +1874,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		if namesAutoLock {
 			defer s.lockPodAutoLock(existing.ID)()
 		}
+		// The sandbox can have waited long for the Pod: the user may not own it any more.
+		if err := s.stillOwner(ctx, u.ID, existing.ID); err != nil {
+			return model.Pod{}, err
+		}
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
@@ -1924,6 +1928,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !saved {
 		err = notSaved(err)
 	}
+	var lost *accessLostError
+	if errors.As(err, &lost) {
+		writeError(w, lost.status, lost.text)
+		return
+	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
 		return
@@ -1957,10 +1966,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			s.syncPodSpeech(ctx, pod, "")
 		}()
 	}
-	if updated.Locked {
-		s.podSSH.ClosePod(updated.ID)
-		s.ClosePodPreviewTunnels(updated.ID)
-		s.ClosePodCDPSessions(updated.ID)
+	if updated.Locked && s.deps.Vault != nil {
+		s.deps.Vault.FinishDue(updated.ID) // its time may have run out just now
 	}
 	if s.deps.Matrix != nil && updated.DisplayName != before.DisplayName {
 		s.deps.Matrix.Kick()
@@ -1971,9 +1978,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				log.Printf("ratchet [WARN] pod %s: apply its CPU and memory limits: %v", updated.Slug, aerr)
 			}
 		}
-		if updated.Locked {
-			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if applies {
+		if !updated.Locked && applies {
 			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
 				failure := "failed to apply pod firewall"
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
@@ -2009,7 +2014,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
+	if err := s.deletePodAndResources(r.Context(), pod, nil); err != nil {
 		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
@@ -2289,10 +2294,19 @@ type podRemovalUndoer interface {
 	UndoPodRemoval(pod model.Pod)
 }
 
+// podDeleter is the slice of SandboxManager that asks, once nobody uses the Pod any more,
+// whether its resources may still be removed.
+type podDeleter interface {
+	DeletePodResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error
+}
+
+var _ podDeleter = (*sandbox.SandboxManager)(nil)
+
 // deletePodAndResources ends a Pod's bots, locks its Vault slot, closes active
 // tunnels and speech relays, removes sandbox resources, deletes the Pod row,
-// and clears cached per-Pod state and disk directories.
-func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error {
+// and clears cached per-Pod state and disk directories. If may is not nil, it is asked
+// after the waits, before anything is removed; its error keeps the Pod.
+func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error {
 	// The bots and their tasks are held until the Pod is gone, so none works on
 	// in a Pod without resources; if the delete fails, their queue wakes them.
 	held := map[string]func(){}
@@ -2317,7 +2331,15 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 				undoer.UndoPodRemoval(pod)
 			}
 		}()
-		if err := s.deps.Sandbox.RemovePodResources(ctx, pod, true); err != nil {
+		remove := func() error { return s.deps.Sandbox.RemovePodResources(ctx, pod, true) }
+		if d, ok := s.deps.Sandbox.(podDeleter); ok && may != nil {
+			remove = func() error { return d.DeletePodResources(ctx, pod, may) }
+		} else if may != nil {
+			if err := may(ctx); err != nil {
+				return err
+			}
+		}
+		if err := remove(); err != nil {
 			return err // without the Pod, nothing would remove them
 		}
 	}
@@ -4619,7 +4641,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	// none: once the client is gone, the Pod is free again after importTurnLimit.
 	defer context.AfterFunc(r.Context(), func() { time.AfterFunc(importTurnLimit, func() { release() }) })()
 
-	archive := &podArchiveImport{s: s, podID: pod.ID}
+	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
+	archive := &podArchiveImport{s: s, podID: pod.ID, user: user}
 	archive.run, _ = r.Context().Value(importRunKey{}).(*userRun)
 	up, stop := newImportUpload(r.Context(), http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes), func() {
 		if archive.run != nil {
@@ -4629,7 +4652,6 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	defer stop()
 	resp, err := s.importPodArchive(up.ctx, pod, up, archive)
 	// Before the Pod can go: access can have been lost since the import began.
-	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
 	readers := s.importReaders(pod.ID, pod.OwnerUserID, user)
 	if s.podGone(pod.ID) {
 		// Whatever the import ran into because of that. Files it wrote since outside
@@ -4645,11 +4667,33 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	// One who has lost the Pod does not delete it, whatever the import failed of. Nor is it
+	// deleted when that cannot be checked.
+	var lost *accessLostError
+	var leave error // why it stays
+	if errors.As(err, &lost) {
+		leave = lost
+	}
+	may := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		leave = archive.stillOwner(ctx)
+		return leave
+	}
+	if s.podGone(pod.ID) {
+		may = nil // it is nobody's any more
+	} // else ErrPodDeleted says only that a delete was begun: it can fail, and the Pod stays
 	removed := false
-	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && held == turn {
+	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && leave == nil && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
-		removed = s.deletePodAndResources(dctx, pod) == nil
+		// Asked before the bots end, and again after the wait for the Pod.
+		if may == nil || may(dctx) == nil {
+			removed = s.deletePodAndResources(dctx, pod, may) == nil
+		}
 		cancel()
+		if leave != nil { // since the check above, perhaps
+			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
+		}
 		if removed {
 			archive.stored, archive.bots = nil, nil
 			// Who else may read the texts cannot be told any more, but whose Pod it
@@ -4660,7 +4704,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	kept := archive.kept()
-	if errors.Is(err, model.ErrPodDeleted) {
+	if rollbackOnErr && leave != nil {
+		why := "who began the restore may not do that any more"
+		if !errors.As(leave, new(*accessLostError)) {
+			why = "whether who began the restore may still do that could not be checked: " + leave.Error()
+		}
+		kept = " (The Pod was not removed: " + why + ".)" + kept
+	}
+	if errors.Is(err, model.ErrPodDeleted) && (leave == nil || s.podGone(pod.ID)) {
 		kept = ""
 	}
 	status, msg := http.StatusInternalServerError, err.Error()+kept
@@ -4668,14 +4719,16 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, model.ErrPodDeleted):
 		status = http.StatusConflict
+	case errors.As(err, &lost): // for the owner: who began it is not told this
+		status, msg = lost.status, "Who began the restore does not own the Pod any more, or their account was disabled, so it was stopped."+kept
 	case errors.Is(err, model.ErrPodLocked):
 		status, msg = http.StatusLocked, "The Pod was locked while the backup was being restored."+kept
 	case errors.Is(err, model.ErrUserQuotaExceeded):
 		status, msg = http.StatusTooManyRequests, "The quota of the Pod's owner does not let this Pod run now, so the backup was not restored: "+msg
 	case errors.As(err, &mbe):
-		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"
+		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"+kept
 	case !up.complete() && r.Context().Err() != nil:
-		msg = "The connection was lost before all of the backup was uploaded."
+		msg = "The connection was lost before all of the backup was uploaded." + kept
 	case errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil:
 		status = http.StatusBadRequest
 	}
@@ -4736,7 +4789,10 @@ func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.R
 	if pod, err = s.deps.Store.GetPod(ctx, pod.ID); err != nil {
 		return resp, err
 	}
-	importWarnings := archive.afterExtract(ctx, pod)
+	importWarnings, err := archive.afterExtract(ctx, pod)
+	if err != nil {
+		return resp, err
+	}
 	if noPackages != nil {
 		importWarnings = append(importWarnings, fmt.Sprintf("The image with the Pod's extra packages (%s) could not be built, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
 	}
@@ -4747,7 +4803,7 @@ func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.R
 	manifestRestored := false
 	restoredBots := []string{}
 	if archive.manifest != nil {
-		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest)
+		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest, archive.stillOwner)
 		if rerr != nil {
 			archive.invalid, archive.bots = rerr, restored
 			return resp, rerr

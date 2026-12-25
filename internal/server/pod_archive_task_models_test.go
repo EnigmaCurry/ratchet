@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -103,7 +104,7 @@ func TestPodArchiveRestoreTaskModelsValidationAndEncryptedFlagClear(t *testing.T
 		},
 	}
 
-	_, warnings, err := s.restorePodArchive(ctx, pod, manifest)
+	_, warnings, err := s.restorePodArchive(ctx, pod, manifest, nil)
 	if err != nil {
 		t.Fatalf("restorePodArchive plain: %v", err)
 	}
@@ -142,5 +143,39 @@ func TestPodArchiveRestoreTaskModelsValidationAndEncryptedFlagClear(t *testing.T
 		default:
 			t.Fatalf("unexpected task %+v", tk)
 		}
+	}
+}
+
+// A temperature that a request may not set is not restored either. The bot is, with the
+// model's default, and a warning says so.
+func TestImportedTemperatureIsInRange(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := &Server{deps: Deps{Store: st, Cfg: config.Config{DataDir: tmp, BlobsDir: tmp}}}
+	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", DisplayName: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"low": 0, "zero": 0, "mid": 0.7, "top": 2, "high": 0}
+	var bots []podArchiveBotBundle
+	for name, temperature := range map[string]float64{"low": -0.1, "zero": 0, "mid": 0.7, "top": 2, "high": 2.1} {
+		bots = append(bots, podArchiveBotBundle{Bot: model.Bot{ID: "old-" + name, Name: name, Temperature: temperature}})
+	}
+	_, warnings, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Bots: bots}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, temperature := range want {
+		if b, err := st.GetBotByPodAndName(ctx, pod.ID, name); err != nil || b.Temperature != temperature {
+			t.Errorf("%s: %v, %v; want %v", name, b.Temperature, err, temperature)
+		}
+	}
+	if all := strings.Join(warnings, "\n"); len(warnings) != 2 || !strings.Contains(all, `bot "low": archived temperature (-0.1)`) || !strings.Contains(all, `bot "high": archived temperature (2.1)`) {
+		t.Errorf("%q", warnings)
 	}
 }

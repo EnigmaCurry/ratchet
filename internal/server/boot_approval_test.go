@@ -42,10 +42,27 @@ type bootFakeSandbox struct {
 	gate       sandbox.BootGate
 	extracting func()
 	cutOff     bool
-	noPackages error // the import could not install the packages
-	listed     bool  // ListWorkspaceDir was called
-	importErr  error // when set, the import fails with it at once
-	lateErr    error // when set, it does so after the extraction
+	noPackages error  // the import could not install the packages
+	listed     bool   // ListWorkspaceDir was called
+	importErr  error  // when set, the import fails with it at once
+	lateErr    error  // when set, it does so after the extraction
+	removals   int    // the containers and the volume were removed
+	removing   func() // the wait for the Pod, before that
+}
+
+func (f *bootFakeSandbox) DeletePodResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error {
+	if f.removing != nil {
+		f.removing()
+	}
+	if err := may(ctx); err != nil {
+		return err
+	}
+	return f.RemovePodResources(ctx, pod, true)
+}
+
+func (f *bootFakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, volume bool) error {
+	f.removals++
+	return f.fakeSandbox.RemovePodResources(ctx, pod, volume)
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {

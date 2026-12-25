@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"os"
 	"strings"
 	"testing"
@@ -82,8 +83,19 @@ func TestDoctorWebhookSecrets(t *testing.T) {
 	execDB(t, cfg.DBPath, insert+`('w6', 'odd', 'p', 'b', 'HMAC', 'SECRET-long-enough', '', 1), ('w7', 'later', 'p', 'b', 'x', 'SECRET-long-enough', '', 0)`)
 	check("WARN", "1 webhook with an unknown secret_mode", `"odd" (id w6, Pod p, mode "HMAC")`, "every delivery is refused", "docs/setup.md")
 
+	unreadable := secrets.Prefix + base64.StdEncoding.EncodeToString(make([]byte, 64)) // by no key
+	if !secrets.IsSealed(unreadable) {
+		t.Fatal("does not count as sealed")
+	}
 	// Of 15 characters is short, one that cannot be read or that is disabled is not judged.
 	execDB(t, cfg.DBPath, `DELETE FROM webhooks WHERE id = 'w6'`)
-	execDB(t, cfg.DBPath, insert+`('w8', 'brief', 'p', 'b', 'bearer', 'SECRET-15-chars', '', 1), ('w9', 'brief-off', 'p', 'b', 'bearer', 'SECRET', '', 0), ('wa', 'just', 'p', 'b', 'bearer', 'SECRET-16-charss', '', 1), ('wb', 'sealed', 'p', 'b', 'bearer', '`+secrets.Prefix+`SECRET', '', 1)`)
+	execDB(t, cfg.DBPath, insert+`('w8', 'brief', 'p', 'b', 'bearer', 'SECRET-15-chars', '', 1), ('w9', 'brief-off', 'p', 'b', 'bearer', 'SECRET', '', 0), ('wa', 'just', 'p', 'b', 'bearer', 'SECRET-16-charss', '', 1), ('wb', 'sealed', 'p', 'b', 'bearer', '`+unreadable+`', '', 1)`)
 	check("WARN", "1 webhook with a short secret (under 16 characters)", `: "brief" (id w8, Pod p). `, "still works", "docs/setup.md")
+	if all := webhookSecretDoctorChecks(t.Context(), cfg); len(all) != 2 || all[0].Status != "INFO" || !strings.HasPrefix(all[0].Detail, "1 webhook secret could not be read") {
+		t.Errorf("%+v", all)
+	}
+	execDB(t, cfg.DBPath, `DELETE FROM webhooks WHERE id = 'w8'`)
+	check("PASS", "if its secret can be read, one of at least 16 characters; 1 webhook secret could not be read")
+	execDB(t, cfg.DBPath, insert+`('wc', 'sealed2', 'p', 'b', 'bearer', '`+unreadable+`', '', 1), ('wd', 'sealed-off', 'p', 'b', 'bearer', '`+unreadable+`', '', 0)`)
+	check("PASS", "2 webhook secrets could not be read")
 }

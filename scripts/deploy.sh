@@ -211,8 +211,12 @@ if [[ "${RATCHET_RUNTIME:-docker}" == "podman" ]]; then
             exec podman exec ratchet /usr/local/bin/ratchet matrix "$@" ;;
         vault-reset)
             check_protection
-            podman exec ratchet /usr/local/bin/ratchet vault-reset "$@"
-            exec systemctl --user restart ratchet.service ;;
+            rc=0
+            podman exec ratchet /usr/local/bin/ratchet vault-reset "$@" || rc=$?
+            # 3: it could not remove some of the Pods, but perhaps did others
+            [[ $rc == 0 || $rc == 3 ]] || exit "$rc"
+            systemctl --user restart ratchet.service
+            exit "$rc" ;;
         open)
             port_suffix=""
             [[ "${RATCHET_PODMAN_PORT:-443}" != "443" ]] && port_suffix=":${RATCHET_PODMAN_PORT}"
@@ -946,8 +950,12 @@ case "$ACTION" in
         ;;
     vault-reset)
         check_protection
-        dc exec ratchet /usr/local/bin/ratchet vault-reset "$@"
+        rc=0
+        dc exec ratchet /usr/local/bin/ratchet vault-reset "$@" || rc=$?
+        # 3: it could not remove some of the Pods, but perhaps did others
+        [[ $rc == 0 || $rc == 3 ]] || exit "$rc"
         dc restart ratchet
+        exit "$rc"
         ;;
     open)
         url="https://${TRAEFIK_HOST}"

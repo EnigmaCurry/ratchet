@@ -5583,9 +5583,20 @@ func markJobsKilledLocked(ps *podState) {
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
 // With removeVolume the Pod is being deleted: from the call on, nothing is
 // created for it again (ErrPodDeleted), unless UndoPodRemoval is called. Its time is
-// bounded like ResetPodVM's. It returns an error only if it removed nothing, because the Pod
-// was in use all that time.
+// bounded like ResetPodVM's. It returns an error if the Pod was in use all that time, or if
+// a container or the volume of the Pod can still be there, as when the engine is down.
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
+	return m.removePodResources(ctx, pod, removeVolume, nil)
+}
+
+// DeletePodResources is RemovePodResources for a Pod that is being deleted, volume included.
+// When the wait for the Pod is over, it asks may; on an error of that it returns it and
+// removes nothing.
+func (m *SandboxManager) DeletePodResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error {
+	return m.removePodResources(ctx, pod, true, may)
+}
+
+func (m *SandboxManager) removePodResources(ctx context.Context, pod model.Pod, removeVolume bool, may func(context.Context) error) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
 	ps := m.getPodState(podKey(pod))
@@ -5599,9 +5610,21 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 		return err
 	}
 	defer ps.mu.Unlock()
+	if may != nil {
+		if err := may(ctx); err != nil {
+			return err
+		}
+	}
 	ps.pod = pod
 
-	m.removeResourcesLocked(ctx, ps, pod, removeVolume)
+	if err := m.removeResourcesLocked(ctx, ps, pod, removeVolume); err != nil {
+		if ps.containerID == "" {
+			ps.cdpPort, ps.idleSince = 0, nil
+			markJobsKilledLocked(ps)
+			resetStatsLocked(ps)
+		}
+		return fmt.Errorf("sandbox: Pod %q could not be removed, try again later: %w", podKey(pod), err)
+	}
 	if removeVolume {
 		m.sweepLateCreatesLocked(ps, pod)
 	}
@@ -5643,18 +5666,50 @@ func warnForeignLeft(pod model.Pod, err error) {
 
 // removeResourcesLocked removes pod's containers, network and, if asked, volume.
 // Resources labelled for another instance are left, with a warning (backlog #135);
-// the rest is removed. ctx is a removalContext. Caller must hold ps.mu.
-func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) {
-	warnForeignLeft(pod, m.dropContainerLocked(ctx, ps, pod))
-	warnForeignLeft(pod, m.removePodFirewallLocked(ctx, ps, pod))
+// the rest is removed. It returns an error if a container or the volume of the Pod can still
+// be there; the volume is not touched before the containers are gone, so that a Pod which is
+// not removed keeps its files. A network alone runs and holds nothing. ctx is a
+// removalContext. Caller must hold ps.mu.
+func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) error {
+	cerr, ferr := m.dropContainerLocked(ctx, ps, pod), m.removePodFirewallLocked(ctx, ps, pod)
+	warnForeignLeft(pod, cerr)
+	warnForeignLeft(pod, ferr)
+	// The container of another instance can keep ours, or our volume, from being removed.
+	foreign := errors.Is(cerr, ErrForeignInstance) || errors.Is(ferr, ErrForeignInstance)
+	var left []error
+	if cerr != nil && !foreign && ps.containerID != "" { // perhaps under another name than the Pod's
+		left = append(left, cerr)
+	}
+	for kind, name := range map[string]string{kindPodContainer: PodContainerName(pod), kindCryptHelper: PodCryptHelperName(pod), kindFirewall: PodFirewallContainerName(pod)} {
+		if there, err := m.ownContainerThere(ctx, kind, name); err != nil {
+			left = append(left, fmt.Errorf("inspect %s: %w", name, err))
+		} else if there && !foreign {
+			left = append(left, fmt.Errorf("container %s is still there", name))
+		}
+	}
 	warnForeignLeft(pod, m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
-	if removeVolume {
+	if removeVolume && len(left) == 0 {
 		// Exclude volume-usage measurements (cancelling one in flight) so a
 		// helper's bind cannot re-create the volume after it is removed.
 		release := m.lockVolumeUsageForRemoval(ctx, pod)
-		warnForeignLeft(pod, m.removeOwnedVolume(ctx, PodVolumeName(pod)))
+		err := m.removeOwnedVolume(ctx, PodVolumeName(pod))
 		release()
+		warnForeignLeft(pod, err)
+		if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrForeignInstance) && !foreign {
+			left = append(left, fmt.Errorf("remove volume: %w", err))
+		}
 	}
+	return errors.Join(left...)
+}
+
+// ownContainerThere reports whether the engine has a container of that name that is not
+// another instance's.
+func (m *SandboxManager) ownContainerThere(ctx context.Context, kind, name string) (bool, error) {
+	insp, err := m.docker.InspectContainer(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && m.foreignResource(kind, name, insp.Config.Labels) == nil, err
 }
 
 // sweepLateCreatesLocked is for a Pod whose resources a delete just removed: if the
@@ -5682,7 +5737,9 @@ func (m *SandboxManager) sweepLateCreatesLocked(ps *podState, pod model.Pod) {
 		}
 		ctx, cancel := removalContext(context.Background())
 		defer cancel()
-		m.removeResourcesLocked(ctx, ps, pod, true)
+		if err := m.removeResourcesLocked(ctx, ps, pod, true); err != nil {
+			log.Printf("ratchet [WARN] removing Pod %q: what the engine made late can still be there: %v", podKey(pod), err)
+		}
 	}()
 }
 

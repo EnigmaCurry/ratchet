@@ -21,11 +21,14 @@ func (s *Server) importManifest(ctx context.Context, pod model.Pod, m podArchive
 	if err != nil {
 		return nil, nil, err
 	}
-	im := &podArchiveImport{s: s, podID: pod.ID}
+	if _, err := s.deps.Store.EnsureUser(ctx, pod.OwnerUserID, pod.OwnerUserID, model.UserRoleUser); err != nil {
+		return nil, nil, err
+	}
+	im := &podArchiveImport{s: s, podID: pod.ID, user: pod.OwnerUserID}
 	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Data: raw}); err != nil {
 		return nil, nil, err
 	}
-	return s.restorePodArchive(ctx, pod, *im.manifest)
+	return s.restorePodArchive(ctx, pod, *im.manifest, nil)
 }
 
 func TestPodArchiveBashApprovalPolicyRoundTripAndValidation(t *testing.T) {
@@ -227,6 +230,9 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if _, err := st.EnsureUser(ctx, "u1", "u1", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{deps: Deps{Store: st, Cfg: config.Config{DataDir: tmp, BlobsDir: tmp}}}
 	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", DisplayName: "Old"})
 	if err != nil {
@@ -234,15 +240,15 @@ func TestPodArchiveTakesThePolicyLock(t *testing.T) {
 	}
 	for name, write := range map[string]func() error{
 		"mode": func() error {
-			_, err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
+			_, err := (&podArchiveImport{s: s, podID: pod.ID, user: "u1"}).beforeExtract(ctx, model.ArchiveManifest{Data: []byte(`{"pod":{"bash_approval_policy":{"mode":"all"}}}`)})
 			return err
 		},
 		"mode, afterwards": func() error {
-			(&podArchiveImport{s: s, podID: pod.ID}).afterExtract(ctx, pod)
-			return nil
+			_, err := (&podArchiveImport{s: s, podID: pod.ID, user: "u1"}).afterExtract(ctx, pod)
+			return err
 		},
 		"other settings": func() error {
-			_, _, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Pod: podArchivePodMeta{CPULimit: 2}})
+			_, _, err := s.restorePodArchive(ctx, pod, podArchiveManifest{Pod: podArchivePodMeta{CPULimit: 2}}, nil)
 			return err
 		},
 	} {
@@ -282,6 +288,9 @@ func TestUnknownModeGoesBackOnlyWhenNothingIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if _, err := st.EnsureUser(ctx, "u1", "u1", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
 	for what, c := range map[string]struct {
 		sb     archiveSandbox
 		second *model.ArchiveManifest
@@ -298,16 +307,19 @@ func TestUnknownModeGoesBackOnlyWhenNothingIsHeld(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		im := &podArchiveImport{s: s, podID: pod.ID}
+		im := &podArchiveImport{s: s, podID: pod.ID, user: "u1"}
 		if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); err != nil {
 			t.Fatal(err)
 		}
 		if c.second != nil {
-			if _, err := (&podArchiveImport{s: s, podID: pod.ID}).beforeExtract(ctx, *c.second); err != nil {
+			if _, err := (&podArchiveImport{s: s, podID: pod.ID, user: "u1"}).beforeExtract(ctx, *c.second); err != nil {
 				t.Fatal(err)
 			}
 		}
-		warnings := im.afterExtract(ctx, pod)
+		warnings, err := im.afterExtract(ctx, pod)
+		if err != nil {
+			t.Fatal(err)
+		}
 		got, err := st.GetPod(ctx, pod.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -336,17 +348,20 @@ func TestImportOverAnUnreadPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if _, err := st.EnsureUser(ctx, "u1", "u1", model.UserRoleUser); err != nil {
+		t.Fatal(err)
+	}
 	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: "u1", Slug: "s", DisplayName: "s", BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: "rules"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	im := &podArchiveImport{s: &Server{deps: Deps{Store: unreadStore{st}}}, podID: pod.ID}
+	im := &podArchiveImport{s: &Server{deps: Deps{Store: unreadStore{st}}}, podID: pod.ID, user: "u1"}
 	if _, err := im.beforeExtract(ctx, model.ArchiveManifest{Problem: "it has no Pod settings"}); !errors.Is(err, model.ErrPodLocked) {
 		t.Errorf("err = %v", err)
 	}
 	// Nor does the end of one say that the Pod is in mode "off".
-	if w := im.afterExtract(ctx, pod); len(w) != 0 {
-		t.Errorf("warnings %q", w)
+	if w, err := im.afterExtract(ctx, pod); len(w) != 0 || err != nil {
+		t.Errorf("warnings %q, %v", w, err)
 	}
 	if got, _ := st.GetPod(ctx, pod.ID); got.BashApprovalPolicy == nil || got.BashApprovalPolicy.Mode != "rules" {
 		t.Errorf("policy %+v", got.BashApprovalPolicy)
@@ -393,7 +408,7 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 		}
 	}
 	ls.read, ls.write = look, look
-	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{CPULimit: 4}); err != nil {
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{CPULimit: 4}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if calls == 0 || free != 0 {
@@ -418,7 +433,7 @@ func TestPodArchiveKeepsLimitsSavedMeanwhile(t *testing.T) {
 	if err := s.setPodPolicyLocked(ctx, pod.ID, &model.PodBashApprovalPolicy{Mode: "rules"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{DisabledSkills: []string{"x"}}); err != nil {
+	if _, err := s.mergePodArchiveSettings(ctx, pod.ID, podArchivePodMeta{DisabledSkills: []string{"x"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.GetPod(ctx, pod.ID)

@@ -22,6 +22,8 @@
 # inspect prints; $STUB_MOUNT_FAIL fails reading a container's mounts.
 # $STUB_RM_HOOK is shell code run at each `rm -f` of containers and, as
 # systemctl (same stub), at each call, to change something behind the script's back.
+# $STUB_EXEC_RC is the exit status of `exec` and `compose exec`; with it, those, other
+# compose commands and systemctl are printed.
 # $STUB_USERS_FAIL fails ps --filter volume=.
 # $STUB_WIPE_FAIL fails the `compose run` that wipes /data. $STUB_LS_FAIL names a kind whose listing fails, $STUB_RM_FAIL a
 # "KIND NAME" whose removal does. $STUB_ID_FILE is the instance-id file:
@@ -111,6 +113,8 @@ compose() { # args after "compose"
         esac
     done
     if [[ -z "$svc_seen" ]]; then echo "compose $*" >> "$S/compose"
+        [[ -z "${STUB_EXEC_RC:-}" ]] || echo "stub: $*"
+        [[ " $* " != *" exec "* ]] || return "${STUB_EXEC_RC:-0}"
         if [[ " $* " == *" down -v "* && -n "${STUB_ID_FILE:-}" ]]; then rm -f "$STUB_ID_FILE"; fi
         return 0
     fi
@@ -156,7 +160,8 @@ rmres() { # kind names...
     return "$rc"
 }
 hook() { [[ -z "${STUB_RM_HOOK:-}" ]] || (eval "$STUB_RM_HOOK"); }
-if [[ "$(basename "$0")" == systemctl ]]; then hook; exit; fi
+if [[ "$(basename "$0")" == systemctl ]]; then [[ -z "${STUB_EXEC_RC:-}" ]] || echo "stub: $*"; hook; exit; fi
+if [[ "$1" == exec && -n "${STUB_EXEC_RC:-}" ]]; then echo "stub: $*"; exit "$STUB_EXEC_RC"; fi
 if [[ "$1" == compose ]]; then shift; compose "$@"; exit; fi
 if [[ "$1" == image ]]; then shift; image "$@"; exit; fi
 if [[ "$1" == run ]]; then shift; run "$@"; exit; fi

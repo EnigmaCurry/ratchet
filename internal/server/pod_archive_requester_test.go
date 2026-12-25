@@ -100,7 +100,7 @@ func TestPodArchiveRestoreRemapsOutOfOrderRequesterBotID(t *testing.T) {
 		},
 	}
 
-	if _, _, err := s.restorePodArchive(ctx, pod, manifest); err != nil {
+	if _, _, err := s.restorePodArchive(ctx, pod, manifest, nil); err != nil {
 		t.Fatalf("restorePodArchive: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestPodArchiveRestoreClearsForeignRequesterIDs(t *testing.T) {
 		},
 	}
 
-	if _, _, err := s.restorePodArchive(ctx, pod, manifest); err != nil {
+	if _, _, err := s.restorePodArchive(ctx, pod, manifest, nil); err != nil {
 		t.Fatalf("restorePodArchive: %v", err)
 	}
 	restoredWorker, err := st.GetBotByPodAndName(ctx, pod.ID, "worker")

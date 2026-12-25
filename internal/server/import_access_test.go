@@ -116,7 +116,11 @@ func TestImportTextsNeedAccess(t *testing.T) {
 				}
 				if during {
 					b.sb.extracting = lose
+					if !fails { // it stops after that
+						want, texts = 404, "does not own the Pod any more"
+					}
 				}
+				restored := !fails && !during
 				_, mine, stop := b.hub.SubscribeClient("u-editor")
 				defer stop()
 				_, owners, stop2 := b.hub.SubscribeClient("u-owner")
@@ -129,7 +133,7 @@ func TestImportTextsNeedAccess(t *testing.T) {
 					t.Errorf("during %v: answer %s", during, first)
 				}
 				ev := importEnds(mine)
-				if len(ev) != 1 || ev[0].Restored == fails || (strings.Contains(ev[0].Error, texts) || len(ev[0].Warnings) > 0) == during {
+				if len(ev) != 1 || ev[0].Restored != restored || (strings.Contains(ev[0].Error, texts) || len(ev[0].Warnings) > 0) == during {
 					t.Errorf("during %v: event %+v", during, ev)
 				}
 				if ev := importEnds(owners); len(ev) != 1 || (!strings.Contains(ev[0].Error, texts) && len(ev[0].Warnings) == 0) {
@@ -142,7 +146,7 @@ func TestImportTextsNeedAccess(t *testing.T) {
 					}
 					lose()
 				}
-				if s := get(); told(s) || importStateOf(t, []byte(s)).State != "ended" || importStateOf(t, []byte(s)).Restored == fails {
+				if s := get(); told(s) || importStateOf(t, []byte(s)).State != "ended" || importStateOf(t, []byte(s)).Restored != restored {
 					t.Errorf("GET without access: %s", s)
 				}
 				if s := string(b.do("editor", http.MethodPost, path, "x", want)); told(s) {
@@ -222,8 +226,9 @@ func TestImportAccessThatCannotBeChecked(t *testing.T) {
 	}
 }
 
-// TestImportAccessUncheckedAndPodRemoved: the access cannot be checked any more when
-// the failed import has removed the Pod. Its owner gets the reason, unless they are
+// TestImportAccessUncheckedAndPodRemoved: who may read why the import failed cannot be
+// checked, but then, before the Pod is removed, that who began it still owns it. Access
+// known to be lost keeps the Pod. Its owner gets the reason, unless they are
 // known to have lost the access; one who began the import as a co-owner, and may have
 // lost that, never does.
 func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
@@ -239,8 +244,14 @@ func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
 			b.sb.extracting = func() {
 				if lost {
 					st.lost = "u-" + who
-				} else {
-					st.err = errors.New("disk I/O error")
+					return
+				}
+				st.err = errors.New("disk I/O error")
+				checks := 0
+				st.check = func(string, string) {
+					if checks++; checks == 3 { // the owner, who began it, and the first one before the removal
+						st.err = nil
+					}
 				}
 			}
 			_, owner, stop := b.hub.SubscribeClient("u-owner")
@@ -248,8 +259,11 @@ func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
 			_, editor, stop2 := b.hub.SubscribeClient("u-editor")
 			defer stop2()
 			told := map[string]string{"answer": string(b.do(who, http.MethodPost, path, body, 500))}
-			if _, err := b.st.GetPod(context.Background(), "p1"); err == nil {
-				t.Fatal("the Pod is there")
+			if _, err := b.st.GetPod(context.Background(), "p1"); (err == nil) != lost {
+				t.Fatalf("lost %v: the Pod: %v", lost, err)
+			}
+			if !lost {
+				st.err, st.check = errors.New("disk I/O error"), nil
 			}
 			told["GET"] = string(b.do(who, http.MethodGet, "/api/imports/"+importID1, "", 200))
 			st.err = nil
@@ -275,12 +289,13 @@ func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
 	}
 }
 
-// TestImportAccessUncheckedAndPodStays: the Pod could not be removed, so the access
-// can be checked later, and nobody is told before that.
+// TestImportAccessUncheckedAndPodStays: it is not removed, as nobody knows whether who
+// began the import still owns it. So the access can be checked later, and nobody is told
+// before that.
 func TestImportAccessUncheckedAndPodStays(t *testing.T) {
 	const path = "/api/pods/p1/workspace/import?rollback_on_error=1&import_id=" + importID1
 	b := newBootAPI(t)
-	st := &lostStore{failingClearStore: b.fst, keep: errors.New("database is locked")}
+	st := &lostStore{failingClearStore: b.fst}
 	b.serveWith(st, b.sb)
 	b.sb.lateErr = errors.New("bad file private-name.txt")
 	b.sb.extracting = func() { st.err = errors.New("disk I/O error") }
@@ -301,6 +316,11 @@ func TestImportAccessUncheckedAndPodStays(t *testing.T) {
 	st.err = nil
 	if s := string(b.do("owner", http.MethodGet, "/api/imports/"+importID1, "", 200)); !strings.Contains(s, "private-name.txt") {
 		t.Errorf("GET later: %s", s)
+	} else if !strings.Contains(s, "The Pod was not removed: whether who began the restore may still do that could not be checked: disk I/O error.") {
+		t.Errorf("GET later does not say why the Pod stays: %s", s)
+	}
+	if _, err := b.st.GetPod(context.Background(), "p1"); err != nil || b.sb.removals != 0 {
+		t.Errorf("the Pod: %v; its containers and volume were removed %d times", err, b.sb.removals)
 	}
 }
 
@@ -330,7 +350,7 @@ func TestImportStoppedByItsLimit(t *testing.T) {
 	}
 }
 
-// TestRunningImportWithoutAccess: only that it runs.
+// TestRunningImportWithoutAccess: only that it runs, until it stops for that.
 func TestRunningImportWithoutAccess(t *testing.T) {
 	b := newBootAPI(t)
 	ctx := context.Background()
@@ -345,7 +365,7 @@ func TestRunningImportWithoutAccess(t *testing.T) {
 			}
 		}
 	}
-	b.do("editor", http.MethodPost, path, archive(`{"pod":{}}`, map[string]string{"a": "a"}), 200)
+	b.do("editor", http.MethodPost, path, archive(`{"pod":{}}`, map[string]string{"a": "a"}), 404)
 }
 
 // TestManyRequestsWithOneID: one Pod, one restore.

@@ -1,6 +1,8 @@
 package podman_test
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -494,5 +496,28 @@ done
 	}
 	if strings.Contains(out, "blocked-secret-value") {
 		t.Errorf("disallowed key warning leaked value:\n%s", out)
+	}
+}
+
+// TestDeployVaultResetRestarts: the server is restarted when Pods can have been deleted, also
+// if others could not be (exit status 3 of `ratchet vault-reset`), and the status is passed on.
+func TestDeployVaultResetRestarts(t *testing.T) {
+	for _, runtime := range []string{"podman", "docker"} {
+		for status, restarts := range map[int]bool{0: true, 1: false, 2: false, 3: true, 125: false} {
+			t.Run(fmt.Sprintf("%s, %d", runtime, status), func(t *testing.T) {
+				_, _, out, err := deployRun(t, cleanRun{env: []string{fmt.Sprintf("STUB_EXEC_RC=%d", status)}, args: []string{"-yes"}},
+					"RATCHET_RUNTIME="+runtime+"\n", "vault-reset")
+				got := 0
+				var exit *exec.ExitError
+				if errors.As(err, &exit) {
+					got = exit.ExitCode()
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if got != status || !strings.Contains(out, "vault-reset -yes") || strings.Contains(out, " restart ratchet") != restarts {
+					t.Errorf("exit status %d, output:\n%s", got, out)
+				}
+			})
+		}
 	}
 }
