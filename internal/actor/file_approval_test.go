@@ -253,6 +253,44 @@ func TestFileApprovalAlwaysAllow(t *testing.T) {
 	g.resolve(t, model.BashApprovalActionRequest{Decision: "deny"})
 }
 
+// TestAlwaysAllowEventHasTheQuotaCaps: as after a save of the Pod. A sandbox that does not
+// answer holds the approval up for a moment only.
+func TestAlwaysAllowEventHasTheQuotaCaps(t *testing.T) {
+	defer func(d time.Duration) { quotaCapsTimeout = d }(quotaCapsTimeout)
+	for _, answers := range []bool{true, false} {
+		g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+		g.say(t, model.BotStateWaitingInput, writeCall(sshConfig, "Host a\n", false))
+		hung, want := make(chan struct{}), 0.0
+		if answers {
+			want, quotaCapsTimeout = 1.5, time.Minute
+		} else {
+			quotaCapsTimeout = 20 * time.Millisecond
+		}
+		g.sandbox.podStatus = func() model.PodVMStatus {
+			if !answers {
+				<-hung
+			}
+			return model.PodVMStatus{QuotaCPUCap: 1.5, QuotaMemoryCapMB: 512}
+		}
+		events, stop := g.hub.Subscribe()
+		g.resolve(t, model.BashApprovalActionRequest{Decision: "approve", AlwaysAllow: true})
+		close(hung)
+		seen := false
+		for len(events) > 0 {
+			if pod, ok := (<-events).Payload.(model.Pod); ok {
+				seen = true
+				if pod.QuotaCPUCap != want || (pod.QuotaMemoryCapMB == 512) != answers || len(pod.BashApprovalPolicy.Rules) != 1 {
+					t.Errorf("the sandbox answers %v: %v CPUs, %d MiB, %+v", answers, pod.QuotaCPUCap, pod.QuotaMemoryCapMB, pod.BashApprovalPolicy)
+				}
+			}
+		}
+		stop()
+		if !seen {
+			t.Errorf("the sandbox answers %v: no event with the Pod", answers)
+		}
+	}
+}
+
 // TestFileApprovalModes: off asks for nothing, and all for control files whatever the rules are.
 func TestFileApprovalModes(t *testing.T) {
 	g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff}}, map[string]string{"GIT_SSH_COMMAND": "ssh -F $X"})

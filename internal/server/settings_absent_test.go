@@ -120,6 +120,28 @@ func TestSettingsEventsAreWhole(t *testing.T) {
 			t.Errorf("%s: %v", kind, got)
 		}
 	}
+	// A saved bash policy sends the same record of the Pod as a save of the Pod.
+	f.sb.mu.Lock()
+	f.sb.quotaCPUs, f.sb.quotaMemMB = 1.5, 512
+	f.sb.mu.Unlock()
+	saves := []map[string]any{}
+	for path, body := range map[string]map[string]any{"/bash-approval-policy": {"mode": "all"}, "": {"env": env, "bash_approval_policy": map[string]any{"mode": "all"}}} {
+		if rec := f.do(f.alice.ID, http.MethodPut, "/api/pods/"+pod.ID+path, body); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		got := event("pod_updated")
+		for got["created_at"] == nil { // a count of approvals alone
+			got = event("pod_updated")
+		}
+		if got["quota_cpu_cap"] != 1.5 || got["quota_memory_cap_mb"] != 512.0 {
+			t.Errorf("%q: %v", path, got)
+		}
+		delete(got, "updated_at")
+		saves = append(saves, got)
+	}
+	if !reflect.DeepEqual(saves[0], saves[1]) {
+		t.Errorf("not the same fields:\n%v\n%v", saves[0], saves[1])
+	}
 }
 
 // TestImageSettingsKeepWhatIsLeftOut: as for a bot; only the model of another server goes.

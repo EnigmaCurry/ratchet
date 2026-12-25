@@ -123,6 +123,8 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		s.deps.Vault.TouchPod(updated.ID)
 	}
 	if s.deps.Hub != nil {
+		vm := s.podVMStatus(r.Context(), updated)
+		updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: updated})
 	}
 

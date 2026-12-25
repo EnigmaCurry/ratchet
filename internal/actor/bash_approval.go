@@ -572,6 +572,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		})
 		if uerr == nil {
 			updatedPolicy = savedPod.BashApprovalPolicy
+			e.setQuotaCaps(ctx, &savedPod)
 			e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
 		} else {
 			alwaysPattern = "" // approved, but no rule was added: do not record one
@@ -1292,6 +1293,30 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 type podApprovalCountPayload struct {
 	ID                   string `json:"id"`
 	PendingApprovalCount int    `json:"pending_approval_count"`
+}
+
+// quotaCapsTimeout bounds how long an approval waits for the sandbox to say the caps.
+var quotaCapsTimeout = 2 * time.Second
+
+// setQuotaCaps puts into pod the caps that it has only because of its owner's quota, as
+// the server does for its events. Without an answer in time they are left out: the page
+// then keeps those that it has.
+func (e *Engine) setQuotaCaps(ctx context.Context, pod *model.Pod) {
+	if e.deps.Sandbox == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, quotaCapsTimeout)
+	defer cancel()
+	of, got := *pod, make(chan model.PodVMStatus, 1)
+	go func() { // can wait for the Pod's lock, whatever ctx says
+		st, _ := e.deps.Sandbox.PodStatus(ctx, of) // no caps with an error
+		got <- st
+	}()
+	select {
+	case st := <-got:
+		pod.QuotaCPUCap, pod.QuotaMemoryCapMB = st.QuotaCPUCap, st.QuotaMemoryCapMB
+	case <-ctx.Done():
+	}
 }
 
 // publishPodApprovalCountUpdate broadcasts an authoritative, lock-safe
