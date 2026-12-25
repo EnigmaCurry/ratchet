@@ -142,6 +142,7 @@ type AccountImageSettingsResponse struct {
 	Enabled        bool   `json:"enabled"`
 	HasAPIKey      bool   `json:"has_api_key"`
 	APIKeyHint     string `json:"api_key_hint,omitempty"`
+	KeyNotice      string `json:"key_notice,omitempty"` // the own URL gets no key; the server's is not sent there
 	ImageBaseURL   string `json:"image_base_url"`
 	DefaultBaseURL string `json:"default_base_url"`
 	ImageModel     string `json:"image_model"`
@@ -158,8 +159,8 @@ type AccountImageSettingsUpdateRequest struct {
 
 // AccountImageModelsRequest is posted to POST /api/account/image-settings/models.
 type AccountImageModelsRequest struct {
-	ImageBaseURL string `json:"image_base_url,omitempty"`
-	ImageAPIKey  string `json:"image_api_key,omitempty"` // optional override; falls back to saved account key
+	ImageBaseURL *string `json:"image_base_url,omitempty"` // nil = the saved one; "" = the server's
+	ImageAPIKey  string  `json:"image_api_key,omitempty"`  // optional override; falls back to the saved key if that is for this server
 }
 
 // AccountImageModelsResponse is returned by POST /api/account/image-settings/models.

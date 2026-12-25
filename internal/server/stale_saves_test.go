@@ -249,8 +249,7 @@ func asked(t *testing.T, found, between, after map[string]any, body, secret stri
 	return after[secret] == "" || same(after, between) || same(after, want)
 }
 
-// TestImageSettingsSavedTogether: as TestEndpointSavesTogether, for the image settings: a
-// key and a URL that come from two requests are not combined.
+// TestImageSettingsSavedTogether: as TestEndpointSavesTogether, for the image settings.
 func TestImageSettingsSavedTogether(t *testing.T) {
 	env := newStaleEnv(t)
 	const path = "/api/account/image-settings"
@@ -267,13 +266,14 @@ func TestImageSettingsSavedTogether(t *testing.T) {
 	requests := []string{
 		`{"image_base_url":"http://10.0.0.1/v1","image_model":"n"}`, // what the page sends for a new model
 		`{"image_base_url":"http://10.0.0.1/v1","image_model":"m","image_api_key":""}`,
-		`{"image_base_url":"http://10.0.0.1/v1","image_model":"m","image_api_key":"secret-1-new"}`,
+		`{"image_base_url":"http://10.0.0.1/v1","image_model":"m","image_api_key":"secret-10.0.0.1-new"}`,
 		`{"image_base_url":"http://10.0.0.2/v1","image_model":"m"}`,
-		`{"image_base_url":"http://10.0.0.2/v1","image_model":"m","image_api_key":"secret-2"}`,
-		`{"image_base_url":"http://10.0.0.3/v1","image_model":"o","image_api_key":"secret-3"}`,
+		`{"image_base_url":"http://10.0.0.2/v1","image_model":"m","image_api_key":"secret-10.0.0.2"}`,
+		`{"image_base_url":"http://10.0.0.3/v1","image_model":"o","image_api_key":"secret-10.0.0.3"}`,
 		`{"image_base_url":"http://10.0.0.3/v1","image_model":"o","image_api_key":""}`,
+		`{"image_base_url":"http://10.0.0.1/v2","image_model":"m"}`,
 	}
-	for _, start := range []string{"", "secret-1"} {
+	for _, start := range []string{"", "secret-10.0.0.1"} {
 		refused := 0
 		for _, other := range requests {
 			for _, body := range requests {
@@ -286,13 +286,15 @@ func TestImageSettingsSavedTogether(t *testing.T) {
 					env.put(path, other)
 					between = state()
 				})
-				want, _ := overlay(t, found, between, body, "", "image_api_key")
-				ok := asked(t, found, between, want, body, "image_api_key", "image_api_key", "image_base_url")
+				if between == nil { // refused before the edit, for what it found
+					between = found
+				}
+				want, ok := overlay(t, found, between, body, "image_base_url", "image_api_key")
 				if !ok {
 					want = between
 					refused++
 				}
-				if got := state(); (code == 200) != ok || !ok && code != 409 || !mapsEqual(got, want) {
+				if got := state(); (code == 200) != ok || !ok && code != 400 && code != 409 || !mapsEqual(got, want) {
 					t.Errorf("%q: %s while %s is saved: %d, stored %v, want %v", start, body, other, code, got, want)
 				}
 			}
@@ -617,5 +619,36 @@ func TestDeviceSavesTogether(t *testing.T) {
 	}
 	if refused == 0 {
 		t.Error("nothing was refused")
+	}
+}
+
+// TestEndpointKeyStaysFromLookalikes: a host that only looks like the endpoint's, or that
+// folds to it in Unicode, is another origin: no stored key goes there.
+func TestEndpointKeyStaysFromLookalikes(t *testing.T) {
+	env := newStaleEnv(t)
+	rec := env.do(t, http.MethodPost, "/api/account/llm/endpoints", `{"name":"x","api_type":"openai_chat","base_url":"http://10.0.0.1/v1"}`)
+	var ep model.LLMEndpoint
+	if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("%d: %s, %v", rec.Code, rec.Body, err)
+	}
+	found, err := env.st.GetLLMEndpoint(t.Context(), ep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found.APIKeyEnc = "sealed"
+	for _, c := range []struct{ stored, base string }{
+		{"http://10.0.0.1/v1", "http://１0.0.0.1/v1"},
+		{"http://10.0.0.1/v1", "http://167772161/v1"},
+		{"http://s.localhost/v1", "http://ſ.localhost/v1"},
+		{"http://i.localhost/v1", "http://İ.localhost/v1"},
+		{"http://i.localhost/v1", "http://%C4%B0.localhost/v1"},
+	} {
+		found.BaseURL = c.stored
+		if _, err := env.st.UpdateLLMEndpoint(t.Context(), found); err != nil {
+			t.Fatal(err)
+		}
+		if rec := env.put("/api/account/llm/endpoints/"+ep.ID, `{"base_url":"`+c.base+`"}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s to %s: %d %s", c.stored, c.base, rec.Code, rec.Body)
+		}
 	}
 }

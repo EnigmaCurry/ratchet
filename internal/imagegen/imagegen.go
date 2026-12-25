@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
@@ -29,6 +30,9 @@ const (
 	DefaultBaseURL = "https://api.openai.com/v1"
 	// DefaultModel is the OpenAI image model when none is configured.
 	DefaultModel = "gpt-image-1"
+
+	// NoKey tells the user of an image server that got no key.
+	NoKey = "no API key is stored for this image server, so none is sent: if it needs one, add it in Account → Image Generation"
 )
 
 // Client implements model.ImageGenerator against an OpenAI-compatible
@@ -58,12 +62,31 @@ func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *h
 	if c.httpc == nil {
 		c.httpc = &http.Client{Timeout: c.timeout}
 	}
+	c.httpc = keyStaysHome(c.httpc)
 	if strings.HasPrefix(c.baseURL, "ssh://") {
 		if _, _, _, err := parseSSHURL(c.baseURL); err != nil {
 			c.sshErr = err
 		}
 	}
 	return c
+}
+
+// keyFor returns the key for a request to baseURL: key, the request's own, or the client's,
+// but that only for the client's own server.
+func (c *Client) keyFor(baseURL, key string) string {
+	if key == "" && SameServer(baseURL, c.baseURL) {
+		return c.apiKey
+	}
+	return key
+}
+
+// statusError is the error for an answer that is not a success.
+func statusError(resp *http.Response, raw []byte, apiKey string) error {
+	message := extractUpstreamError(raw, resp.Status, apiKey)
+	if apiKey == "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		message += " — " + NoKey
+	}
+	return &httpStatusError{status: resp.StatusCode, message: message}
 }
 
 // Generate runs an image generation or edit against the resolved backend.
@@ -79,10 +102,7 @@ func (c *Client) Generate(ctx context.Context, req model.ImageGenRequest) (model
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	apiKey := req.APIKey
-	if apiKey == "" {
-		apiKey = c.apiKey
-	}
+	apiKey := c.keyFor(baseURL, req.APIKey)
 	modelName := strings.TrimSpace(req.Model)
 	if modelName == "" {
 		modelName = c.model
@@ -240,10 +260,7 @@ func (c *Client) do(ctx context.Context, endpoint string, httpc *http.Client, ap
 		return model.ImageGenResult{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return model.ImageGenResult{}, &httpStatusError{
-			status:  resp.StatusCode,
-			message: extractUpstreamError(raw, resp.Status),
-		}
+		return model.ImageGenResult{}, statusError(resp, raw, apiKey)
 	}
 	return c.decodeImageResult(ctx, raw, modelName)
 }
@@ -382,10 +399,7 @@ func (c *Client) ListModels(ctx context.Context, reqBaseURL, reqAPIKey string) (
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
-	apiKey := normalizeBearer(reqAPIKey)
-	if apiKey == "" {
-		apiKey = c.apiKey
-	}
+	apiKey := c.keyFor(baseURL, normalizeBearer(reqAPIKey))
 	if apiKey == "" && strings.Contains(strings.ToLower(baseURL), "api.openai.com") {
 		return nil, "", errors.New("API key is required to list OpenAI models")
 	}
@@ -415,10 +429,7 @@ func (c *Client) ListModels(ctx context.Context, reqBaseURL, reqAPIKey string) (
 		return nil, "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", &httpStatusError{
-			status:  resp.StatusCode,
-			message: extractUpstreamError(raw, resp.Status),
-		}
+		return nil, "", statusError(resp, raw, apiKey)
 	}
 
 	allIDs := parseModelIDs(raw)
@@ -558,19 +569,18 @@ func imageModelRank(id string) int {
 }
 
 // extractUpstreamError surfaces a clean upstream error message, extracting the
-// OpenAI {"error":{"message":...}} field and capping the snippet at 4 KiB.
-// The API key never appears in these messages (it is only ever sent as an
-// Authorization header).
-func extractUpstreamError(raw []byte, status string) string {
+// OpenAI {"error":{"message":...}} field and capping the snippet at 4 KiB. The
+// answer can echo the request, so apiKey is taken out, before a cut can split it.
+func extractUpstreamError(raw []byte, status, apiKey string) string {
 	var parsed struct {
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Error.Message) != "" {
-		return "imagegen: upstream " + status + ": " + parsed.Error.Message
+		return "imagegen: upstream " + status + ": " + secrets.ScrubSecrets(parsed.Error.Message, apiKey)
 	}
-	snippet := strings.TrimSpace(string(raw))
+	snippet := strings.TrimSpace(secrets.ScrubSecrets(string(raw), apiKey))
 	if len(snippet) > 4096 {
 		snippet = snippet[:4096]
 	}

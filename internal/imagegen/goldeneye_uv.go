@@ -906,7 +906,7 @@ func openAIVision(ctx context.Context, opts GoldeneyeAlignOptions, rulerPNG []by
 	if httpc == nil {
 		httpc = &http.Client{Timeout: 25 * time.Second}
 	}
-	resp, err := httpc.Do(req)
+	resp, err := keyStaysHome(httpc).Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -13,6 +13,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 // ErrSSRFBlocked is returned whenever a user-supplied LLM endpoint URL or a
@@ -265,8 +268,8 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-// SameOrigin reports whether two URL strings share the exact same canonical
-// origin (scheme, host ignoring case and trailing dot, and effective port).
+// SameOrigin reports whether two URL strings share the exact same origin: the
+// scheme, the host as wireHost has it, and the effective port.
 func SameOrigin(rawA, rawB string) bool {
 	uA, errA := url.Parse(strings.TrimSpace(rawA))
 	uB, errB := url.Parse(strings.TrimSpace(rawB))
@@ -276,12 +279,29 @@ func SameOrigin(rawA, rawB string) bool {
 	if !strings.EqualFold(uA.Scheme, uB.Scheme) {
 		return false
 	}
-	hA := strings.ToLower(strings.TrimRight(uA.Hostname(), "."))
-	hB := strings.ToLower(strings.TrimRight(uB.Hostname(), "."))
-	if hA == "" || hA != hB {
-		return false
+	return sameOriginHostPort(uA, uB)
+}
+
+// wireHost returns the host of u by its name on the wire, in lower case. Folding the case of
+// Unicode instead takes names for one that are two in DNS, such as "İ" and "i". For a host
+// that is not ASCII net/http makes two names: one to connect to (idna.Lookup), and one for
+// the Host header (idna.Punycode), by which a front end of many sites chooses. ok is false
+// if they differ, if there is none, and for no host. Two spellings of an IP address, or a
+// name with and without a dot at its end, are two names.
+func wireHost(u *url.URL) (host string, ok bool) {
+	host = u.Hostname()
+	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) {
+		dialed, err := idna.Lookup.ToASCII(host)
+		header, herr := idna.Punycode.ToASCII(host)
+		if err != nil || herr != nil || dialed != strings.ToLower(header) || !utf8.ValidString(host) {
+			return "", false
+		}
+		host = dialed
 	}
-	return effectivePort(uA) == effectivePort(uB)
+	if !strings.Contains(host, "%") { // the zone of an IPv6 address has a case
+		host = strings.ToLower(host)
+	}
+	return host, host != ""
 }
 
 // IsPrivateEndpointURL reports whether rawURL targets a non-public/local host
@@ -359,9 +379,9 @@ func sameOriginHostPort(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	hA := strings.ToLower(strings.TrimRight(a.Hostname(), "."))
-	hB := strings.ToLower(strings.TrimRight(b.Hostname(), "."))
-	return hA != "" && hA == hB && effectivePort(a) == effectivePort(b)
+	hA, okA := wireHost(a)
+	hB, okB := wireHost(b)
+	return okA && okB && hA == hB && effectivePort(a) == effectivePort(b)
 }
 
 func effectivePort(u *url.URL) string {
