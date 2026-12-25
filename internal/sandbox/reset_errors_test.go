@@ -148,3 +148,60 @@ func TestRemovalsDoNotWaitForever(t *testing.T) {
 		})
 	}
 }
+
+// The engine cannot remove something of a Pod that is being deleted: the delete is told so,
+// and works once the engine does.
+func TestDeleteSaysWhatIsLeft(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		refuse func(method, path, firewallID string) bool
+		fails  bool
+	}{
+		"engine down": {func(string, string, string) bool { return true }, true},
+		"container": {func(method, path, _ string) bool {
+			return method == http.MethodDelete && strings.Contains(path, "/containers/")
+		}, true},
+		"volume": {func(method, path, _ string) bool {
+			return method == http.MethodDelete && strings.Contains(path, "/volumes/")
+		}, true},
+		"firewall": {func(method, path, id string) bool {
+			return method == http.MethodDelete && (strings.HasSuffix(path, "/"+id) || strings.Contains(path, "/ratchet-fw-"))
+		}, true},
+		"network": {func(method, path, _ string) bool {
+			return method == http.MethodDelete && strings.Contains(path, "/networks/")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newLimitsBench(t)
+			b.a.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+			b.start(b.a)
+			b.f.mu.Lock()
+			firewallID := b.f.containers[PodFirewallContainerName(b.a)].id
+			b.f.requestHook = func(method, path string) int {
+				if tc.refuse(method, path, firewallID) {
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+			b.f.mu.Unlock()
+			err := b.m.RemovePodResources(ctx, b.a, true)
+			if (err != nil) != tc.fails || err != nil && !strings.Contains(err.Error(), "could not be removed, try again later") {
+				t.Errorf("%v, want an error: %v", err, tc.fails)
+			}
+			b.f.mu.Lock()
+			b.f.requestHook = nil
+			b.f.mu.Unlock()
+			b.m.UndoPodRemoval(b.a)
+			for range 2 { // the second finds nothing
+				if err := b.m.RemovePodResources(ctx, b.a, true); err != nil {
+					t.Errorf("once the engine works: %v", err)
+				}
+			}
+			for _, c := range []string{PodContainerName(b.a), PodFirewallContainerName(b.a)} {
+				if b.f.has(c) {
+					t.Errorf("%s is left", c)
+				}
+			}
+		})
+	}
+}
