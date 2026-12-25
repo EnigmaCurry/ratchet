@@ -227,3 +227,19 @@ func TestUnlockWaitsAlone(t *testing.T) {
 		t.Errorf("a: %v, usable %v", err, h.usable("a"))
 	}
 }
+
+// A longer time does not bring back a key whose time is over, also if nobody has noticed.
+func TestLongerAutoLockAfterExpiry(t *testing.T) {
+	h := newAutoLockHarness(t)
+	h.open("p")
+	h.UpdatePodAutoLock("p", 90)
+	h.expire()
+	if !h.usable("p") {
+		t.Error("locked too early")
+	}
+	h.expire()
+	h.UpdatePodAutoLock("p", 3600)
+	if h.usable("p") {
+		t.Error("the key can be used again without an unlock")
+	}
+}

@@ -338,9 +338,14 @@ func (v *Vault) TouchPod(podID string) {
 // already-unlocked Pod.
 func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	autoS := effectiveAutoLockS(autoLockSeconds)
+	now := v.now().UTC()
 	v.mu.Lock()
 	if e, ok := v.unlocked[podID]; ok {
-		e.autoLockSeconds = autoS
+		if entryExpired(e, now) {
+			v.markExpiredLocked(podID, e) // a longer time must not bring it back
+		} else {
+			e.autoLockSeconds = autoS
+		}
 	}
 	v.mu.Unlock()
 }
