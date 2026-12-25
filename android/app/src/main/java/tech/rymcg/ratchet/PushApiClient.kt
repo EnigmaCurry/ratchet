@@ -38,6 +38,8 @@ class TtsStream(
  * OkHttp client for the unauthenticated, self-authenticated device endpoints
  * (`POST /api/push/device/register`, `PUT`/`DELETE /api/push/device/{id}`).
  * Performs strict URL validation (https only) before any request is sent.
+ * No redirect is followed: 307 and 308 would hand the pair code and the push
+ * auth secret in the body to another server. It fails like any other status.
  */
 object PushApiClient {
     private val JSON = "application/json; charset=utf-8".toMediaType()
@@ -46,6 +48,8 @@ object PushApiClient {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /** Tighter timeouts for background TTS streaming so local fallback triggers quickly offline. */
@@ -53,6 +57,8 @@ object PushApiClient {
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     fun register(
