@@ -573,6 +573,15 @@ func (s *Server) imageAccount(ctx context.Context, user string, us *model.UserSe
 	return imagegen.Account(us, admin, s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel)
 }
 
+// parseImageURL returns the image_base_url of a request without space and slashes at its end.
+func parseImageURL(raw string) (string, error) {
+	if raw = strings.TrimSpace(raw); raw == "" {
+		return "", nil
+	}
+	raw = strings.TrimRight(raw, "/")
+	return raw, imagegen.CheckURL(raw)
+}
+
 // ownImageURL returns the image_base_url to use or save for user, who asks for baseURL, or an
 // error if it is an ssh:// address and user is no admin. The page sends the server's own
 // address back to it, which means the server's for everyone.
@@ -658,21 +667,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.ImageBaseURL = strings.TrimSpace(req.ImageBaseURL)
 	req.ImageModel = strings.TrimSpace(req.ImageModel)
-	if req.ImageBaseURL != "" &&
-		!strings.HasPrefix(req.ImageBaseURL, "http://") &&
-		!strings.HasPrefix(req.ImageBaseURL, "https://") &&
-		!strings.HasPrefix(req.ImageBaseURL, "ssh://") {
-		writeError(w, http.StatusBadRequest, "image_base_url must be empty or an http://, https://, or ssh:// URL")
-		return
-	}
-
-	ownURL, err := s.ownImageURL(r.Context(), user, strings.TrimRight(req.ImageBaseURL, "/"))
-	if err != nil {
-		writeError(w, http.StatusForbidden, err.Error())
-		return
-	}
 
 	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
 	if err != nil {
@@ -682,6 +677,15 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	var found model.UserSettings
 	if existing != nil {
 		found = *existing
+	}
+	ownURL, err := parseImageURL(req.ImageBaseURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if ownURL, err = s.ownImageURL(r.Context(), user, ownURL); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
 	}
 	settings := model.UserSettings{
 		ImageBaseURL: ownURL,
@@ -777,14 +781,11 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 	}
 	var baseURL string
 	if req.ImageBaseURL != nil {
-		baseURL = strings.TrimRight(strings.TrimSpace(*req.ImageBaseURL), "/")
-	}
-	if baseURL != "" &&
-		!strings.HasPrefix(baseURL, "http://") &&
-		!strings.HasPrefix(baseURL, "https://") &&
-		!strings.HasPrefix(baseURL, "ssh://") {
-		writeError(w, http.StatusBadRequest, "image_base_url must be empty or an http://, https://, or ssh:// URL")
-		return
+		var err error
+		if baseURL, err = parseImageURL(*req.ImageBaseURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	apiKey := normalizeImageAPIKey(req.ImageAPIKey)
 	var existing *model.UserSettings

@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -243,11 +244,58 @@ func TestServersOwnImageSSHIsForEveryone(t *testing.T) {
 	if rec := env.do(t, http.MethodPost, imageSettingsPath+"/models", `{"image_base_url":"ssh://home:9/v1"}`); rec.Code != http.StatusBadGateway {
 		t.Errorf("list: %d %s", rec.Code, rec.Body)
 	}
-	if s := started(); !strings.Contains(s, ":9 home\n") {
+	if s := started(); !strings.Contains(s, ":9 -- home\n") {
 		t.Errorf("list: ssh started with %q", s)
 	}
 	env.makeImages(t, bot)
-	if s := started(); !strings.Contains(s, ":9 home\n") {
+	if s := started(); !strings.Contains(s, ":9 -- home\n") {
 		t.Errorf("image: ssh started with %q", s)
+	}
+}
+
+// TestImageAddressIsNoSSHOption: an address that ssh could read as an option, or that is
+// incomplete, is not saved, not listed, and starts no ssh if it was stored before.
+func TestImageAddressIsNoSSHOption(t *testing.T) {
+	env := newStaleEnv(t)
+	started := fakeSSH(t)
+	bot := env.useImages(t, "", "")
+	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "https://"} {
+		body, err := json.Marshal(map[string]string{"image_base_url": u, "image_model": ""})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec := env.put(imageSettingsPath, string(body)); rec.Code != http.StatusBadRequest {
+			t.Errorf("save %q: %d %s", u, rec.Code, rec.Body)
+		}
+		if rec := env.do(t, http.MethodPost, imageSettingsPath+"/models", string(body)); rec.Code != http.StatusBadRequest {
+			t.Errorf("list %q: %d %s", u, rec.Code, rec.Body)
+		}
+		if us, err := env.st.GetUserSettings(t.Context(), "ryan"); err != nil || us != nil {
+			t.Errorf("%q: stored %+v, %v", u, us, err)
+		}
+	}
+	for _, own := range []bool{true, false} { // stored earlier, or the server's
+		const bad = "ssh://-oProxyCommand=x@host:9/v1"
+		if own {
+			if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: bad}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan"}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := env.cfg
+			cfg.ImageBaseURL = bad
+			env.srv = newImageServer(env, cfg)
+		}
+		recs := append(env.makeImages(t, bot), env.do(t, http.MethodPost, imageSettingsPath+"/models", `{}`))
+		for _, rec := range recs {
+			if rec.Code < 400 || !strings.Contains(rec.Body.String(), "must not start with") {
+				t.Errorf("own %v: %d %s", own, rec.Code, rec.Body)
+			}
+		}
+	}
+	if s := started(); s != "" {
+		t.Errorf("ssh was started: %s", s)
 	}
 }

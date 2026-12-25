@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
@@ -47,6 +48,25 @@ type conn struct {
 	reapOnce   sync.Once
 	exited     chan struct{} // see reap
 	closeOnce  sync.Once
+}
+
+// CheckAddress returns an error if hostPort, the [user@]host[:port] of an ssh:// URL, must not
+// be given to ssh: a user or host that starts with "-" would be an option. Callers put "--"
+// before the destination as well.
+func CheckAddress(hostPort string) error {
+	at := strings.LastIndex(hostPort, "@")
+	host, _, _ := strings.Cut(hostPort[at+1:], ":")
+	switch {
+	case host == "" || at == 0:
+		return errors.New("ssh:// address without a host, or with an empty user name")
+	case strings.HasPrefix(host, "-") || strings.HasPrefix(hostPort, "-"):
+		return errors.New(`the user and the host of an ssh:// address must not start with "-"`)
+	case strings.Contains(hostPort[:at+1], ":"):
+		return errors.New("an ssh:// address cannot have a password")
+	case strings.ContainsFunc(hostPort, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
+		return errors.New("an ssh:// address must not have spaces or control characters")
+	}
+	return nil
 }
 
 // Dial starts ssh with args and returns a connection over its stdin and stdout.

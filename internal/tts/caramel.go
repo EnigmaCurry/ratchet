@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -114,6 +115,7 @@ func NewCaramelClient(opts CaramelOptions, httpc *http.Client) *CaramelClient {
 		target, remotePort, basePath, err := parseSSHURLDefaultPort(baseURL, "63983")
 		if err != nil {
 			c.sshErr = err
+			log.Printf("ratchet [ERROR] the configured Caramel address is not used: %v", err)
 			return c
 		}
 		c.root = normalizeCaramelRootURL("http://ssh-tts" + basePath)

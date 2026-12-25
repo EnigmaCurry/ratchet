@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"regexp"
@@ -92,6 +93,7 @@ func NewClient(baseURL, apiKey, defaultVoice string, httpc *http.Client) *Client
 		target, remotePort, basePath, err := parseSSHURL(baseURL)
 		if err != nil {
 			c.sshErr = err
+			log.Printf("ratchet [ERROR] the configured speech address is not used: %v", err)
 			return c
 		}
 		c.base = "http://ssh-tts" + basePath
@@ -442,6 +444,9 @@ func parseSSHURLDefaultPort(raw, defaultPort string) (target, remotePort, basePa
 		}
 	}
 
+	if err := sshconn.CheckAddress(hostPort); err != nil {
+		return "", "", "", fmt.Errorf("tts: %w", err)
+	}
 	target = hostPort
 	remotePort = defaultPort
 	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
@@ -449,9 +454,6 @@ func parseSSHURLDefaultPort(raw, defaultPort string) (target, remotePort, basePa
 			target = hostPort[:i]
 			remotePort = p
 		}
-	}
-	if target == "" {
-		return "", "", "", fmt.Errorf("tts: ssh:// URL missing host")
 	}
 	return target, remotePort, basePath, nil
 }
@@ -472,7 +474,7 @@ func newSSHTransport(target, remotePort string) *http.Transport {
 // pooled keep-alive connections survive after request #1's context finishes.
 func sshTTSDialer(target, remotePort string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, target}
+		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, "--", target}
 		return sshconn.Dial(ctx, "tts", "ssh-tts", args...)
 	}
 }

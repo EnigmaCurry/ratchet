@@ -51,6 +51,18 @@ func IsSSH(baseURL string) bool {
 	return ok && strings.EqualFold(scheme, "ssh")
 }
 
+// CheckURL returns an error if a user must not save baseURL, trimmed, as an image address.
+func CheckURL(baseURL string) error {
+	if strings.HasPrefix(baseURL, "ssh://") {
+		_, _, _, err := parseSSHURL(baseURL)
+		return err
+	}
+	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+		return errors.New("image_base_url must be empty or an http://, https://, or ssh:// URL")
+	}
+	return nil
+}
+
 // Account completes the image settings of an account (nil: none) with those of the server.
 // An own ssh:// address counts only while the account is an admin's: anyone else has none,
 // and neither the key and the model that go with it, unless it is the server's own address.

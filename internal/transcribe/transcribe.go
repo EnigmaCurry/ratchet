@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -66,6 +67,7 @@ func NewClient(baseURL, apiKey, modelName, language, transcriptMode string, http
 		target, remotePort, basePath, err := parseSSHURL(baseURL)
 		if err != nil {
 			c.sshErr = err
+			log.Printf("ratchet [ERROR] the configured transcription address is not used: %v", err)
 			return c
 		}
 		c.endpoint = "http://ssh-stt" + basePath + "/audio/transcriptions"
@@ -212,6 +214,9 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 		}
 	}
 
+	if err := sshconn.CheckAddress(hostPort); err != nil {
+		return "", "", "", fmt.Errorf("transcribe: %w", err)
+	}
 	target = hostPort
 	remotePort = "8091"
 	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
@@ -219,9 +224,6 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 			target = hostPort[:i]
 			remotePort = p
 		}
-	}
-	if target == "" {
-		return "", "", "", fmt.Errorf("transcribe: ssh:// URL missing host")
 	}
 	return target, remotePort, basePath, nil
 }
@@ -242,7 +244,7 @@ func newSSHTransport(target, remotePort string) *http.Transport {
 // pooled keep-alive connections survive after request #1's context finishes.
 func sshSTTDialer(target, remotePort string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, target}
+		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, "--", target}
 		return sshconn.Dial(ctx, "transcribe", "ssh-stt", args...)
 	}
 }

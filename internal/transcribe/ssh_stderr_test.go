@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // fakeSSH puts a stand-in ssh, a shell script with the given body, first on PATH.
@@ -75,5 +77,35 @@ func TestSSHConnCloseDoesNotWaitForGrandchild(t *testing.T) {
 	_ = conn.Close()
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("Close took %v", d)
+	}
+}
+
+// TestSSHArguments: the address is ssh's destination, and never an option. One that could be
+// one starts no ssh.
+func TestSSHArguments(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "log")
+	fakeSSH(t, `printf '[%s]' "$@" >> `+log+`; exit 255`)
+	use := func(address string) error {
+		_, err := NewClient(address, "", "", "", "", nil).Transcribe(t.Context(), model.TranscribeRequest{Audio: []byte("hi")})
+		return err
+	}
+	const before = "[-o][BatchMode=yes][-o][ConnectTimeout=15][-T][-W]"
+	for address, want := range map[string]string{
+		"ssh://me@host:9/v1":               before + "[127.0.0.1:9][--][me@host]",
+		"ssh://host":                       before + "[127.0.0.1:8091][--][host]",
+		"ssh://-oProxyCommand=x@host:9/v1": "", "ssh://-Ffile": "", "ssh://me@-Ffile/v1": "", "ssh://ho st": "", "ssh:///v1": "",
+	} {
+		_ = os.Remove(log)
+		if err := use(address); err == nil {
+			t.Errorf("%q: no error", address)
+		}
+		b, _ := os.ReadFile(log)
+		got := string(b)
+		if n := len(want); n > 0 && len(got) > n && strings.ReplaceAll(got, want, "") == "" {
+			got = want // tried again
+		}
+		if got != want {
+			t.Errorf("%q: ssh started with %q, want %q", address, got, want)
+		}
 	}
 }
