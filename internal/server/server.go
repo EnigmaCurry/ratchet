@@ -5336,6 +5336,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.publishWebhooksChanged(pod.ID)
+	created.SecretValue = ""
 	writeJSON(w, http.StatusCreated, created)
 }
 

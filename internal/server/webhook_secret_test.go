@@ -366,6 +366,9 @@ func TestWebhookChangesAreTold(t *testing.T) {
 	}
 	rec := env.do(t, http.MethodPost, hooks, `{"slug":"slug-1","target_bot_id":"`+bot.ID+`","secret_value":"secret-1-of-the-bot"}`)
 	told(1)
+	if rec.Code != http.StatusCreated || strings.Contains(rec.Body.String(), "secret_value") || strings.Contains(rec.Body.String(), "secret-1") {
+		t.Errorf("the answer shows the secret: %d %s", rec.Code, rec.Body)
+	}
 	var wh model.Webhook
 	if err := json.Unmarshal(rec.Body.Bytes(), &wh); err != nil {
 		t.Fatal(err)
