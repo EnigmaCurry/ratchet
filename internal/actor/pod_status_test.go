@@ -24,8 +24,7 @@ func TestKeptPodTopIsForgotten(t *testing.T) {
 	kept := func(st model.PodVMStatus) bool {
 		sb.st = st
 		<-AskPodTop(t.Context(), sb, pod, true).Done()
-		_, _, ok := KeptPodTop(sb, "p")
-		return ok
+		return KeptPodTop(sb, "p").Has
 	}
 	list := model.PodVMStatus{State: "active", Processes: []model.ProcessInfo{{PID: 7}}}
 	locked := list
@@ -37,13 +36,13 @@ func TestKeptPodTopIsForgotten(t *testing.T) {
 	}
 	kept(list)
 	ForgetPodTop(sb, "p")
-	if _, _, ok := KeptPodTop(sb, "p"); ok {
+	if KeptPodTop(sb, "p").Has {
 		t.Error("not forgotten")
 	}
 	podTopKept = 20 * time.Millisecond
 	kept(list)
 	for wait := 0; ; wait++ {
-		if _, _, ok := KeptPodTop(sb, "p"); !ok {
+		if !KeptPodTop(sb, "p").Has {
 			break
 		} else if wait > 500 {
 			t.Fatal("it stays")

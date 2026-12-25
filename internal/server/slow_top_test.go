@@ -22,6 +22,7 @@ import (
 // slowTop is a sandbox with a busy Pod: its status is told at once, its processes after a while.
 type slowTop struct {
 	*fakeSandbox
+	hub            *fakeHub
 	mu             sync.Mutex
 	takes          time.Duration
 	hang           chan struct{} // both wait for it, if not nil
@@ -32,6 +33,9 @@ type slowTop struct {
 	statusRunning  int
 	statusMost     int
 	statusOfReaped bool
+	locked         bool
+	empty          bool
+	fromEngine     bool
 }
 
 func (s *slowTop) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
@@ -39,7 +43,7 @@ func (s *slowTop) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus,
 	s.begun++
 	s.running++
 	s.most = max(s.most, s.running)
-	n, takes, hang, cid, fails := s.begun, s.takes, s.hang, s.cid, s.fails
+	n, takes, hang, cid, fails, empty, engine := s.begun, s.takes, s.hang, s.cid, s.fails, s.empty, s.fromEngine
 	s.mu.Unlock()
 	if hang != nil {
 		<-hang
@@ -50,11 +54,16 @@ func (s *slowTop) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus,
 	}
 	s.mu.Lock()
 	s.running--
+	locked := s.locked
 	s.mu.Unlock()
 	if fails != nil {
 		return model.PodVMStatus{}, fails
 	}
-	return model.PodVMStatus{PodID: pod.ID, State: "active", ContainerID: cid, UserProcs: 1, Processes: []model.ProcessInfo{{PID: n, Command: "work"}}}, nil
+	st := model.PodVMStatus{PodID: pod.ID, State: "active", ContainerID: cid, Locked: locked}
+	if !empty {
+		st.UserProcs, st.Processes, st.ProcessesFromEngine = 1, []model.ProcessInfo{{PID: n, Command: "work"}}, engine
+	}
+	return st, nil
 }
 
 func (s *slowTop) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
@@ -88,6 +97,15 @@ func (s *slowTop) set(f func()) {
 	f()
 }
 
+// waitIdle waits until no top runs.
+func (s *slowTop) waitIdle() {
+	for running := 1; running > 0; {
+		time.Sleep(time.Millisecond)
+		s.set(func() { running = s.running })
+	}
+	time.Sleep(20 * time.Millisecond) // its answer is kept
+}
+
 func newSlowTop(t *testing.T, limit time.Duration) (*slowTop, func(method, path string) (int, model.PodVMStatus)) {
 	old := actor.PodStatusTimeout
 	actor.PodStatusTimeout = limit
@@ -96,7 +114,7 @@ func newSlowTop(t *testing.T, limit time.Duration) (*slowTop, func(method, path 
 	if _, err := env.st.CreatePod(t.Context(), model.Pod{ID: "p", Slug: "p", CreatedBy: "ryan"}); err != nil {
 		t.Fatal(err)
 	}
-	sb := &slowTop{fakeSandbox: env.sb, cid: "c1"}
+	sb := &slowTop{fakeSandbox: env.sb, hub: env.hub, cid: "c1"}
 	srv := server.New(server.Deps{Cfg: env.cfg, Store: env.st, Sandbox: sb, Hub: env.hub, Actor: env.fa, AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: asRyan})
 	return sb, func(method, path string) (int, model.PodVMStatus) {
 		req := httptest.NewRequest(method, "/api/pods/p"+path, strings.NewReader(""))
@@ -259,5 +277,152 @@ func TestHungTopIsUnknown(t *testing.T) {
 			t.Fatalf("%d more goroutines", runtime.NumGoroutine()-goroutines)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestFailureOfSlowTopIsTold: a gathering that fails after the request was answered is told
+// with the next answers, beside the last list, until one succeeds.
+func TestFailureOfSlowTopIsTold(t *testing.T) {
+	sb, ask := newSlowTop(t, 30*time.Millisecond)
+	for _, had := range []bool{false, true} {
+		if had {
+			sb.set(func() { sb.takes, sb.fails = 0, nil })
+			if _, st := ask(http.MethodGet, topPath); len(st.Processes) != 1 || st.ProcessesError != "" {
+				t.Fatalf("one that succeeds: %+v", st)
+			}
+		}
+		sb.set(func() { sb.takes, sb.fails = 60*time.Millisecond, errors.New("cannot start the script") })
+		if _, st := ask(http.MethodGet, topPath); !st.ProcessesPending || st.ProcessesError != "" {
+			t.Errorf("before it failed: %+v", st)
+		}
+		for range 3 {
+			sb.waitIdle()
+			begun := sb.begun
+			code, st := ask(http.MethodGet, topPath)
+			if code != http.StatusOK || !st.ProcessesPending || st.ProcessesError != "cannot start the script" || st.ProcessesErrorAgeSec <= 0 || (len(st.Processes) == 1) != had {
+				t.Errorf("after it failed: %d %+v", code, st)
+			}
+			sb.set(func() {
+				if sb.begun != begun+1 {
+					t.Errorf("%d tops for a request", sb.begun-begun)
+				}
+			})
+		}
+		sb.waitIdle()
+	}
+	sb.set(func() { sb.fails = nil })
+	ask(http.MethodGet, topPath)
+	sb.waitIdle()
+	if _, st := ask(http.MethodGet, topPath); st.ProcessesError != "" || len(st.Processes) != 1 {
+		t.Errorf("after one succeeded: %+v", st)
+	}
+	sb.waitIdle()
+}
+
+// TestListFromBeforeKill: such a list is marked for every page, also when its gathering ends
+// after the kill, and the event of the kill has none.
+func TestListFromBeforeKill(t *testing.T) {
+	const limit = 40 * time.Millisecond
+	sb, ask := newSlowTop(t, limit)
+	ask(http.MethodGet, topPath)
+	sb.set(func() { sb.takes = 5 * limit / 2 })
+	ask(http.MethodGet, topPath) // the second top runs
+	_, st := ask(http.MethodPost, killPath)
+	for range 30 {
+		if len(st.Processes) != 1 {
+			t.Fatalf("no list: %+v", st)
+		}
+		if old := st.Processes[0].PID <= sb.killed; old != st.ProcessesBeforeKill || (old && !st.ProcessesPending) {
+			t.Errorf("killed at top %d: %+v", sb.killed, st)
+		}
+		if !st.ProcessesBeforeKill {
+			break
+		}
+		time.Sleep(limit / 4)
+		_, st = ask(http.MethodGet, topPath)
+	}
+	if st.ProcessesBeforeKill {
+		t.Error("no list from after the kill")
+	}
+	events := 0
+	for _, ev := range sb.hub.events() {
+		if ev.Type != "pod_vm_status" {
+			continue
+		}
+		events++
+		if told, ok := ev.Payload.(model.PodVMStatus); !ok || len(told.Processes) != 0 || told.ProcessesPending || told.ProcessesBeforeKill || told.ProcessesAgeSec != 0 {
+			t.Errorf("the event: %+v", ev.Payload)
+		}
+	}
+	if events != 1 {
+		t.Errorf("%d events", events)
+	}
+	sb.waitIdle()
+}
+
+// TestEmptyAndEngineList: a list without processes is one too, and the engine's stays marked.
+func TestEmptyAndEngineList(t *testing.T) {
+	sb, ask := newSlowTop(t, 30*time.Millisecond)
+	for _, engine := range []bool{false, true} {
+		sb.set(func() { sb.takes, sb.empty, sb.fromEngine = 0, !engine, engine })
+		if _, st := ask(http.MethodGet, topPath); st.ProcessesPending || (len(st.Processes) == 1) != engine || st.ProcessesFromEngine != engine {
+			t.Errorf("%+v", st)
+		}
+		sb.set(func() { sb.takes = 60 * time.Millisecond })
+		if _, st := ask(http.MethodGet, topPath); !st.ProcessesPending || st.ProcessesAgeSec <= 0 || (len(st.Processes) == 1) != engine || st.ProcessesFromEngine != engine {
+			t.Errorf("while a newer one is gathered: %+v", st)
+		}
+		sb.waitIdle()
+	}
+}
+
+// TestLockedPodTellsNoProcesses: also not what was gathered before it was locked.
+func TestLockedPodTellsNoProcesses(t *testing.T) {
+	sb, ask := newSlowTop(t, time.Minute)
+	sb.locked = true
+	for _, r := range [][2]string{{http.MethodGet, topPath}, {http.MethodPost, killPath}} {
+		if _, st := ask(r[0], r[1]); !st.Locked || len(st.Processes) != 0 {
+			t.Errorf("%s: %+v", r[1], st)
+		}
+	}
+}
+
+// TestLockAndDeletionForgetTheTop: what is kept, and what a gathering that began before answers.
+func TestLockAndDeletionForgetTheTop(t *testing.T) {
+	for _, encrypted := range []bool{true, false} { // the first is locked, the other deleted
+		h := newLockHarness(t)
+		sb, pod := lockFaultSandbox{h.sb, h.lockFaults}, h.pod
+		if !encrypted {
+			var err error
+			if pod, err = h.st.CreatePod(t.Context(), model.Pod{ID: "q", Slug: "q", CreatedBy: "u@example.com"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.sb.topStatus = model.PodVMStatus{State: "active", ContainerID: "c", Processes: []model.ProcessInfo{{PID: 7}}}
+		<-actor.AskPodTop(t.Context(), sb, pod, false).Done()
+		if !actor.KeptPodTop(sb, pod.ID).Has {
+			t.Fatal("not kept")
+		}
+		running, hold := make(chan struct{}, 1), make(chan struct{})
+		h.sb.onTop = func() { running <- struct{}{}; <-hold }
+		call := actor.AskPodTop(t.Context(), sb, pod, false)
+		<-running
+		var rec *httptest.ResponseRecorder
+		if encrypted {
+			rec = h.api(http.MethodPost, "/api/pods/p/lock", "")
+		} else {
+			rec = h.api(http.MethodDelete, "/api/pods/q", "")
+		}
+		if rec.Code >= 300 {
+			t.Fatalf("%s: %d %s", pod.ID, rec.Code, rec.Body)
+		}
+		if actor.KeptPodTop(sb, pod.ID).Has {
+			t.Errorf("%s: still kept", pod.ID)
+		}
+		close(hold)
+		<-call.Done()
+		if call.Current() || actor.KeptPodTop(sb, pod.ID).Has {
+			t.Errorf("%s: what was gathered before it is kept", pod.ID)
+		}
 	}
 }

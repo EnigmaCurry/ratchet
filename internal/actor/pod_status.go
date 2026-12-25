@@ -28,6 +28,9 @@ type podStatusCall struct {
 	done    chan struct{}
 	st      model.PodVMStatus
 	err     error
+	// Guarded by podStatusCalls, of a question for the processes: since it began, one was
+	// killed, or the Pod was locked or deleted (ForgetPodTop).
+	beforeKill, dropped bool
 }
 
 type podStatusKey struct {
@@ -49,9 +52,14 @@ type podStatusQueue struct {
 }
 
 type keptPodTop struct {
-	st     model.PodVMStatus
-	at     time.Time
-	forget *time.Timer
+	st         model.PodVMStatus
+	at         time.Time
+	has        bool // st and at are set
+	beforeKill bool // a process was killed since st began to be gathered
+	err        error
+	errAt      time.Time
+	told       bool
+	forget     *time.Timer
 }
 
 // PodStatusSoon asks sandbox for the state of pod. ok is false without an answer in time. Those
@@ -87,27 +95,58 @@ func AskPodStatus(ctx context.Context, sandbox model.SandboxManager, pod model.P
 
 // AskPodTop has the processes of pod gathered, and does not wait for them: one gathering of a
 // Pod runs at a time, whoever asks. It is the one that runs already, or with later one that
-// begins after now.
+// begins after now, as after a kill: what began before is then no longer current.
 func AskPodTop(ctx context.Context, sandbox model.SandboxManager, pod model.Pod, later bool) PodCall {
 	return PodCall{askPodStatus(ctx, podStatusKey{sandbox, pod.ID, true}, pod, PodTopTimeout, later)}
 }
 
-// KeptPodTop is the last answer with the processes of a Pod, if it is not too old.
-func KeptPodTop(sandbox model.SandboxManager, podID string) (st model.PodVMStatus, age time.Duration, ok bool) {
+// Current is whether the Result can be told as of now: not if a process was killed or the
+// Pod locked or deleted since the question began.
+func (c PodCall) Current() bool {
+	podStatusCalls.Lock()
+	defer podStatusCalls.Unlock()
+	return !c.call.beforeKill && !c.call.dropped
+}
+
+// LastPodTop is what is kept of the gatherings of a Pod's processes.
+type LastPodTop struct {
+	Status     model.PodVMStatus // of the last one that succeeded
+	Age        time.Duration
+	Has        bool  // there is a Status
+	BeforeKill bool  // a process was killed since it began
+	Err        error // of the last one, if it failed
+	ErrAge     time.Duration
+	NewErr     bool // nobody was told Err by KeptPodTop before
+}
+
+// KeptPodTop is what is kept of a Pod. Nothing of it is older than podTopKept.
+func KeptPodTop(sandbox model.SandboxManager, podID string) (last LastPodTop) {
 	podStatusCalls.Lock()
 	defer podStatusCalls.Unlock()
 	kept := podStatusCalls.kept[podStatusKey{sandbox, podID, true}]
 	if kept == nil {
-		return st, 0, false
+		return last
 	}
-	return kept.st, time.Since(kept.at), true
+	if age := time.Since(kept.at); kept.has && age < podTopKept {
+		last.Status, last.Age, last.Has, last.BeforeKill = kept.st, age, true, kept.beforeKill
+	}
+	if age := time.Since(kept.errAt); kept.err != nil && age < podTopKept {
+		last.Err, last.ErrAge, last.NewErr = kept.err, age, !kept.told
+		kept.told = true
+	}
+	return last
 }
 
-// ForgetPodTop drops it: the processes of a locked Pod are not to stay in memory.
+// ForgetPodTop drops it, and what the gathering that runs will answer: the processes of a
+// locked or deleted Pod are not to stay in memory.
 func ForgetPodTop(sandbox model.SandboxManager, podID string) {
 	podStatusCalls.Lock()
 	defer podStatusCalls.Unlock()
-	keepPodTop(podStatusKey{sandbox, podID, true}, nil)
+	key := podStatusKey{sandbox, podID, true}
+	keepPodTop(key, nil)
+	if q := podStatusCalls.of[key]; q != nil {
+		q.running.dropped = true
+	}
 }
 
 // keepPodTop is called with podStatusCalls locked.
@@ -129,20 +168,45 @@ func keepPodTop(key podStatusKey, kept *keptPodTop) {
 	})
 }
 
-// askPodStatus returns the question of key that runs. With later, or if none runs, it is one
-// that is yet to begin.
+// keepAnswer is called with podStatusCalls locked.
+func keepAnswer(key podStatusKey, call *podStatusCall) {
+	switch now := time.Now(); {
+	case call.dropped:
+	case call.err != nil:
+		kept := &keptPodTop{err: call.err, errAt: now}
+		if old := podStatusCalls.kept[key]; old != nil && old.has && now.Sub(old.at) < podTopKept {
+			kept.st, kept.at, kept.has, kept.beforeKill = old.st, old.at, true, old.beforeKill
+		}
+		keepPodTop(key, kept)
+	case call.st.Locked || (call.st.State != "active" && call.st.State != "idle_grace"):
+		keepPodTop(key, nil)
+	default:
+		keepPodTop(key, &keptPodTop{st: call.st, at: now, has: true, beforeKill: call.beforeKill})
+	}
+}
+
+// askPodStatus returns the question of key that runs. With later, or if none runs whose answer
+// is still wanted, it is one that is yet to begin.
 func askPodStatus(ctx context.Context, key podStatusKey, pod model.Pod, timeout time.Duration, later bool) *podStatusCall {
 	podStatusCalls.Lock()
 	defer podStatusCalls.Unlock()
 	ctx = context.WithoutCancel(ctx)
 	fresh := &podStatusCall{ctx: ctx, pod: pod, timeout: timeout, done: make(chan struct{})}
 	q := podStatusCalls.of[key]
+	if key.top && later {
+		if kept := podStatusCalls.kept[key]; kept != nil {
+			kept.beforeKill = true
+		}
+		if q != nil {
+			q.running.beforeKill = true
+		}
+	}
 	switch {
 	case q == nil:
 		podStatusCalls.of[key] = &podStatusQueue{running: fresh}
 		go answerPodStatus(key, fresh)
 		return fresh
-	case !later:
+	case !later && !q.running.beforeKill && !q.running.dropped:
 		return q.running
 	case q.next == nil:
 		q.next = fresh
@@ -163,12 +227,8 @@ func answerPodStatus(key podStatusKey, call *podStatusCall) {
 		}
 		cancel()
 		podStatusCalls.Lock()
-		if key.top && call.err == nil {
-			var kept *keptPodTop
-			if len(call.st.Processes) > 0 && !call.st.Locked {
-				kept = &keptPodTop{st: call.st, at: time.Now()}
-			}
-			keepPodTop(key, kept)
+		if key.top {
+			keepAnswer(key, call)
 		}
 		close(call.done)
 		q := podStatusCalls.of[key]

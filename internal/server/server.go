@@ -1135,12 +1135,23 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 // until they are there it is the last ones, marked as such. After a kill only a gathering that
 // began since makes them new ones. err is also told to a client that left: it is logged.
 func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) (st model.PodVMStatus, err error) {
+	defer func() {
+		if st.Locked { // its key went meanwhile
+			st.Processes = nil
+		}
+	}()
 	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), actor.PodStatusTimeout)
 	defer cancel()
 	top, status := actor.AskPodTop(ctx, s.deps.Sandbox, pod, afterKill), actor.AskPodStatus(ctx, s.deps.Sandbox, pod)
 	select {
 	case <-top.Done():
-		if st, err = top.Result(); !errors.Is(err, context.DeadlineExceeded) {
+		if st, err = top.Result(); err == nil && !top.Current() {
+			break
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			if err != nil {
+				actor.KeptPodTop(s.deps.Sandbox, pod.ID) // the caller logs it
+			}
 			return st, err
 		}
 	case <-wait.Done():
@@ -1154,6 +1165,7 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 	case <-status.Done(): // also if both were
 		st, serr = status.Result()
 	default:
+		st = model.PodVMStatus{}
 	}
 	st = s.podVMStatusFrom(pod, st, serr)
 	st.Processes = nil // with the engine's PIDs, not those in the container
@@ -1162,14 +1174,37 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 		actor.ForgetPodTop(s.deps.Sandbox, pod.ID)
 	case st.State == model.PodStateUnknown || st.State == "reaped":
 	case err != nil:
+		actor.KeptPodTop(s.deps.Sandbox, pod.ID)
 		return st, err
 	default:
-		st.ProcessesPending = true
-		if last, age, ok := actor.KeptPodTop(s.deps.Sandbox, pod.ID); ok && last.ContainerID == st.ContainerID {
-			st.Processes, st.UserProcs, st.ProcessesAgeSec = last.Processes, last.UserProcs, age.Seconds()
-		}
+		s.fillLastTop(pod, &st)
 	}
 	return st, nil
+}
+
+// fillLastTop puts what is kept of the processes of pod into st, while newer ones are gathered.
+func (s *Server) fillLastTop(pod model.Pod, st *model.PodVMStatus) {
+	st.ProcessesPending = true
+	last := actor.KeptPodTop(s.deps.Sandbox, pod.ID)
+	if last.Has && last.Status.ContainerID == st.ContainerID {
+		st.Processes, st.UserProcs, st.ProcessesAgeSec = last.Status.Processes, last.Status.UserProcs, last.Age.Seconds()
+		st.ProcessesFromEngine, st.ProcessesBeforeKill = last.Status.ProcessesFromEngine, last.BeforeKill
+	}
+	if last.Err == nil {
+		return
+	}
+	st.ProcessesError, st.ProcessesErrorAgeSec = last.Err.Error(), last.ErrAge.Seconds()
+	if errors.Is(last.Err, context.DeadlineExceeded) {
+		st.ProcessesError = "the processes could not be listed in time"
+	}
+	if !last.NewErr {
+		return
+	}
+	if s.deps.Logs != nil {
+		s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "sandbox", Message: "Operation failed", Details: last.Err.Error()})
+	} else {
+		log.Printf("ratchet [ERROR] sandbox: %s", last.Err)
+	}
 }
 
 // podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
@@ -2421,6 +2456,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod, may f
 	if gone && s.deps.Vault != nil {
 		s.deps.Vault.ForgetPod(pod.ID) // if it is not gone, the auto-locker finishes the lock
 	}
+	if s.deps.Sandbox != nil {
+		actor.ForgetPodTop(s.deps.Sandbox, pod.ID)
+	}
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
@@ -2656,7 +2694,11 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.Hub != nil && st.State != model.PodStateUnknown {
 		told := st
-		told.ProcessesPending, told.ProcessesAgeSec = false, 0 // of this answer
+		if st.ProcessesPending { // what is only of this answer, and a list from before the kill
+			told.Processes, told.ProcessesPending, told.ProcessesAgeSec = nil, false, 0
+			told.ProcessesBeforeKill, told.ProcessesFromEngine = false, false
+			told.ProcessesError, told.ProcessesErrorAgeSec = "", 0
+		}
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: told})
 	}
 	writeJSON(w, http.StatusOK, st)
