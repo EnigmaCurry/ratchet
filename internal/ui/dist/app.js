@@ -379,6 +379,7 @@ const state = {
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   bootApprovals: null, // Startup Files dialog: { podId, data, drafts: Map(askId -> { submitting, error }) }
   approvedHere: new Set(), // approvals given in this tab, which is told when the write fails
+  failedWrites: new Set(), // those of them of which it was told
   bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
@@ -21427,6 +21428,15 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   }
 }
 
+// noteFailedWrite tells the tab that approved a write that it failed. That can be before the
+// answer to the approval is here.
+function noteFailedWrite(d) {
+  const text = writeFailedToast(d);
+  if (!text || !state.approvedHere.has(d.approval_id) || state.failedWrites.has(d.approval_id)) return;
+  state.failedWrites.add(d.approval_id);
+  toast(text, "error");
+}
+
 async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAllow, cmdHash) {
   if (!botId || !approvalId) return;
   const card = document.querySelector(`[data-approval-card="${CSS.escape(approvalId)}"]`);
@@ -21489,7 +21499,7 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     }
     const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
     if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
-    else toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok");
+    else if (!state.failedWrites.has(approvalId)) toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok"); // else the failure stays the last word
     dropPendingBashApproval(botId, approvalId);
     renderBotTimelineEverywhere(botId);
     restoreBashApprovalFocus(botId, approvalId, focusedControl);
@@ -41616,8 +41626,7 @@ function handleMessageCreated(ev) {
   if (msg.event_type === "bash_approval_decision") {
     const d = parseBashApprovalDecision(msg);
     if (d) {
-      const failed = writeFailedToast(d);
-      if (failed && state.approvedHere.has(d.approval_id)) toast(failed, "error");
+      noteFailedWrite(d);
       state.bashApprovalDrafts.delete(d.approval_id);
       if (Array.isArray(thread.pendingApprovals)) {
         thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
