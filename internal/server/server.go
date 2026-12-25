@@ -1674,7 +1674,9 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		if created.Encrypted && s.deps.Vault != nil {
 			s.deps.Vault.LockPod(created.ID)
 		}
-		_ = s.deps.Store.DeletePod(r.Context(), created.ID)
+		if derr := s.deps.Store.DeletePod(r.Context(), created.ID); derr == nil && s.deps.Vault != nil {
+			s.deps.Vault.ForgetPod(created.ID) // for an unlock meanwhile
+		}
 		writeError(w, http.StatusInternalServerError, "create default bot: "+err.Error())
 		return
 	}

@@ -31,9 +31,10 @@ type lockFaults struct {
 	mu     sync.Mutex
 	fail   map[string]error
 	resets int
-	hook   func() // called in each reset
-	edited func() // called after each EditPod
-	used   func() // called when a security key was checked
+	hook   func()             // called in each reset
+	edited func()             // called after each EditPod
+	used   func()             // called when a security key was checked
+	gone   func(podID string) // called before each DeletePod
 }
 
 func (f *lockFaults) set(step string, err error) {
@@ -93,6 +94,20 @@ func (s lockFaultStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id st
 		s.used()
 	}
 	return s.SQLiteStore.UpdateWebAuthnCredentialUsage(ctx, id, signCount, at)
+}
+
+func (s lockFaultStore) CreateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
+	if err := s.at("create bot"); err != nil {
+		return model.Bot{}, err
+	}
+	return s.SQLiteStore.CreateBot(ctx, b)
+}
+
+func (s lockFaultStore) DeletePod(ctx context.Context, id string) error {
+	if s.gone != nil {
+		s.gone(id)
+	}
+	return s.SQLiteStore.DeletePod(ctx, id)
 }
 
 type lockFaultSandbox struct {
@@ -391,5 +406,26 @@ func TestReupHasTimeStoredMeanwhile(t *testing.T) {
 		"credential": testBuildP256Assertion(lockRPID, challenge(begin), origin, []byte("key"), priv, 2), "prf_output": prf}, &answer)
 	if got := h.vt.PodAutoLockSeconds(pod); got != 600 || answer["auto_lock_seconds"] != 600.0 {
 		t.Errorf("locks after %d s, answer %v; want 600", got, answer)
+	}
+}
+
+// A new Pod is taken back since its bot could not be created. An unlock just before that
+// leaves no key.
+func TestNewPodTakenBackLeavesNoKey(t *testing.T) {
+	h := newLockHarness(t)
+	seedVaultConfig(t, h.st, "u@example.com")
+	h.set("create bot", errors.New("disk I/O error"))
+	taken := ""
+	h.gone = func(id string) {
+		taken = id
+		if h.vt.UnlockPodWithDEK(model.Pod{ID: id, Encrypted: true}, h.dek).IsZero() {
+			t.Error("not unlocked")
+		}
+	}
+	if rec := h.api(http.MethodPost, "/api/pods", `{"slug": "q", "encrypted": true}`); rec.Code != http.StatusInternalServerError {
+		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	if _, usable := h.vt.PeekPodDEK(taken); taken == "" || usable {
+		t.Errorf("Pod %q: the key is still there", taken)
 	}
 }
