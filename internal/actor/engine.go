@@ -118,6 +118,8 @@ type Engine struct {
 	holds map[string]int
 	// ending has the bots among them that EndBot holds.
 	ending map[string]bool
+	// cutLoops has the bots of ending whose loop was running then and has ended since.
+	cutLoops map[string]bool
 	// compactCancels: botID -> cancel func for the turn's post-turn compaction,
 	// which StopBot leaves alone.
 	compactCancels map[string]context.CancelFunc
@@ -215,6 +217,7 @@ func NewEngine(deps Deps) *Engine {
 		failedEvents:          make(map[string]string),
 		holds:                 make(map[string]int),
 		ending:                make(map[string]bool),
+		cutLoops:              make(map[string]bool),
 		compactCancels:        make(map[string]context.CancelFunc),
 		baseCtx:               context.Background(),
 		live:                  make(map[string]*liveBotEntry),

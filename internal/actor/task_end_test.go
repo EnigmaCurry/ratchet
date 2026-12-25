@@ -206,3 +206,68 @@ func TestStopWhileCompletionWaits(t *testing.T) {
 		t.Errorf("the call is answered by %+v", l[len(l)-1])
 	}
 }
+
+// TestMessageToTaskThatCloses: a message that reaches a task during its last step is
+// answered, also if the parent's archive then cuts the task's loop and fails.
+func TestMessageToTaskThatCloses(t *testing.T) {
+	ctx := context.Background()
+	for _, how := range []string{"nothing", "failed archive", "failed archive, released first"} {
+		t.Run(how, func(t *testing.T) {
+			h, bot := newArchiveHarness(t)
+			eng := h.newEngine()
+			release := func() {}
+			finish := make(chan struct{})
+			st := &completingStore{SQLiteStore: h.st, done: make(chan error)}
+			eng.deps.Store = st
+			startEngine(t, eng)
+			task := h.taskWithTimerAndJob(t, bot, model.TaskOriginBot)
+			old := h.taskWithTimerAndJob(t, bot, model.TaskOriginBot) // closed long ago
+			if _, err := h.st.CloseTask(ctx, old.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: old.ID, Payload: []byte(`{}`)}); err != nil {
+				t.Fatal(err)
+			}
+			taskCompletes(h)
+			h.llm.onCall = func(call int, req model.ChatRequest) {
+				if call == 1 {
+					if _, err := eng.SendUserMessage(ctx, task.ID, "ryan", "FURTHER"); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if _, err := eng.SendUserMessage(ctx, task.ID, "ryan", "work"); err != nil {
+				t.Fatal(err)
+			}
+			// CompleteTask has stored all, and the turn waits here.
+			go func() {
+				<-finish
+				if err := <-st.done; err != nil {
+					t.Error(err)
+				}
+			}()
+			waitFor(t, func() bool { got, _ := h.st.GetBot(ctx, task.ID); return got.TaskStatus == model.TaskStatusClosed }, "the task to close")
+			if how != "nothing" {
+				release = eng.EndBot(bot.ID)
+			}
+			if strings.HasSuffix(how, "first") {
+				release()
+				release = func() {}
+			}
+			close(finish)
+			if how != "nothing" && !strings.HasSuffix(how, "first") {
+				waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the task's loop to end")
+			}
+			release()
+			waitFor(t, func() bool { l := h.log(t, task.ID); return l[len(l)-1].Content == "done" }, "the answer")
+			waitFor(t, func() bool { return !h.isRunning(eng, task.ID) }, "the turn to end")
+			h.noQueued(t, task.ID)
+			if got, _ := h.st.GetBot(ctx, task.ID); got.TaskStatus != model.TaskStatusClosed {
+				t.Errorf("the task is %s", got.TaskStatus)
+			}
+			if h.isRunning(eng, old.ID) || len(h.log(t, old.ID)) != 0 {
+				t.Error("a task closed long ago runs")
+			}
+		})
+	}
+}

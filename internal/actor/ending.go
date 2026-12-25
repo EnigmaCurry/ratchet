@@ -76,8 +76,10 @@ func (e *Engine) holdBot(botID string, ending bool) (release func()) {
 		}
 		delete(e.holds, botID)
 		delete(e.ending, botID)
+		cut := e.cutLoops[botID]
+		delete(e.cutLoops, botID)
 		e.mu.Unlock()
-		e.wakeIfPending(botID)
+		e.wakeQueued(context.Background(), botID, cut)
 	}
 }
 
@@ -102,7 +104,11 @@ func (e *Engine) isHeld(botID string) bool {
 func (e *Engine) clearRunningLocked(botID string) stateSeq {
 	seq := e.nextStateSeq()
 	delete(e.running, botID)
+	cut := e.ending[botID]
 	if n, held := e.holds[botID]; !held || n > 0 {
+		if held && cut {
+			e.cutLoops[botID] = true
+		}
 		return seq
 	}
 	delete(e.holds, botID)
@@ -111,7 +117,7 @@ func (e *Engine) clearRunningLocked(botID string) stateSeq {
 	if e.wg.TryAdd() {
 		go func() {
 			defer e.wg.Done()
-			e.wakeIfPending(botID)
+			e.wakeQueued(context.Background(), botID, cut)
 		}()
 	}
 	return seq
@@ -120,10 +126,13 @@ func (e *Engine) clearRunningLocked(botID string) stateSeq {
 // wakeIfPending wakes botID if it has queued events and may still run turns. If that
 // cannot be read, the next sweep tries again.
 func (e *Engine) wakeIfPending(botID string) {
-	e.wakeQueued(context.Background(), botID)
+	e.wakeQueued(context.Background(), botID, false)
 }
 
-func (e *Engine) wakeQueued(ctx context.Context, botID string) {
+// wakeQueued is wakeIfPending with a context. With cut, which is for a loop that EndBot
+// has ended, it also wakes a task that is closed: a message that came during the step that
+// closed it is answered by that loop, so also by the next one.
+func (e *Engine) wakeQueued(ctx context.Context, botID string, cut bool) {
 	ctx, cancel := context.WithTimeout(ctx, model.StoreWriteTimeout)
 	defer cancel()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
@@ -139,7 +148,7 @@ func (e *Engine) wakeQueued(ctx context.Context, botID string) {
 		e.retryLater(botID)
 		return
 	}
-	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
+	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed && !cut) {
 		return
 	}
 	if pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err != nil {

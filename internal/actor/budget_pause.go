@@ -450,7 +450,7 @@ func (e *Engine) resumeUnpaused(ctx context.Context, botID string) bool {
 		e.retryLater(botID)
 		return false
 	}
-	e.wakeQueued(ctx, botID)
+	e.wakeQueued(ctx, botID, false)
 	return true
 }
 
