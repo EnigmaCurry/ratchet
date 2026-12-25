@@ -264,3 +264,34 @@ func TestFileWriteCommand(t *testing.T) {
 		}
 	}
 }
+
+// TestFileRuleNotes: the settings page says of a rule what the gate makes of it.
+func TestFileRuleNotes(t *testing.T) {
+	r := rand.New(rand.NewSource(rand.Int63()))
+	parts := []string{"write_file", "write_file ", "edit_file ", "edit_file ", "/workspace/", "/workspace/a", "/", "a", ".", "..", " ", "\\", "\\ ", "'", "'a b'", "\"", "\"a\\\"b\"", "$'a\\'b'", "$'\\u00e9'", "$'\\uD800'", "$'\\u12", "$", "[", "]", "[a]", "[!]", "[]a]", "[\\]]", "*", "?", "~", "~/", "=", "A=1 ", ">", "&", "&>", "2>", "é", "\u00a0", "\u2028", "😀", "{a,b}"}
+	var patterns []string
+	for _, p := range append(append([]string(nil), protectedFiles...), ordinaryFiles...) {
+		patterns = append(patterns, FileWriteCommand("write_file", p), FileWriteCommand("edit_file", p), "write_file "+p)
+	}
+	for range 20000 {
+		p := []string{"write_file ", "edit_file ", "write_file /workspace/", "edit_file /workspace/", ""}[r.Intn(5)]
+		for range r.Intn(5) {
+			p += parts[r.Intn(len(parts))]
+		}
+		patterns = append(patterns, p)
+	}
+	counts := 0
+	for i, note := range webTexts(t, "fileRuleNote", patterns) {
+		tool, _, ok := parseFileRule(patterns[i])
+		if ok != strings.HasPrefix(note, "Lets the tool "+tool+" ") || ok && tool == "" {
+			t.Errorf("%q counts: %v, but the note is %q", patterns[i], ok, note)
+		}
+		if ok {
+			counts++
+		}
+	}
+	t.Logf("%d of %d rules count", counts, len(patterns))
+	if counts < 500 {
+		t.Error("too few rules count")
+	}
+}

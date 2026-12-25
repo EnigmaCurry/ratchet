@@ -21384,6 +21384,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   if (!root || !podId) return;
   const cmdEl = root.querySelector("#pod-ba-test-cmd");
   const wakeEl = root.querySelector("#pod-ba-test-wake");
+  const toolEl = root.querySelector("#pod-ba-test-tool");
   const resEl = root.querySelector("#pod-ba-test-result");
   // The box is a live region, so it stays in the page; what is in it can be scrolled.
   const run = {};
@@ -21393,7 +21394,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   };
   const cmd = cmdEl ? cmdEl.value : ""; // as written, with every line and space
   if (!cmd.trim()) {
-    show(`<span class="muted">Enter a command to test.</span>`);
+    show(`<span class="muted">Enter a command${toolEl ? " or a path" : ""} to test.</span>`);
     return;
   }
   const draft = collectPodBashApprovalDraftFromDOM(root);
@@ -21403,10 +21404,12 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
     return;
   }
   const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
+  const isFile = Boolean(toolEl && toolEl.value && toolEl.value !== "bash");
+  const what = isFile ? { tool: toolEl.value, path: cmd.trim() } : { command: cmd };
   try {
     const dec = await api(`/api/pods/${encodeURIComponent(podId)}/bash-approval-policy/test`, {
       method: "POST",
-      body: { command: cmd, policy: check.policy, human_started: humanStarted },
+      body: { ...what, policy: check.policy, human_started: humanStarted },
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
     const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);

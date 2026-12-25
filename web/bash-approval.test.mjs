@@ -28,6 +28,7 @@ import {
   retiredRuleInfo,
   writerRuleNote,
   noEffectRuleNote,
+  fileRuleNote,
   reasonHTML,
   renderTestedCommandsHTML,
   hasHiddenChars,
@@ -478,6 +479,17 @@ test("the test box sends every line as written and shows the answer in a live re
   await context.run("p1", root);
   assert.equal(sent.length, 1);
   assert.match(res.innerHTML, /Enter a command to test/);
+  // With a file tool chosen the text is a path.
+  const tool = fakeEl({ value: "edit_file" });
+  const both = fakeEl({}, { "#pod-ba-test-cmd": fakeEl({ value: "/workspace/.git/config\n" }), "#pod-ba-test-result": res, "#pod-ba-test-tool": tool });
+  await context.run("p1", both);
+  tool.value = "bash";
+  await context.run("p1", both);
+  assert.deepEqual(sent.splice(1).map(({ tool, path, command }) => ({ tool, path, command })), [
+    { tool: "edit_file", path: "/workspace/.git/config", command: undefined },
+    { tool: undefined, path: undefined, command: "/workspace/.git/config\n" },
+  ]);
+  assert.match(section, /<select id="pod-ba-test-tool"[^>]*>\s*<option value="bash">.*<option value="write_file">.*<option value="edit_file">/s);
   // An answer goes when the command changes, also one that is still on its way.
   context.clear(root);
   assert.equal(res.innerHTML, "");
@@ -835,4 +847,37 @@ test("allow rules with wildcards are marked when they match a command that can w
   assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
   assert.equal(writerRuleNote(null), null);
   assert.equal(writerRuleNote({ action: "allow", pattern: "" }), null);
+});
+
+test("the card of a file write shows the file and the change, and says what it leaves out", () => {
+  const base = { id: "a1", tool: "write_file", command: "write_file /workspace/.git/config", cwd: "/workspace", file_path: "/workspace/.git/config", mode: "rules", reason: "Writes to it.", can_always_allow: true, allow_pattern_exact_only: true, suggested_allow_pattern: "write_file /workspace/.git/config", created_at: "2026-12-24T00:00:00Z" };
+  const card = (p) => renderBashApprovalCardHTML({ ...base, ...p }, { botId: "b", active: true, isOwner: true });
+  const full = card({ file_texts: [{ kind: "content", text: "[core]\n<b>\n", chars: 11, lines: 2 }] });
+  assert.match(full, /File Write Approval/);
+  assert.match(full, /file: <code[^>]*>\/workspace\/\.git\/config<\/code>/);
+  assert.match(full, /Replaces the whole file/);
+  assert.match(full, /aria-label="New content"><code[^>]*>\[core\]\n&lt;b&gt;\n<\/code>/);
+  assert.match(full, /data-action="bash-approval-always-allow"/);
+  assert.match(full, /lets write_file write this file from now on, whatever it writes/);
+  assert.doesNotMatch(full, /cwd:|NOT shown|the rest of a longer script/);
+  assert.match(card({ file_append: true, file_texts: [{ kind: "content", text: "x", chars: 1, lines: 1 }] }), /Adds this text at the end.*text to add/s);
+
+  const edit = card({ tool: "edit_file", file_texts: [{ kind: "old", text: "a", chars: 1, lines: 1 }, { kind: "new", text: "", chars: 0 }] });
+  assert.match(edit, /in every place where it stands.*aria-label="Old text".*aria-label="New text".*The new text is empty/s);
+
+  const cut = card({ file_texts: [{ kind: "content", text: "a".repeat(8000), chars: 9000, cut: 1000, lines: 1 }] });
+  assert.match(cut, /The new content is longer than this box: 1 line, 9000 characters\. The last 1000 characters are NOT shown/);
+  assert.match(card({ file_texts: [{ kind: "content", text: "a\u202eb", chars: 3, lines: 1 }] }), /Contains hidden characters.*\\u202E/s);
+  assert.match(card({ opaque: true, can_always_allow: false, file_texts: [] }), /no rule can allow this write/);
+});
+
+test("a rule for a file tool says whether it counts", () => {
+  const note = (pattern, action = "allow") => fileRuleNote({ action, pattern });
+  assert.match(note("write_file /workspace/.git/config"), /^Lets the tool write_file write this file without asking/);
+  assert.match(note("edit_file '/workspace/a b/.npmrc'"), /^Lets the tool edit_file/);
+  for (const p of ["write_file *", "write_file", "write_file*", "write_file /workspace/*", "write_file ~/.ssh/config", "write_file /etc/x", "edit_file /workspace/a/../b", "edit_file /workspace/a b", "write_file /workspace/a > b", "A=1 write_file /workspace/a"]) assert.match(note(p), /^Has no effect on the tool (write|edit)_file: a rule/, p);
+  assert.match(note("write_file /workspace/.git/config", "ask"), /whatever the Ask rules are/);
+  for (const p of ["*", "echo write_file", "write_files /a", "ls", ""]) assert.equal(note(p), null, p);
+  assert.match(renderBashApprovalRuleNoteHTML({ action: "allow", pattern: "write_file /workspace/x" }), /Lets the tool write_file/);
+  assert.equal(fileRuleNote(null), null);
 });

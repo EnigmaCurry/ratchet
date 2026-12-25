@@ -697,6 +697,107 @@ export function noEffectRuleNote(rule) {
   return what ? `Has no effect: ${visibleText(what)} always asks, and no rule can allow it.` : null;
 }
 
+const FILE_TOOLS = ["write_file", "edit_file"];
+
+// ruleQuote reads '...', "..." or $'...' at p[i], as parseRuleQuote in Go does.
+function ruleQuote(p, i) {
+  let text = "";
+  if (p[i] === "'") {
+    const end = p.indexOf("'", i + 1);
+    return end < 0 ? null : { text: p.slice(i + 1, end).join(""), end };
+  }
+  if (p[i] === '"') {
+    for (let j = i + 1; j < p.length; j++) {
+      if (p[j] === "\\" && j + 1 < p.length && '\\"$`'.includes(p[j + 1])) j++;
+      else if (p[j] === '"') return { text, end: j };
+      text += p[j];
+    }
+    return null;
+  }
+  if (p[i + 1] !== "'") return null;
+  for (let j = i + 2; j < p.length; j++) {
+    if (p[j] === "'") return { text, end: j };
+    if (p[j] !== "\\" || j + 1 >= p.length) {
+      text += p[j];
+      continue;
+    }
+    j++;
+    const n = { u: 4, U: 8 }[p[j]];
+    if (n) {
+      const hex = p.slice(j + 1, j + 1 + n).join("");
+      const code = /^[0-9a-fA-F]+$/.test(hex) ? parseInt(hex, 16) : -1;
+      if (j + n >= p.length || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+      text += String.fromCodePoint(code);
+      j += n;
+    } else {
+      text += { n: "\n", t: "\t" }[p[j]] || p[j];
+    }
+  }
+  return null;
+}
+
+// fixedRuleWords returns the words of a rule that is nothing but fixed words, or null.
+function fixedRuleWords(pattern) {
+  const p = Array.from(pattern);
+  const words = [];
+  let word = null;
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (/[\p{White_Space}]/u.test(c)) {
+      if (word !== null) words.push(word);
+      word = null;
+      continue;
+    }
+    if (c === "*" || c === "?" || c === "<" || c === ">" || (c === "&" && p[i + 1] === ">")) return null;
+    if (c === "[" && classEnds(p, i)) return null;
+    if (c === "~" && word === null && (i + 1 === p.length || p[i + 1] === "/" || /[\p{White_Space}]/u.test(p[i + 1]))) return null;
+    const quote = c === "'" || c === '"' || c === "$" ? ruleQuote(p, i) : null;
+    if (quote) {
+      word = (word || "") + quote.text;
+      i = quote.end;
+    } else if (c === "\\" && i + 1 < p.length) {
+      word = (word || "") + p[++i];
+    } else {
+      word = (word || "") + c;
+    }
+  }
+  if (word !== null) words.push(word);
+  return words;
+}
+
+// classEnds is parseGlobClass in Go: whether the [ at p[i] has its ].
+function classEnds(p, i) {
+  let j = i + 1;
+  if (p[j] === "!" || p[j] === "^") j++;
+  for (let first = true; j < p.length; j++, first = false) {
+    if (p[j] === "]" && !first) return true;
+    if (p[j] === "\\" && j + 1 < p.length) j++;
+    if (j + 2 < p.length && p[j + 1] === "-" && p[j + 2] !== "]") {
+      j += 2;
+      if (p[j] === "\\" && j + 1 < p.length) j++;
+    }
+  }
+  return false;
+}
+
+// fileRuleNote says what a rule means that names write_file or edit_file; the first is as
+// parseFileRule in Go.
+export function fileRuleNote(rule) {
+  if (retiredRuleInfo(rule)) return null;
+  const pattern = String((rule && rule.pattern) || "");
+  const words = fixedRuleWords(pattern);
+  const start = (ruleStart(pattern, true) || "").split(" ")[0];
+  const tool = words && FILE_TOOLS.includes(words[0]) ? words[0] : FILE_TOOLS.find((t) => start === t);
+  if (!tool) return null;
+  if (String((rule && rule.action) || "ask").toLowerCase() !== "allow") {
+    return `Has no effect on the tool ${tool}: it asks for the files that the gate protects and for no others, whatever the Ask rules are.`;
+  }
+  if (words && words.length === 2 && words[0] === tool && words[1].startsWith("/workspace/") && words[1].split("/").slice(1).every((c) => c !== "" && c !== "." && c !== "..")) {
+    return `Lets the tool ${tool} write this file without asking, whatever it writes. It does not count for commands or for the other file tool.`;
+  }
+  return `Has no effect on the tool ${tool}: a rule for it has to be the name of the tool and the whole path of one file, from /workspace on, without wildcards.`;
+}
+
 // hasUnlistedOption is like subcommandForms.reads in Go.
 function hasUnlistedOption(read, sub, args) {
   if (!read.options) return false;
@@ -1140,13 +1241,13 @@ export function bashApprovalModeMeta(mode) {
       return {
         status: "Rules",
         pillClass: "pill warn",
-        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively, including abbreviated GNU long options), 12 safe builtins, positive option allow-lists for sed, find, git, tar, rsync, ssh, scp, sftp, curl, and wget, and explicit pre-subcommand tables for kubectl, terraform, and doctl. Everything outside that subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, unlisted options on checked programs, multi-command scripts running a path or interpreter) asks for approval. Programs that can copy, move, download or unpack files (such as cp, mv, tar, wget, git clone) always ask, and so do curl and sort when they write a file or have a variable or wildcard that could make them do so, unless an Allow rule without wildcards names exactly that command. Human-started turns allow other unmatched safe-subset commands; timer, webhook, and bot turns ask.",
+        note: "Ordered glob rules (first match wins) evaluated ONLY on a small Safe Subset of Bash: plain lists/pipelines/control-flow, basic redirections, plain $VAR/${VAR}/$(...) and unquoted globs/braces as wildcards (Allow never matches wildcards; Ask matches conservatively, including abbreviated GNU long options), 12 safe builtins, positive option allow-lists for sed, find, git, tar, rsync, ssh, scp, sftp, curl, and wget, and explicit pre-subcommand tables for kubectl, terraform, and doctl. Everything outside that subset (shells, wrappers like env/sudo/xargs, awk, functions, [[ ]], arithmetic, other builtins, exec-env vars, unlisted options on checked programs, multi-command scripts running a path or interpreter) asks for approval. Programs that can copy, move, download or unpack files (such as cp, mv, tar, wget, git clone) always ask, and so do curl and sort when they write a file or have a variable or wildcard that could make them do so, unless an Allow rule without wildcards names exactly that command. Human-started turns allow other unmatched safe-subset commands; timer, webhook, and bot turns ask. The tools write_file and edit_file ask, in every turn, for a file that decides what later programs run (such as .ssh/config, .git/config, a git hook, package.json or a shell startup file); an Allow rule with the tool and the whole path lets one through. They write other files without asking.",
       };
     case "all":
       return {
         status: "All commands",
         pillClass: "pill danger",
-        note: "Strongest bot-tool boundary: every bash, monitor, pod_services (start/reload/restart), and shader_view service reload/start call suspends for Pod-owner approval, showing every target service's command, cwd, and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode. A startup file (bootstrap.sh, services.toml) runs at Pod start only with content the owner approved: files that exist when you turn this mode on need your approval, asked at once for a running Pod and at its next start for a sleeping one. Your own edits of these files are held at the next start too. mise reshim does not run at Pod start in this mode, so new mise tools get their shims only when an approved command runs it.",
+        note: "Strongest bot-tool boundary: every bash, monitor, pod_services (start/reload/restart), and shader_view service reload/start call suspends for Pod-owner approval, showing every target service's command, cwd, and env and handing the verified config directly to the supervisor with no second file read. Allow rules are ignored in this mode. The tools write_file and edit_file are not asked about in this mode, not even for the files that Rules mode protects. A startup file (bootstrap.sh, services.toml) runs at Pod start only with content the owner approved: files that exist when you turn this mode on need your approval, asked at once for a running Pod and at its next start for a sleeping one. Your own edits of these files are held at the next start too. mise reshim does not run at Pod start in this mode, so new mise tools get their shims only when an approved command runs it.",
       };
     default:
       return {
@@ -1298,8 +1399,11 @@ export function formatDecisionBadge(decision) {
   }
 }
 
+const isFilePrompt = (prompt) => FILE_TOOLS.includes(prompt && prompt.tool);
+
 // alwaysAllowUnavailableNote says why the card has no always-allow button.
 export function alwaysAllowUnavailableNote(prompt) {
+  if (isFilePrompt(prompt)) return "Always-allow is not offered: no rule can allow this write, for the reason given above. Approve writes it once.";
   if (prompt.mode === "all") return "Always-allow is not offered: this Pod asks for all commands, and rules do not count then. Approve runs it once.";
   if (prompt.opaque) return "Always-allow is not offered: the gate cannot read this command, so no rule could allow it. Approve runs it once.";
   if (Array.isArray(prompt.trigger_commands) && new Set(prompt.trigger_commands).size > 1) {
@@ -1313,11 +1417,33 @@ export function alwaysAllowUnavailableNote(prompt) {
 
 // commandBlockHTML shows a whole command. It is a finished .code-block, because
 // the timeline rebuilds any other <pre> from its bare text.
-function commandBlockHTML(command, esc) {
+function commandBlockHTML(command, esc, label = "command") {
   return `<div class="code-block">
-      <div class="code-block-head"><span class="code-lang">command</span><button type="button" class="code-copy" data-action="copy-code" title="Copy command as shown" aria-label="Copy command as shown">Copy</button></div>
-      <pre class="bash-approval-cmd" dir="ltr" tabindex="0" aria-label="Command"><code class="approval-text" dir="ltr">${visibleHTML(command, esc)}</code></pre>
+      <div class="code-block-head"><span class="code-lang">${label}</span><button type="button" class="code-copy" data-action="copy-code" title="Copy ${label} as shown" aria-label="Copy ${label} as shown">Copy</button></div>
+      <pre class="bash-approval-cmd" dir="ltr" tabindex="0" aria-label="${label[0].toUpperCase()}${label.slice(1)}"><code class="approval-text" dir="ltr">${visibleHTML(command, esc)}</code></pre>
     </div>`;
+}
+
+// fileChangeHTML shows what write_file or edit_file would do.
+function fileChangeHTML(prompt, esc) {
+  const texts = Array.isArray(prompt.file_texts) ? prompt.file_texts : [];
+  const labels = { content: prompt.file_append ? "text to add" : "new content", old: "old text", new: "new text" };
+  const what = prompt.tool === "edit_file" ? "Replaces the old text with the new text, in every place where it stands in the file." : prompt.file_append ? "Adds this text at the end of the file." : "Replaces the whole file with this content.";
+  const blocks = texts.map((t) => {
+    const label = labels[t.kind] || "text";
+    const text = String(t.text || "");
+    const count = `${t.lines === 1 ? "1 line" : `${Number(t.lines) || 0} lines`}, ${Number(t.chars) || 0} characters`;
+    let note = "";
+    if (Number(t.cut) > 0) {
+      note = `<div class="bash-approval-hidden-warn small" role="note">⚠ The ${label} is longer than this box: ${count}. The last ${Number(t.cut)} characters are NOT shown, and Approve covers them too.</div>`;
+    } else if (text === "") {
+      note = `<div class="bash-approval-length small muted">The ${label} is empty.</div>`;
+    } else if (Number(t.lines) > 10 || Number(t.chars) > 700) {
+      note = `<div class="bash-approval-length small muted">All of the ${label} is in the box: ${count}. Scroll to read all of it.</div>`;
+    }
+    return commandBlockHTML(text, esc, label) + note;
+  });
+  return `<div class="bash-approval-length small muted">${what}</div>${blocks.join("")}`;
 }
 
 export function renderBashApprovalCardHTML(prompt, opts = {}) {
@@ -1331,6 +1457,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const nowMs = opts.nowMs || Date.now();
 
   const tool = prompt.tool || "bash";
+  const isFile = isFilePrompt(prompt);
   const wakeLabel = formatWakeSourceBadge(prompt.wake_source);
   const expiryText = formatApprovalExpiry(prompt.expires_at, nowMs);
   const statusPill = active
@@ -1355,7 +1482,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   let actionsHTML = "";
   if (active) {
     if (!isOwner) {
-      actionsHTML = `<div class="bash-approval-readonly muted small">Only the Pod owner can approve or deny commands.</div>`;
+      actionsHTML = `<div class="bash-approval-readonly muted small">Only the Pod owner can approve or deny ${isFile ? "file writes" : "commands"}.</div>`;
     } else {
       const busy = Boolean(draft.submitting);
       const denyReason = draft.denyReason || "";
@@ -1380,7 +1507,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
                   <input type="text" id="ba-pat-${escAttr(prompt.id)}" class="bash-approval-pattern-input mono" dir="ltr" data-approval-pattern-input="${escAttr(prompt.id)}" value="${escAttr(allowPattern)}" maxlength="512" ${exactOnly ? "readonly" : ""} ${busy ? "disabled" : ""}>
                   <button type="button" class="btn ${draft.subsumeWarning ? "danger" : "ghost"} small" data-action="bash-approval-always-allow" data-approval-id="${escAttr(prompt.id)}" data-bot-id="${escAttr(botId)}" data-cmd-hash="${escAttr(prompt.command_sha256 || "")}" ${busy ? "disabled" : ""}>${draft.subsumeWarning ? "Confirm &amp; always allow" : "Approve &amp; always allow"}</button>
                 </div>
-                <div class="bash-approval-hint muted small">${exactOnly ? "The rule covers exactly this command and cannot be made broader" : "The rule covers this command"}, in any folder, not the rest of a longer script.</div>
+                <div class="bash-approval-hint muted small">${isFile ? `The rule lets ${esc(tool)} write this file from now on, whatever it writes.` : `${exactOnly ? "The rule covers exactly this command and cannot be made broader" : "The rule covers this command"}, in any folder, not the rest of a longer script.`}</div>
                 <div class="bash-approval-pattern-hidden small" data-approval-pattern-hidden ${hasHiddenChars(allowPattern) ? "" : "hidden"}>${hiddenPatternNoteHTML(allowPattern, esc)}</div>
                 ${draft.subsumeWarning ? `<div class="bash-approval-subsume-warn small">${esc(draft.subsumeWarning)}</div>` : ""}`
               : alwaysAllowDisabledNote
@@ -1395,25 +1522,30 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
 
   const command = String(prompt.command || "");
   const lines = command.split("\n").length;
-  const cardHides = [command, prompt.cwd, prompt.description, reasonText].some(hasHiddenChars);
+  const fileTexts = isFile && Array.isArray(prompt.file_texts) ? prompt.file_texts.map((t) => t.text) : [];
+  const cardHides = [command, prompt.cwd, prompt.description, reasonText, prompt.file_path, ...fileTexts].some(hasHiddenChars);
+  const bodyHTML = isFile
+    ? fileChangeHTML(prompt, esc)
+    : `${commandBlockHTML(command, esc)}
+    ${lines > 10 || command.length > 700 ? `<div class="bash-approval-length small muted">The whole command is in the box: ${lines === 1 ? "1 line" : `${lines} lines`}, ${command.length} characters. Scroll to read all of it.</div>` : ""}`;
 
   return `<div class="msg bash-approval-card ${active ? "active" : "resolved"}" data-approval-card="${escAttr(prompt.id)}">
     <div class="bash-approval-head">
       <div class="bash-approval-title">
         <span class="bash-approval-icon" aria-hidden="true">🛡</span>
-        <strong>Command Approval</strong>
+        <strong>${isFile ? "File Write Approval" : "Command Approval"}</strong>
         ${toolBadge}${bgBadge}${wakeBadge}
       </div>
       <div class="bash-approval-head-right">${expBadge}${statusPill}</div>
     </div>
     <div class="bash-approval-meta small muted">
-      <span>cwd: <code class="mono approval-text" dir="ltr">${visibleHTML(prompt.cwd || "/workspace", esc)}</code></span>
+      <span>${isFile ? "file" : "cwd"}: <code class="mono approval-text" dir="ltr">${visibleHTML(isFile ? prompt.file_path || "" : prompt.cwd || "/workspace", esc)}</code></span>
       ${prompt.description ? `<span>description: <bdi>${visibleHTML(prompt.description, esc)}</bdi></span>` : ""}
     </div>
     ${cardHides ? `<div class="bash-approval-hidden-warn small" role="note">${esc(HIDDEN_CHARS_WARNING)}</div>` : ""}
-    ${commandBlockHTML(command, esc)}
-    ${lines > 10 || command.length > 700 ? `<div class="bash-approval-length small muted">The whole command is in the box: ${lines === 1 ? "1 line" : `${lines} lines`}, ${command.length} characters. Scroll to read all of it.</div>` : ""}
-    ${reason ? `<div class="bash-approval-reason small muted">${reason}</div>` : ""}
+    ${isFile && reason ? `<div class="bash-approval-reason small muted">${reason}</div>` : ""}
+    ${bodyHTML}
+    ${!isFile && reason ? `<div class="bash-approval-reason small muted">${reason}</div>` : ""}
     ${actionsHTML}
   </div>`;
 }
@@ -1459,6 +1591,8 @@ export function renderBashApprovalRuleNoteHTML(rule, opts = {}) {
   }
   const noEffect = noEffectRuleNote(rule);
   if (noEffect) parts.push(`<div class="pod-ba-writer-rule">${esc(noEffect)}</div>`);
+  const file = fileRuleNote(rule);
+  if (file) parts.push(`<div class="pod-ba-writer-rule">${esc(file)}</div>`);
   const writer = writerRuleNote(rule);
   if (writer) parts.push(`<div class="pod-ba-writer-rule">${esc(writer)}</div>`);
   return parts.join("");
@@ -1556,7 +1690,7 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         </label>
       </div>
       <div class="hint pod-ba-mode-note" id="pod-ba-mode-note">${esc(meta.note)}</div>
-      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). So do commands that change the settings of later ones (<code>mise trust</code>, <code>pip config set</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. Rules with wildcards that match such commands are marked below, and so are <code>allow</code> rules that have no effect because their commands always ask (except for <code>sed</code>, <code>find</code> and <code>test</code>). Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch. It also holds the Pod's startup files: <code>/workspace/etc/bootstrap.sh</code> and the autostart services of <code>/workspace/etc/services.toml</code> run at Pod start only with the content the owner approved. A changed file is not run and waits for approval (<b>Startup files</b> in the Container tab). What those files call or load is not checked. Container isolation and the egress firewall above remain the real sandbox.</div>
+      <div class="hint small muted"><code>Rules</code> mode reads the command line as written as a guardrail against mistakes and known shapes, not a security boundary against a bot determined to evade it: it does not know what an arbitrary program does with its own options or files (such as <code>make</code>, <code>pip</code>, or a script on disk), so those run on human-started turns unless a rule names them; for checked programs (<code>git</code>, <code>tar</code>, <code>rsync</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>curl</code>, <code>wget</code>, <code>sed</code>, <code>find</code>, <code>kubectl</code>, <code>terraform</code>, <code>doctl</code>) it reads options against positive allow-lists and asks on any it does not know. <code>npm</code>, <code>pnpm</code> and <code>yarn</code> run with the usual subcommands and options, ask for any option behind <code>--</code>, and always ask for the rest. Programs that run the command behind them (<code>npx</code>, <code>uv run</code>, <code>env</code>, <code>xargs</code>, <code>sh -c</code>) always ask, and no rule can allow them. Other forms that start a program or change the system ask too, such as <code>fd -x</code>, <code>rg --pre</code>, <code>docker run</code> and <code>ip link set</code>; so does a variable outside of double quotes in such a program (<code>rg $PATTERN</code>; <code>rg -e "$PATTERN"</code> runs). Programs that can write files (<code>cp</code>, <code>mv</code>, <code>tar</code>, <code>wget</code>, <code>git clone</code>, <code>ffmpeg</code> and others) always ask, whatever their arguments are, and some others do in the form that writes (<code>apt install</code>, <code>tree -o</code>, <code>openssl … -out</code>). So do commands that change the settings of later ones (<code>mise trust</code>, <code>pip config set</code>). <code>curl</code>, <code>sort</code>, <code>uniq</code>, <code>shuf</code> and <code>iconv</code> ask when they write a file, or when a variable or wildcard could make them do so; for <code>curl</code>, double quotes behind a fixed start help, as in <code>"https://host/$NAME"</code>, and so does <code>--</code> in front of the address. For all of these only an <code>allow</code> rule for exactly that command, without wildcards, lets one run, and only when nothing else is in the call. The tools <code>write_file</code> and <code>edit_file</code> ask for the same files as a redirection (<code>&gt;</code>) to them would: ssh, git and package manager settings, git hooks, startup files and the like. Only an <code>allow</code> rule such as <code>write_file /workspace/app/package.json</code> lets one through; other tools that save files (images, screenshots, secrets) are not checked. Rules with wildcards that match such commands are marked below, and so are <code>allow</code> rules that have no effect because their commands always ask (except for <code>sed</code>, <code>find</code> and <code>test</code>). Note: <code>*</code> matches across <code>/</code> and spaces, so keep <code>ask</code> rules for nested/trailing slashes above any temp-dir <code>allow</code> rules (the starter preset guards <code>/tmp/*/*</code> and <code>/tmp/*/</code> before allowing single-segment <code>/tmp/?*</code>). <code>All commands</code> gates every <code>bash</code>, <code>monitor</code>, <code>pod_services</code> (start/reload/restart), and <code>shader_view</code> service launch. It also holds the Pod's startup files: <code>/workspace/etc/bootstrap.sh</code> and the autostart services of <code>/workspace/etc/services.toml</code> run at Pod start only with the content the owner approved. A changed file is not run and waits for approval (<b>Startup files</b> in the Container tab). What those files call or load is not checked. Container isolation and the egress firewall above remain the real sandbox.</div>
 
       <div class="pod-ba-rules-wrap" id="pod-ba-rules-wrap" ${norm.mode === "rules" ? "" : "hidden"}>
         <div class="pod-firewall-group-head">
@@ -1571,9 +1705,14 @@ export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
         <div class="small muted pod-fw-empty" id="pod-ba-rules-empty" ${norm.rules.length > 0 ? "hidden" : ""}>No rules configured. Human-started turns allow unmatched commands, except programs that can write files; non-human wakes ask on unmatched commands.</div>
 
         <div class="pod-ba-tester" id="pod-ba-tester">
-          <div class="pod-firewall-group-title">Test a Command</div>
+          <div class="pod-firewall-group-title">Test a Command or a File Write</div>
           <div class="pod-ba-test-row">
-            <textarea id="pod-ba-test-cmd" class="mono" rows="2" dir="ltr" spellcheck="false" autocapitalize="off" placeholder="e.g. echo ok && rm -rf /workspace/build" aria-label="Command to test against rules"></textarea>
+            <select id="pod-ba-test-tool" aria-label="What to test">
+              <option value="bash">Command</option>
+              <option value="write_file">write_file: path</option>
+              <option value="edit_file">edit_file: path</option>
+            </select>
+            <textarea id="pod-ba-test-cmd" class="mono" rows="2" dir="ltr" spellcheck="false" autocapitalize="off" placeholder="e.g. echo ok && rm -rf /workspace/build, or a path for a file tool" aria-label="Command or path to test against rules"></textarea>
             <select id="pod-ba-test-wake" aria-label="Simulated wake source">
               <option value="human">Human turn</option>
               <option value="nonhuman">Non-human wake (timer/webhook/bot)</option>
