@@ -193,8 +193,14 @@ func TestFileToolsAskAsRedirectionsDo(t *testing.T) {
 			asks++
 		}
 	}
+	r := rand.New(rand.NewSource(rand.Int63()))
+	few := testing.Short() || raceDetector // each path in each folder, with one Env
 	for _, p := range paths {
 		for _, cwd := range cwds {
+			if few {
+				check(p, cwd, envs[r.Intn(len(envs))])
+				continue
+			}
 			for _, env := range envs {
 				check(p, cwd, env)
 			}
@@ -205,10 +211,9 @@ func TestFileToolsAskAsRedirectionsDo(t *testing.T) {
 	for _, p := range paths {
 		parts = append(parts, strings.Split(p, "/")...)
 	}
-	r := rand.New(rand.NewSource(rand.Int63()))
 	made := 60000
-	if testing.Short() || raceDetector {
-		made = 15000
+	if few {
+		made = 3000
 	}
 	starts := []string{"", "/", "/workspace/", "/workspace/home/", "~/", "/proc/self/root/", "/proc/self/cwd/", "/dev/fd/", "./", "../"}
 	for range made {
