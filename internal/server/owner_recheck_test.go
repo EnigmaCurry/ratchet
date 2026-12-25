@@ -237,7 +237,8 @@ func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
 // would be removed: it stays, and its owner is told.
 func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
 	body := archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"})
-	for name, when := range map[string]string{"never": "", "before the failure": "extracting", "after the failure": "rolling back"} {
+	for name, when := range map[string]string{"never": "", "before the failure": "extracting", "after the failure": "rolling back",
+		"while the removal waits for the Pod": "waiting", "then it cannot be checked": "failing"} {
 		t.Run(name, func(t *testing.T) {
 			b := newBootAPI(t)
 			if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
@@ -266,6 +267,14 @@ func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
 					}
 				}
 			}
+			b.sb.removing = func() {
+				switch when {
+				case "waiting":
+					lose()
+				case "failing":
+					st.err = errors.New("disk I/O error")
+				}
+			}
 			_, owner, stop := b.hub.SubscribeClient("u-owner")
 			defer stop()
 			answer := string(b.do("editor", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", body, 500))
@@ -274,6 +283,13 @@ func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
 			}
 			pod, err := b.st.GetPod(t.Context(), "p1")
 			ev := importEnds(owner)
+			if when == "failing" {
+				// Nor whether the owner may read it.
+				if len(ev) != 1 || ev[0].Removed || err != nil || b.sb.removals != 0 || !strings.Contains(ev[0].Error, "could not be checked") {
+					t.Errorf("the Pod: %v, removed %d times, the owner's events %+v", err, b.sb.removals, ev)
+				}
+				return
+			}
 			if len(ev) != 1 || !strings.Contains(ev[0].Error, "private-name.txt") {
 				t.Fatalf("the owner's events %+v", ev)
 			}
@@ -283,8 +299,8 @@ func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || pod.Env["K"] != "v" {
-				t.Errorf("the Pod: %v, env %v", err, pod.Env)
+			if err != nil || pod.Env["K"] != "v" || b.sb.removals != 0 {
+				t.Errorf("the Pod: %v, env %v, removed %d times", err, pod.Env, b.sb.removals)
 			}
 			if ev[0].Removed || !strings.Contains(ev[0].Error, "The Pod was not removed") || !strings.Contains(ev[0].Error, "environment") {
 				t.Errorf("the owner's event %+v", ev[0])

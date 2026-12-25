@@ -140,5 +140,5 @@ func (s *Server) CachedTTSSummary(botID string) string {
 }
 
 func (s *Server) DeletePodAndResources(ctx context.Context, pod model.Pod) error {
-	return s.deletePodAndResources(ctx, pod)
+	return s.deletePodAndResources(ctx, pod, nil)
 }

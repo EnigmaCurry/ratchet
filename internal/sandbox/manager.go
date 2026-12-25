@@ -5585,6 +5585,17 @@ func markJobsKilledLocked(ps *podState) {
 // bounded like ResetPodVM's. It returns an error if the Pod was in use all that time, or if
 // a container or the volume of the Pod can still be there, as when the engine is down.
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
+	return m.removePodResources(ctx, pod, removeVolume, nil)
+}
+
+// DeletePodResources is RemovePodResources for a Pod that is being deleted, volume included.
+// When the wait for the Pod is over, it asks may; on an error of that it returns it and
+// removes nothing.
+func (m *SandboxManager) DeletePodResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error {
+	return m.removePodResources(ctx, pod, true, may)
+}
+
+func (m *SandboxManager) removePodResources(ctx context.Context, pod model.Pod, removeVolume bool, may func(context.Context) error) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
 	ps := m.getPodState(podKey(pod))
@@ -5598,6 +5609,11 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 		return err
 	}
 	defer ps.mu.Unlock()
+	if may != nil {
+		if err := may(ctx); err != nil {
+			return err
+		}
+	}
 	ps.pod = pod
 
 	if err := m.removeResourcesLocked(ctx, ps, pod, removeVolume); err != nil {

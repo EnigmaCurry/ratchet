@@ -2003,7 +2003,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
+	if err := s.deletePodAndResources(r.Context(), pod, nil); err != nil {
 		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
@@ -2283,10 +2283,19 @@ type podRemovalUndoer interface {
 	UndoPodRemoval(pod model.Pod)
 }
 
+// podDeleter is the slice of SandboxManager that asks, once nobody uses the Pod any more,
+// whether its resources may still be removed.
+type podDeleter interface {
+	DeletePodResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error
+}
+
+var _ podDeleter = (*sandbox.SandboxManager)(nil)
+
 // deletePodAndResources ends a Pod's bots, locks its Vault slot, closes active
 // tunnels and speech relays, removes sandbox resources, deletes the Pod row,
-// and clears cached per-Pod state and disk directories.
-func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error {
+// and clears cached per-Pod state and disk directories. If may is not nil, it is asked
+// after the waits, before anything is removed; its error keeps the Pod.
+func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod, may func(context.Context) error) error {
 	// The bots and their tasks are held until the Pod is gone, so none works on
 	// in a Pod without resources; if the delete fails, their queue wakes them.
 	held := map[string]func(){}
@@ -2311,7 +2320,15 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 				undoer.UndoPodRemoval(pod)
 			}
 		}()
-		if err := s.deps.Sandbox.RemovePodResources(ctx, pod, true); err != nil {
+		remove := func() error { return s.deps.Sandbox.RemovePodResources(ctx, pod, true) }
+		if d, ok := s.deps.Sandbox.(podDeleter); ok && may != nil {
+			remove = func() error { return d.DeletePodResources(ctx, pod, may) }
+		} else if may != nil {
+			if err := may(ctx); err != nil {
+				return err
+			}
+		}
+		if err := remove(); err != nil {
 			return err // without the Pod, nothing would remove them
 		}
 	}
@@ -4646,19 +4663,26 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if errors.As(err, &lost) {
 		leave = lost
 	}
-	if rollbackOnErr && leave == nil && !errors.Is(err, model.ErrPodDeleted) {
-		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		leave = archive.stillOwner(cctx)
-		cancel()
-		if leave != nil { // since the check above, perhaps
-			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
-		}
+	may := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		leave = archive.stillOwner(ctx)
+		return leave
+	}
+	if errors.Is(err, model.ErrPodDeleted) {
+		may = nil // it is nobody's any more
 	}
 	removed := false
 	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && leave == nil && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
-		removed = s.deletePodAndResources(dctx, pod) == nil
+		// Asked before the bots end, and again after the wait for the Pod.
+		if may == nil || may(dctx) == nil {
+			removed = s.deletePodAndResources(dctx, pod, may) == nil
+		}
 		cancel()
+		if leave != nil { // since the check above, perhaps
+			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
+		}
 		if removed {
 			archive.stored, archive.bots = nil, nil
 			// Who else may read the texts cannot be told any more, but whose Pod it

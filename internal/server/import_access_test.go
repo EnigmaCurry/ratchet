@@ -249,7 +249,7 @@ func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
 				st.err = errors.New("disk I/O error")
 				checks := 0
 				st.check = func(string, string) {
-					if checks++; checks == 3 { // the owner, who began it, and the one before the removal
+					if checks++; checks == 3 { // the owner, who began it, and the first one before the removal
 						st.err = nil
 					}
 				}

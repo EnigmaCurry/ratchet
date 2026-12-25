@@ -1152,8 +1152,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   packages. The Pod is read again just before that container is made, so a
   setting its owner saves meanwhile counts. An import that fails later leaves the
   settings in place, and its error names those it stored (not with
-  `rollback_on_error`, which deletes the Pod, unless who began the import does not own
-  it any more, or that cannot be checked: then it stays, and its owner is told so and what was stored). When the image with the packages
+  `rollback_on_error`, which deletes the Pod). If who began the import does not own the Pod
+  any more, or that cannot be checked, `rollback_on_error` keeps it too, and its owner is
+  told so. That is checked before the Pod's bots are ended, and again when nobody uses the
+  Pod any more, before anything of it is removed. When the image with the packages
   cannot be built, the files are restored but no restored script or service runs:
   the next start builds the image again and runs them. The answer says so in
   `warnings`, with the build error. The resource limits (CPU, memory) are applied

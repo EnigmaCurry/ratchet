@@ -220,3 +220,48 @@ func TestPodDeletedLaterInAnImport(t *testing.T) {
 		}
 	}
 }
+
+// DeletePodResources asks whether it may when the wait for the Pod is over, not before. If
+// not, nothing is removed, and the Pod runs on once the removal is undone.
+func TestDeleteAsksAfterTheWait(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("asked")
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	resources := func() [3]int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return [3]int{len(f.containers), len(f.volumes), len(f.networks)}
+	}
+	before := resources()
+	refused := errors.New("not any more")
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	asked := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- m.DeletePodResources(ctx, pod, func(context.Context) error { close(asked); return refused })
+	}()
+	waitFor(t, 5*time.Second, "the delete to wait for the Pod", ps.tearingDown)
+	select {
+	case <-asked:
+		t.Error("asked before the wait was over")
+	case <-time.After(50 * time.Millisecond):
+	}
+	ps.mu.Unlock()
+	if err := <-done; !errors.Is(err, refused) {
+		t.Errorf("%v, want %v", err, refused)
+	}
+	if after := resources(); after != before {
+		t.Errorf("containers, volumes, networks %v, want %v", after, before)
+	}
+	m.UndoPodRemoval(pod)
+	if err := m.WriteFile(ctx, pod, "/workspace/f", "x"); err != nil {
+		t.Errorf("write afterwards: %v", err)
+	}
+	if err := m.DeletePodResources(ctx, pod, func(context.Context) error { return nil }); err != nil || resources() != [3]int{} {
+		t.Errorf("a delete that may: %v, left %v", err, resources())
+	}
+}
