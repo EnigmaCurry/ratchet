@@ -1432,7 +1432,7 @@ func (m *previewCDPManager) onIdleTimeout(sess *podCDPSession, seq uint64) {
 		cancelFn()
 	}
 	if m.sandbox != nil && pod.ID != "" && m.peekSession(pod.ID) == nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), stopPodCDPTimeout)
 		defer cancel()
 		_ = m.sandbox.StopPodCDP(stopCtx, pod)
 	}
@@ -2698,6 +2698,9 @@ func (s *Server) ClosePodCDPSessions(podID string) {
 	}
 }
 
+// stopPodCDPTimeout is how long the end of a preview session waits for that of its browser.
+var stopPodCDPTimeout = 10 * time.Second
+
 func (m *previewCDPManager) closePod(podID, statusReason string) {
 	if m == nil {
 		return
@@ -2752,14 +2755,23 @@ func (m *previewCDPManager) closePod(podID, statusReason string) {
 	// 2. Kill the Pod's headless Chromium BEFORE waiting on any browser TCP
 	// sockets, serialized by podLifecycleLock so a concurrent reconnect cannot race.
 	if m.sandbox != nil && pod.ID != "" {
-		gate := m.podLifecycleLock(podID)
-		gate.Lock()
-		if m.peekSession(podID) == nil {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = m.sandbox.StopPodCDP(stopCtx, pod)
-			cancel()
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			gate := m.podLifecycleLock(podID)
+			gate.Lock()
+			defer gate.Unlock()
+			if m.peekSession(podID) == nil {
+				stopCtx, cancel := context.WithTimeout(context.Background(), stopPodCDPTimeout)
+				defer cancel()
+				_ = m.sandbox.StopPodCDP(stopCtx, pod)
+			}
+		}()
+		// Whoever starts it can hang. A lock goes on to reset the Pod, which ends both.
+		select {
+		case <-stopped:
+		case <-time.After(stopPodCDPTimeout):
 		}
-		gate.Unlock()
 	}
 
 	// 3. Close all viewer sockets concurrently with a bounded 1s write deadline

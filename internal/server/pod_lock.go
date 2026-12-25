@@ -32,7 +32,6 @@ func (s *Server) finishPodLock(podID string) error {
 	}
 	s.ClosePodSSHSessions(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
-	s.ClosePodCDPSessions(pod.ID)
 	bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID)
 	failed = append(failed, err)
 	tasks, err := s.deps.Store.ListTasksByPod(ctx, pod.ID)
@@ -46,6 +45,7 @@ func (s *Server) finishPodLock(podID string) error {
 	if a, ok := s.deps.Actor.(bashApprovalActor); ok {
 		a.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")
 	}
+	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		failed = append(failed, ownFailure(s.deps.Sandbox.ResetPodVM(ctx, pod)))
 	}
