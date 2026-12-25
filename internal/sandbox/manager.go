@@ -4583,6 +4583,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		MemoryLimitBytes: memLimitBytes,
 		MemoryLimitMB:    caps.memoryMB,
 		Processes:        procs,
+		TmuxActive:       hasTmuxProcess(procs),
 		SampledAt:        ps.lastSampledAt,
 	}
 	m.setQuotaCaps(ctx, pod, &st)

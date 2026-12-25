@@ -8,7 +8,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// PodStatusTimeout bounds how long PodStatusSoon waits for the sandbox.
+// PodStatusTimeout bounds how long PodStatusSoon and PodTopSoon wait for the sandbox.
 var PodStatusTimeout = 2 * time.Second
 
 // podStatusCall is a question to the sandbox that several can wait for.
@@ -24,9 +24,10 @@ type podStatusCall struct {
 type podStatusKey struct {
 	sandbox model.SandboxManager
 	podID   string
+	top     bool // asks for the processes too
 }
 
-// podStatusCalls are the questions that wait for an answer, at most one of each Pod: the
+// podStatusCalls are the questions that wait for an answer, at most one of a kind of each Pod: the
 // sandbox can hang whatever its ctx says. Those who ask meanwhile share the next one, as
 // the answer to one asked before they saved something could be about what was before.
 var podStatusCalls = struct {
@@ -36,7 +37,16 @@ var podStatusCalls = struct {
 
 // PodStatusSoon asks sandbox for the state of pod. ok is false without an answer in time.
 func PodStatusSoon(ctx context.Context, sandbox model.SandboxManager, pod model.Pod) (st model.PodVMStatus, ok bool, err error) {
-	key, timeout := podStatusKey{sandbox, pod.ID}, PodStatusTimeout
+	return askPodStatus(ctx, podStatusKey{sandbox, pod.ID, false}, pod)
+}
+
+// PodTopSoon is PodStatusSoon with fresh figures and the processes.
+func PodTopSoon(ctx context.Context, sandbox model.SandboxManager, pod model.Pod) (st model.PodVMStatus, ok bool, err error) {
+	return askPodStatus(ctx, podStatusKey{sandbox, pod.ID, true}, pod)
+}
+
+func askPodStatus(ctx context.Context, key podStatusKey, pod model.Pod) (st model.PodVMStatus, ok bool, err error) {
+	timeout := PodStatusTimeout
 	podStatusCalls.Lock()
 	call, running := podStatusCalls.next[key]
 	if call == nil {
@@ -67,7 +77,11 @@ func PodStatusSoon(ctx context.Context, sandbox model.SandboxManager, pod model.
 func answerPodStatus(key podStatusKey, call *podStatusCall) {
 	for call != nil {
 		ctx, cancel := context.WithTimeout(call.ctx, call.timeout)
-		call.st, call.err = key.sandbox.PodStatus(ctx, call.pod)
+		if !key.top {
+			call.st, call.err = key.sandbox.PodStatus(ctx, call.pod)
+		} else if call.st, call.err = key.sandbox.PodTop(ctx, call.pod); call.err == nil {
+			call.err = ctx.Err() // it leaves out the processes that it had no time for
+		}
 		cancel()
 		close(call.done)
 		podStatusCalls.Lock()

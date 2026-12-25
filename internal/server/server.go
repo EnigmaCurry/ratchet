@@ -1130,6 +1130,17 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 	return st, st.State != model.PodStateUnknown
 }
 
+// podTopSoon is podVMStatusSoon with the processes. err is one other than that there was no
+// answer in time.
+func (s *Server) podTopSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool, err error) {
+	st, answered, err = actor.PodTopSoon(ctx, s.deps.Sandbox, pod)
+	if answered && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		return st, true, err
+	}
+	st = s.podVMStatusFrom(pod, model.PodVMStatus{}, context.DeadlineExceeded)
+	return st, st.State != model.PodStateUnknown, nil
+}
+
 // podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
 func (s *Server) podVMStatusesSoon(ctx context.Context, pods []model.Pod) []model.PodVMStatus {
 	out := make([]model.PodVMStatus, len(pods))
@@ -2420,7 +2431,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
 		return
 	}
-	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
+	st, _, err := s.podTopSoon(r.Context(), pod)
 	if err != nil {
 		s.writeOperationError(w, r, "sandbox", err)
 		return
@@ -2545,12 +2556,12 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
-	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
+	st, answered, err := s.podTopSoon(r.Context(), pod)
 	if err != nil {
 		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
-	if s.deps.Hub != nil {
+	if s.deps.Hub != nil && answered {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
 	}
 	writeJSON(w, http.StatusOK, st)

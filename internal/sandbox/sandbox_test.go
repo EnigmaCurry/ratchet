@@ -3445,6 +3445,9 @@ func TestPodTop(t *testing.T) {
 	if len(st.Processes) < 1 || st.Processes[0].PID != 100 {
 		t.Fatalf("processes = %+v", st.Processes)
 	}
+	if !st.TmuxActive {
+		t.Error("it does not tell of the terminal that runs, as PodStatus does")
+	}
 	if st.MemoryBytes == 0 || st.MemoryLimitBytes == 0 || st.SampledAt == nil {
 		t.Fatalf("stats missing: %+v", st)
 	}
