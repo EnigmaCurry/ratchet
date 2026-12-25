@@ -472,7 +472,7 @@ func TestBotDisableAutoTasksToggleVM(t *testing.T) {
 	code := strings.Join([]string{
 		slice("function collectBot(form)", "// Streams a raw"),
 		slice("function collectBotBody(form)", "// Called before the modal's contents"),
-		slice("function handleBotUpdated(ev)", "function handleBotDeleted(ev)"),
+		slice("// takeTaskRecord puts what the server sent", "function handleBotDeleted(ev)"),
 	}, "\n")
 
 	script := `
