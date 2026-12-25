@@ -22543,6 +22543,10 @@ async function loadPodWebhooksPane(podId, root) {
     return;
   }
   if (nth !== pane._asked) return; // a newer list is under way
+  renderWebhooksPane(podId, pane, whs);
+}
+
+function renderWebhooksPane(podId, pane, whs) {
   if (!pane.querySelector("[data-webhook-list]")) {
     pane.innerHTML = `
       <form data-form="webhook" data-pod-id="${escAttr(podId)}" style="margin-bottom:16px">
@@ -22563,7 +22567,10 @@ async function loadPodWebhooksPane(podId, root) {
   pane._webhooks = whs;
   const mayEdit = isPodEditorOrOwner(state.pods.find((x) => x.id === podId));
   const create = pane.querySelector('form[data-form="webhook"]');
-  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) closeWebhookEdit(pane);
+  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) {
+    closeWebhookEdit(pane);
+    toast("The form was closed: you can no longer change the webhooks of this Pod", "warn");
+  }
   create.hidden = !mayEdit || Boolean(pane.querySelector('form[data-form="webhook-edit"]'));
   const html =
     (mayEdit ? "" : `<div class="muted small">Only an owner or an editor of this Pod can change its webhooks.</div>`) +
@@ -22670,6 +22677,7 @@ async function saveWebhook(form) {
     if (form.isConnected) closeWebhookEdit(pane);
   } catch (e) {
     say(`Not saved: ${e.message}`, true);
+    refusedWebhookChange(e);
   } finally {
     form._saving = btn.disabled = false;
   }
@@ -22678,7 +22686,31 @@ async function saveWebhook(form) {
 
 function handleWebhooksChanged(ev) {
   const pane = $('#modal-root [data-pane="webhooks"]');
-  if (pane && ev.pod_id && pane.dataset.podId === ev.pod_id) void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
+  if (!pane || !ev.pod_id || pane.dataset.podId !== ev.pod_id) return;
+  void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
+  void readPodRole(ev.pod_id);
+}
+
+// refusedWebhookChange looks whether a change was refused because the role is another one now.
+function refusedWebhookChange(e) {
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if (e.status === 403 && pane) void readPodRole(pane.dataset.podId);
+}
+
+// readPodRole asks for the user's role in a Pod, of whose change no event tells, and shows the
+// Webhooks tab for it. A Pod that is not found is one that they have no role in any more.
+async function readPodRole(podId) {
+  let role = "none";
+  try {
+    role = (await api(`/api/pods/${encodeURIComponent(podId)}`)).member_role;
+  } catch (e) {
+    if (e.status !== 404) return;
+  }
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod || !role || pod.member_role === role) return;
+  pod.member_role = role;
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if (pane && pane.dataset.podId === podId && pane._webhooks) renderWebhooksPane(podId, pane, pane._webhooks);
 }
 
 function renderSkillChecks(skills) {
@@ -27113,6 +27145,7 @@ async function deleteWebhook(id) {
     closeModal();
   } catch (e) {
     toast(e.message, "error");
+    refusedWebhookChange(e);
   }
 }
 async function deleteSchedule(id, botId) {
@@ -28251,6 +28284,7 @@ async function createWebhook(form) {
     loadPodWebhooksPane(podId, $("#modal-root"));
   } catch (e) {
     toast(e.message, "error");
+    refusedWebhookChange(e);
   }
 }
 

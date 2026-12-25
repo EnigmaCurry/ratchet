@@ -14,7 +14,7 @@ async function create(fields, refusal) {
   const p = {
     sent: [], toasts: [], cleared: false,
     FormData: class { get(name) { return fields[name] ?? null; } },
-    $: () => ({}), loadPodWebhooksPane() {}, webhookURL: (slug) => slug,
+    $: () => ({}), loadPodWebhooksPane() {}, refusedWebhookChange() {}, webhookURL: (slug) => slug,
     toast: (msg, kind) => p.toasts.push([msg, kind]),
     api: async (url, opts) => { p.sent.push([url, opts.body.secret_value]); if (refusal) throw new Error(refusal); return { slug: "s" }; },
   };
@@ -75,9 +75,13 @@ function editor() {
   };
   const p = {
     ...settingsForm, Event, pane, list, create, slot, sent: [], toasts: [], server: [{ id: "w1", slug: "one", secret_mode: "bearer", prompt_template: "old", enabled: true, target_bot_id: "b" }, { id: "w2", slug: "two", secret_mode: "x", prompt_template: "", enabled: false, target_bot_id: "b" }],
-    $: (sel) => (sel === "#modal-root" ? { querySelector: () => pane } : pane), state: { pods: [] }, mayEdit: true, isPodEditorOrOwner: () => p.mayEdit, esc: String, escAttr: String, botNameById: String, webhookURL: String, field() {}, botOptions() {}, toast: (m, kind) => p.toasts.push([m, kind]),
+    $: (sel) => (sel === "#modal-root" ? { querySelector: () => pane } : pane), state: { pods: [] }, mayEdit: true, isPodEditorOrOwner: (pod) => p.mayEdit && !(pod && ["viewer", "none"].includes(pod.member_role)), role: "editor", esc: String, escAttr: String, botNameById: String, webhookURL: String, field() {}, botOptions() {}, toast: (m, kind) => p.toasts.push([m, kind]),
     document: { activeElement: null, createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
     api: async (url, opts) => {
+      if (url === "/api/pods/p") {
+        if (p.role instanceof Error) throw p.role;
+        return { member_role: p.role };
+      }
       if (!opts) return structuredClone(p.server);
       p.sent.push([url, JSON.parse(JSON.stringify(opts.body))]);
       if (p.during) await p.during();
@@ -178,6 +182,41 @@ test("who may not change the webhooks of a Pod sees no controls for it", async (
   assert.match(p.list.innerHTML, /Only an owner or an editor/);
   assert.equal(p.create.hidden, true);
   assert.equal(p.slot.form, null);
+});
+
+test("the form closes for who is no editor any more, after a refusal or a change of another", async () => {
+  const gone = Object.assign(new Error("not found"), { status: 404 });
+  for (const role of ["viewer", gone]) {
+    for (const by of ["refusal", "event"]) {
+      const p = editor();
+      p.state.pods = [{ id: "p", member_role: "editor" }];
+      await p.load();
+      p.edit("w1");
+      p.role = role;
+      if (by === "event") {
+        p.event({ pod_id: "p" });
+      } else {
+        p.fail = Object.assign(new Error("only an owner or an editor"), { status: 403 });
+        p.slot.form.get("slug").value = "mine";
+        await p.save();
+      }
+      await settled();
+      assert.equal(p.slot.form, null, by);
+      assert.equal(p.create.hidden, true);
+      assert.doesNotMatch(p.list.innerHTML, /edit-webhook|delete-webhook/);
+      assert.match(p.toasts.at(-1)[0], /form was closed: you can no longer change/);
+    }
+  }
+  const p = editor(); // who is still one keeps it, also if the role cannot be read
+  p.state.pods = [{ id: "p", member_role: "editor" }];
+  await p.load();
+  p.edit("w1");
+  for (const role of ["editor", Object.assign(new Error("x"), { status: 500 })]) {
+    p.role = role;
+    p.event({ pod_id: "p" });
+    await settled();
+    assert.ok(p.slot.form);
+  }
 });
 
 test("a mode that there is not is shown as such", () => {
