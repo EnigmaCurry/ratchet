@@ -13,6 +13,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 )
 
 // settingsOf is a record as the API has it, by field.
@@ -147,6 +148,11 @@ func TestSettingsEventsAreWhole(t *testing.T) {
 // TestImageSettingsKeepWhatIsLeftOut: as for a bot; only the model of another server goes.
 func TestImageSettingsKeepWhatIsLeftOut(t *testing.T) {
 	f := newSandboxImageFixture(t)
+	sealer, err := secrets.NewFromKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.st.SetSealer(sealer)
 	put := func(body map[string]any) model.AccountImageSettingsResponse {
 		t.Helper()
 		rec := f.do(f.alice.ID, http.MethodPut, "/api/account/image-settings", body)
