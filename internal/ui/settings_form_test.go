@@ -24,7 +24,7 @@ func TestSettingsFormNodeTests(t *testing.T) {
 }
 
 // TestPageKnowsWhichFieldsCanBeLeftOut: the page takes every field of a bot or a Pod that it
-// is sent. One with omitempty is not sent when it is empty: web/settings-form.js must say
+// is sent. One with omitempty or omitzero is not sent when it is empty: web/settings-form.js must say
 // what that means, or the page would keep the old value (#246).
 func TestPageKnowsWhichFieldsCanBeLeftOut(t *testing.T) {
 	src, err := os.ReadFile("../../web/settings-form.js")
@@ -51,7 +51,7 @@ func TestPageKnowsWhichFieldsCanBeLeftOut(t *testing.T) {
 			if strings.HasPrefix(name, "task_") || name == "parent_bot_id" || name == "holds_parent_context" {
 				continue
 			}
-			if strings.Contains(opts, "omitempty") && !named[name] {
+			if regexp.MustCompile(`\bomit(empty|zero)\b`).MatchString(opts) && !named[name] {
 				t.Errorf("%s of %T can be left out: name it in %s as live, kept or emptied", name, record, list)
 			}
 		}
