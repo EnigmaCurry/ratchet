@@ -68,7 +68,7 @@ func (m *memSandbox) ReadFileBytes(_ context.Context, pod model.Pod, path string
 	defer m.mu.Unlock()
 	v, ok := m.files[pod.ID+":"+path]
 	if !ok {
-		return nil, fmt.Errorf("file not found: %s", path)
+		return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
 	}
 	data := []byte(v)
 	if maxBytes > 0 && len(data) > maxBytes {

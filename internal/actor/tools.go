@@ -929,11 +929,10 @@ func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot,
 	case w.FileAppend:
 		existing, rerr := e.deps.Sandbox.ReadFileBytes(ctx, pod, path, 16*1024*1024)
 		if rerr != nil {
-			le := strings.ToLower(rerr.Error())
-			// Fail only on a locked pod or a path-validation / permission error;
-			// treat file-not-found as an empty file so append=true creates it.
-			if errors.Is(rerr, model.ErrPodLocked) || strings.Contains(le, "outside") || strings.Contains(le, "locked") {
-				return "", rerr
+			// Only a missing file counts as an empty one: after any other error the write
+			// would replace what could not be read.
+			if !errors.Is(rerr, model.ErrWorkspaceNotFound) {
+				return "", fmt.Errorf("nothing was appended, as the file could not be read: %w", rerr)
 			}
 			existing = nil
 		}

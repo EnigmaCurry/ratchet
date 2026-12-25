@@ -2130,7 +2130,7 @@ func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 	if v, ok := f.writtenFiles[path]; ok {
 		return []byte(v), nil
 	}
-	return nil, fmt.Errorf("sandbox: read %s: no such file", path)
+	return nil, fmt.Errorf("sandbox: read %s: %w", path, model.ErrWorkspaceNotFound)
 }
 
 // InspectSecretTarget implements model.SecretWorkspaceAccessor over writtenFiles.

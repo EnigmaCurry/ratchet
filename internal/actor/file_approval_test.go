@@ -449,3 +449,38 @@ func TestFileApprovalLockAfterApproval(t *testing.T) {
 		t.Error("written after a lock")
 	}
 }
+
+type unreadableSandbox struct {
+	*fakeSandbox
+	err error
+}
+
+func (u unreadableSandbox) ReadFileBytes(context.Context, model.Pod, string, int) ([]byte, error) {
+	return nil, u.err
+}
+
+// TestAppendUnreadable: only a missing file is an empty one. Otherwise an append would
+// replace what it could not read.
+func TestAppendUnreadable(t *testing.T) {
+	for _, path := range []string{sshConfig, "/workspace/a.txt"} {
+		for _, msg := range []string{"sandbox: read timed out", "sandbox: file /workspace/a.txt exceeds 16777216 bytes", "the engine does not answer"} {
+			g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+			g.put(path, "KEEP ME\n")
+			g.engine.deps.Sandbox = unreadableSandbox{g.sandbox, errors.New(msg)}
+			if path == sshConfig {
+				g.say(t, model.BotStateWaitingInput, writeCall(path, "more\n", true))
+				g.resolve(t, model.BashApprovalActionRequest{Decision: "approve"})
+			} else {
+				g.say(t, model.BotStateSleeping, writeCall(path, "more\n", true))
+			}
+			if s, _ := g.file(path); s != "KEEP ME\n" || !strings.Contains(g.told(t), "nothing was appended, as the file could not be read: "+msg) {
+				t.Errorf("%s, %s: %q\n%s", path, msg, s, g.told(t))
+			}
+		}
+	}
+	g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+	g.say(t, model.BotStateSleeping, writeCall("/workspace/new.txt", "first\n", true), writeCall("/workspace/new.txt", "second\n", true))
+	if s, _ := g.file("/workspace/new.txt"); s != "first\nsecond\n" {
+		t.Errorf("appended to a new file: %q", s)
+	}
+}
