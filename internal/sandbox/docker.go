@@ -119,8 +119,9 @@ type ContainerInspect struct {
 	Name  string `json:"Name"`
 	Image string `json:"Image"` // the image ID the container was created from
 	State struct {
-		Running bool   `json:"Running"`
-		Status  string `json:"Status"`
+		Running   bool   `json:"Running"`
+		Status    string `json:"Status"`
+		StartedAt string `json:"StartedAt"` // of this run
 	} `json:"State"`
 	Config struct {
 		Image    string            `json:"Image"`

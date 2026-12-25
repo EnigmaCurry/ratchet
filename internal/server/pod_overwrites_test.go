@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,6 +368,17 @@ type firewallHook struct {
 	again     error  // of PodFirewallTakenBack
 	rules     string // the mode that the container has, if managed
 	st        model.Store
+	loaded    func()       // called by a managed one between the engine's work and its answer
+	limits    func() error // called before a change of the limits is saved, and can refuse it
+}
+
+func (f *firewallHook) ChangePodLimits(ctx context.Context, pod model.Pod, save func(context.Context) (model.Pod, error)) (model.Pod, error) {
+	if f.limits != nil {
+		if err := f.limits(); err != nil {
+			return model.Pod{}, err
+		}
+	}
+	return f.bootFakeSandbox.ChangePodLimits(ctx, pod, save)
 }
 
 func (f *firewallHook) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) (bool, error) {
@@ -608,8 +620,11 @@ func (f *firewallHook) managed(b *bootAPI, engine func(mode string) error) {
 		}
 		if err == nil || err == errLost {
 			f.mu.Lock()
-			defer f.mu.Unlock()
 			f.rules = pod.EgressPolicy.Mode
+			f.mu.Unlock()
+		}
+		if f.loaded != nil {
+			f.loaded()
 		}
 		return err
 	}
@@ -684,6 +699,7 @@ func TestResentFirewallIsApplied(t *testing.T) {
 
 // TestAcceptedFirewallHolds: requests by both routes overlap at random, with policies that are
 // often the stored one, and end in any order, applied or not, or applied but told otherwise.
+// Some change a limit too, which can be refused before anything of theirs is saved.
 // The Pod ends with the policy of the last one, in the order of the store, that was answered
 // 200, and with the one from before them if none was. One whose policy was stored already
 // counts from when it came. Whenever none is left, the container has the stored policy.
@@ -693,48 +709,134 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 	b.serveWith(b.fst, sb)
 	type call struct {
 		mode   string
+		limits chan error // not nil: it waits for these
 		engine chan error
+		answer chan bool // not nil: the engine has done its part
 		code   chan int
 	}
 	arrived := make(chan chan error)
 	modes := []string{"standard", "strict", "offline"}
 	paths := []string{"/api/pods/p1/firewall", "/api/pods/p1"}
 	seen := map[int]int{} // answers
-	for seed := range int64(200) {
+	asking := make(chan chan error)
+	sb.limits = func() error {
+		answer := make(chan error)
+		asking <- answer
+		return <-answer
+	}
+	loaded := make(chan chan bool)
+	sb.loaded = func() {
+		answer := make(chan bool)
+		loaded <- answer
+		<-answer
+	}
+	memory := 1000
+	for seed := range int64(2000) {
 		rnd := rand.New(rand.NewSource(seed))
-		want := modes[rnd.Intn(3)]
+		modes, results := modes, []error{nil, nil, errors.New("no engine"), errLost}
+		limits, requests := []error{nil, model.ErrUserQuotaExceeded}, 6
+		short := seed%2 > 0 // nothing works, and pages send what two others have stored
+		if short {
+			modes, results, limits, requests = modes[:2], results[2:], limits[1:], 3+rnd.Intn(2)
+		}
+		want := modes[rnd.Intn(len(modes))]
 		sb.hook = func(context.Context, model.Pod) error { return nil }
 		b.do("owner", "PUT", paths[0], fmt.Sprintf(firewallPaths[paths[0]], want), 200)
+		sb.rules = want
 		sb.managed(b, func(string) error {
 			answer := make(chan error)
 			arrived <- answer
 			return <-answer
 		})
-		var stored, open []*call // stored in this order
+		var stored, open []*call // in this order; a resent one from when it came
 		var trace []string
 		last := map[*call]int{}
-		finish := func() {
-			i := rnd.Intn(len(open))
-			c := open[i]
-			open = slices.Delete(open, i, i+1)
-			c.engine <- []error{nil, nil, errors.New("no engine"), errLost}[rnd.Intn(4)]
-			last[c] = <-c.code
-			seen[last[c]]++
-			trace = append(trace, fmt.Sprintf("%d of store %d %s", last[c], slices.Index(stored, c), c.mode))
+		begun := 0
+		limiting := false // at most one: another waits for it
+		rest := func() {
 			if mode := b.stored("p1").EgressPolicy.Mode; len(open) == 0 && sb.rules != mode {
 				t.Errorf("seed %d %v: stored %s, the container has %s", seed, trace, mode, sb.rules)
 			}
 		}
+		// next waits for c to come to the sandbox, or to its end.
+		next := func(c *call, resent bool, refused int) {
+			select {
+			case c.limits = <-asking:
+				limiting = true
+				open = append(open, c)
+				trace = append(trace, fmt.Sprintf("%s waits for its limits", c.mode))
+			case c.engine = <-arrived:
+				if !resent {
+					stored = append(stored, c)
+				}
+				open = append(open, c)
+				trace = append(trace, fmt.Sprintf("store %d %s", slices.Index(stored, c), c.mode))
+			case code := <-c.code:
+				seen[-code]++
+				last[c] = code
+				trace = append(trace, fmt.Sprintf("%d at once, store %d %s", code, slices.Index(stored, c), c.mode))
+				if code != refused && (code != 200 || !resent) {
+					t.Errorf("seed %d %v: %s answered %d at once", seed, trace, c.mode, code)
+				}
+				rest()
+			}
+		}
+		finish := func() {
+			i := rnd.Intn(len(open))
+			c := open[i]
+			open = slices.Delete(open, i, i+1)
+			if c.limits != nil {
+				answer, refused := limits[rnd.Intn(len(limits))], 0
+				if answer != nil {
+					refused = 429
+				}
+				c.limits <- answer
+				c.limits, limiting = nil, false
+				next(c, slices.Contains(stored, c), refused)
+				return
+			}
+			if c.answer == nil {
+				result := results[rnd.Intn(len(results))]
+				c.engine <- result
+				select {
+				case c.answer = <-loaded:
+					open = append(open, c)
+					trace = append(trace, fmt.Sprintf("engine for store %d: %v", slices.Index(stored, c), result))
+					return
+				case last[c] = <-c.code: // the policy was changed before
+				}
+			} else {
+				close(c.answer)
+				last[c] = <-c.code
+			}
+			seen[last[c]]++
+			trace = append(trace, fmt.Sprintf("%d of store %d %s", last[c], slices.Index(stored, c), c.mode))
+			rest()
+		}
 		var begin func(others int)
 		begin = func(others int) {
-			c := &call{mode: modes[rnd.Intn(3)], code: make(chan int, 1)}
+			c := &call{mode: modes[rnd.Intn(len(modes))], code: make(chan int, 1)}
 			path := paths[rnd.Intn(2)]
+			if now := b.stored("p1").EgressPolicy.Mode; short {
+				path = paths[min(begun/2, 1)]
+				c.mode = map[bool]string{true: now, false: modes[(slices.Index(modes, now)+1)%2]}[begun >= 2]
+			}
+			begun++
+			sent := fmt.Sprintf(firewallPaths[path], c.mode)
+			limited := path == paths[1] && !limiting && rnd.Intn(4) > 0
+			if limited {
+				limiting = true
+				memory++
+				sent = fmt.Sprintf(`{"memory_limit_mb":%d,"egress_policy":{"mode":"%s"}}`, memory, c.mode)
+			}
 			read, save := make(chan bool), make(chan bool)
-			body := &bodyAfter{strings.NewReader(fmt.Sprintf(firewallPaths[path], c.mode)), func() { read <- true; <-save }}
+			body := &bodyAfter{strings.NewReader(sent), func() { read <- true; <-save }}
 			go func() { c.code <- b.request("owner", "PUT", path, body).Code }()
 			<-read // it has the Pod as it is now
 			resent := path == paths[1] && b.stored("p1").EgressPolicy.Mode == c.mode
-			place := len(stored)
+			if resent {
+				stored = append(stored, c)
+			}
 			for range others {
 				if len(open) > 0 && rnd.Intn(2) == 0 {
 					finish()
@@ -743,28 +845,19 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 					begin(0)
 				}
 			}
-			if !resent {
-				place = len(stored)
-			}
 			close(save)
-			select {
-			case c.engine = <-arrived:
-				stored, open = slices.Insert(stored, place, c), append(open, c)
-				trace = append(trace, fmt.Sprintf("store %d %s", place, c.mode))
-			case code := <-c.code:
-				seen[-code]++
-				if last[c] = code; code == 200 {
-					stored = slices.Insert(stored, place, c)
-				}
-				trace = append(trace, fmt.Sprintf("%d at once, store %d %s", code, place, c.mode))
-				if code != 200 && code != 409 || !resent || others == 0 {
-					t.Errorf("seed %d %v: %s with %s answered %d at once", seed, trace, path, c.mode, code)
-				}
+			refused := 0
+			if resent && others > 0 {
+				refused = 409
+			}
+			next(c, resent, refused)
+			if limited && c.limits == nil { // refused before that
+				limiting = false
 			}
 		}
-		for started := 0; started < 6 || len(open) > 0; {
-			if started < 6 && (len(open) == 0 || rnd.Intn(2) == 0) {
-				others := rnd.Intn(4) / 3
+		for started := 0; started < requests || len(open) > 0; {
+			if started < requests && (len(open) == 0 || rnd.Intn(2) == 0) {
+				others := max(0, rnd.Intn(8)-4)
 				begin(others)
 				started += 1 + others
 				continue
@@ -781,8 +874,80 @@ func TestAcceptedFirewallHolds(t *testing.T) {
 			t.Errorf("seed %d %v: %d open", seed, trace, n)
 		}
 	}
-	if seen[200] == 0 || seen[409] == 0 || seen[500] == 0 || seen[-200] == 0 || seen[-409] == 0 {
+	if seen[200] == 0 || seen[409] == 0 || seen[500] == 0 || seen[-200] == 0 || seen[-409] == 0 || seen[-429] == 0 {
 		t.Errorf("answers %v", seen)
+	}
+}
+
+// TestRefusedResendRestoresTheRules: a policy is loaded, but its request is told otherwise.
+// Two others have sent the one from before again by then: one cannot apply it, and the other
+// is refused before it has tried. The container gets the stored policy all the same.
+func TestRefusedResendRestoresTheRules(t *testing.T) {
+	for _, tc := range []struct {
+		what  string
+		again error
+		says  string
+		code  int
+	}{
+		{"refused", nil, "", 429},
+		{"refused, and the engine is gone", errors.New("gone"), "could not be applied again: gone", 429},
+		{"its client leaves", nil, "", 500},
+	} {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb, rules: "strict"}
+		b.serveWith(b.fst, sb)
+		arrived := make(chan chan error)
+		var told atomic.Bool
+		sb.managed(b, func(string) error { answer := make(chan error); arrived <- answer; return <-answer })
+		change := func(mode string) (engine chan error, code chan int) {
+			code = make(chan int, 1)
+			go func() {
+				code <- b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"`+mode+`"}`)).Code
+			}()
+			return <-arrived, code
+		}
+		lost := make(chan chan bool)
+		sb.loaded = func() {
+			if sb.rules == "standard" && !told.Swap(true) {
+				answer := make(chan bool)
+				lost <- answer
+				<-answer
+			}
+		}
+		first, firstCode := change("standard")
+		ctx, leave := context.WithCancel(context.Background())
+		defer leave()
+		first <- errLost
+		answer := <-lost
+		second, secondCode := change("strict")
+		sb.limits = func() error { // the third is registered
+			answer <- true
+			second <- errors.New("no engine")
+			if a, b := <-firstCode, <-secondCode; a != 500 || b != 500 {
+				t.Errorf("%s: answered %d and %d", tc.what, a, b)
+			}
+			if sb.rules != "standard" {
+				t.Fatalf("%s: the container has %s", tc.what, sb.rules)
+			}
+			sb.again = tc.again
+			if tc.code == 429 {
+				return model.ErrUserQuotaExceeded
+			}
+			leave()
+			return nil
+		}
+		req := httptest.NewRequest("PUT", "/api/pods/p1", strings.NewReader(`{"cpu_limit":2,"egress_policy":{"mode":"strict"}}`)).WithContext(ctx)
+		req.Header.Set("X-Forwarded-User", "u-owner")
+		rec := httptest.NewRecorder()
+		b.srv.ServeHTTP(rec, req)
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.says) {
+			t.Errorf("%s: answered %d %s", tc.what, rec.Code, rec.Body)
+		}
+		b.firewallIs(tc.what, "strict")
+		if sb.rules != "strict" || fmt.Sprint(sb.takenBack) != "[back to strict from strict]" || b.srv.OpenFirewallWrites() != 0 {
+			t.Errorf("%s: the container has %s, told %v, %d open", tc.what, sb.rules, sb.takenBack, b.srv.OpenFirewallWrites())
+		}
 	}
 }
 
@@ -898,6 +1063,136 @@ func TestResentFirewallCountsFromWhenItCame(t *testing.T) {
 		}
 		if n := b.srv.OpenFirewallWrites(); n != 0 {
 			t.Errorf("%d open", n)
+		}
+	}
+}
+
+// TestResentFirewallIsOlderThanLaterOnes: a request sends the stored policy along, and is read
+// to its end only after others have changed it. It counts from when it came also if the last
+// of them stored the same policy again, or one before the last one failed.
+func TestResentFirewallIsOlderThanLaterOnes(t *testing.T) {
+	broken := errors.New("no engine")
+	for _, tc := range []struct {
+		what  string
+		first []error // for offline
+	}{
+		{"changed", []error{nil}},
+		{"changed after a failure", []error{broken, nil}},
+	} {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		last, answer, code := make(chan bool), make(chan error), make(chan int, 1)
+		rec := b.request("owner", "PUT", "/api/pods/p1", &bodyAfter{strings.NewReader(`{"display_name":"Two","egress_policy":{"mode":"standard"}}`), func() {
+			for _, err := range tc.first {
+				sb.managed(b, func(string) error { return err })
+				b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"offline"}`, map[bool]int{true: 200, false: 500}[err == nil])
+			}
+			var asked atomic.Bool
+			sb.managed(b, func(string) error {
+				if asked.Swap(true) {
+					return nil // for the request that is read here
+				}
+				last <- true
+				return <-answer
+			})
+			go func() {
+				code <- b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"standard"}`)).Code
+			}()
+			<-last
+		}})
+		answer <- broken
+		if c := <-code; rec.Code != 200 || c != 500 || b.stored("p1").DisplayName != "Two" {
+			t.Errorf("%s: answered %d %s, the last one %d", tc.what, rec.Code, rec.Body, c)
+		}
+		b.firewallIs(tc.what, "offline")
+		if sb.rules != "offline" || b.srv.OpenFirewallWrites() != 0 {
+			t.Errorf("%s: the container has %s, %d open", tc.what, sb.rules, b.srv.OpenFirewallWrites())
+		}
+	}
+}
+
+// beforeReads calls before with the number of each GetPod, from 1.
+type beforeReads struct {
+	model.Store
+	reads  atomic.Int32
+	before func(n int32)
+}
+
+func (s *beforeReads) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	s.before(s.reads.Add(1))
+	return s.Store.GetPod(ctx, id)
+}
+
+// TestFirewallStoredAsARequestArrives: a policy is stored just before the n-th time that a
+// request that sends the same one reads the Pod. The request is answered 200 and its policy
+// stays, whether it found it stored or not.
+func TestFirewallStoredAsARequestArrives(t *testing.T) {
+	for n := int32(1); ; n++ {
+		b := newBootAPI(t)
+		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"standard"}`, 200)
+		sb, st := &firewallHook{bootFakeSandbox: b.sb}, &beforeReads{Store: b.fst}
+		b.serveWith(st, sb)
+		began, answer, code := make(chan bool), make(chan error), make(chan int, 1)
+		var asked, sent, over atomic.Bool
+		sb.managed(b, func(string) error {
+			if !sent.Load() || asked.Swap(true) {
+				return nil // for the request that is read here
+			}
+			began <- true
+			return <-answer
+		})
+		st.before = func(i int32) {
+			if i == n && !over.Load() && !sent.Swap(true) {
+				go func() {
+					code <- b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"offline"}`)).Code
+				}()
+				<-began
+			}
+		}
+		rec := b.request("owner", "PUT", "/api/pods/p1", strings.NewReader(`{"egress_policy":{"mode":"offline"}}`))
+		over.Store(true)
+		if !sent.Load() {
+			if n < 3 {
+				t.Errorf("%d reads", n-1)
+			}
+			return
+		}
+		answer <- errors.New("no engine")
+		if first := <-code; rec.Code != 200 || first != 500 {
+			t.Errorf("read %d: answered %d %s, the first %d", n, rec.Code, rec.Body, first)
+		}
+		b.firewallIs(fmt.Sprintf("read %d", n), "offline")
+	}
+}
+
+// TestDeletedPodLeavesNoFirewallWrites: nothing is kept about the policies of a deleted Pod,
+// also if one of its requests ends after that.
+func TestDeletedPodLeavesNoFirewallWrites(t *testing.T) {
+	for _, engine := range []error{nil, errors.New("no engine")} {
+		b := newBootAPI(t)
+		sb := &firewallHook{bootFakeSandbox: b.sb}
+		b.serveWith(b.fst, sb)
+		for _, err := range []error{nil, errors.New("no engine")} {
+			sb.hook = func(context.Context, model.Pod) error { return err }
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, map[bool]int{true: 200, false: 500}[err == nil])
+		}
+		began, answer, done := make(chan bool), make(chan error), make(chan bool)
+		sb.hook = func(context.Context, model.Pod) error { began <- true; return <-answer }
+		go func() {
+			b.request("owner", "PUT", "/api/pods/p1/firewall", strings.NewReader(`{"mode":"offline"}`))
+			close(done)
+		}()
+		<-began
+		if n := b.srv.FirewallWritePods(); n != 1 {
+			t.Errorf("%d Pods before", n)
+		}
+		b.do("owner", "DELETE", "/api/pods/p1", "", 204)
+		answer <- engine
+		<-done
+		if n := b.srv.FirewallWritePods(); n != 0 {
+			t.Errorf("engine %v: %d Pods after", engine, n)
 		}
 	}
 }

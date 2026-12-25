@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
 	"net/netip"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1286,8 +1291,9 @@ func TestTakenBackFirewallKeepsWithinLimits(t *testing.T) {
 	c.f.requestHook = func(string, string) int { <-hung; return 500 }
 	c.f.mu.Unlock()
 	began := time.Now()
-	if _, err := c.m.PodFirewallTakenBack(ctx, old, standard); !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > queryTimeout/2 {
-		t.Errorf("a hung engine: %v after %v", err, time.Since(began))
+	// The container has the newer one, so it goes if it cannot be looked at.
+	if reset, err := c.m.PodFirewallTakenBack(ctx, old, standard); !reset || err != nil || time.Since(began) > queryTimeout/2 {
+		t.Errorf("a hung engine: reset %v, %v after %v", reset, err, time.Since(began))
 	}
 }
 
@@ -1395,5 +1401,644 @@ func TestUnreadFirewallIsTheStricter(t *testing.T) {
 	pod.EgressPolicy = policy(model.EgressModeStrict)
 	if got := m.withStoredFirewallLocked(ctx, ps, pod).EgressPolicy; len(got.AllowRules) != 1 {
 		t.Errorf("the same mode: %+v, want the one read last", got)
+	}
+}
+
+// TestUnansweredLookResetsNothing: a look at the Pod's network or sidecar that the engine does
+// not answer is an error. Only an answer that says so lets a policy want a reset, which ends
+// what runs in the Pod.
+func TestUnansweredLookResetsNothing(t *testing.T) {
+	ctx := context.Background()
+	defer func(d time.Duration) { firewallReapplyTimeout = d }(firewallReapplyTimeout)
+	standard, offline := &model.PodEgressPolicy{Mode: model.EgressModeStandard}, &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	for _, tc := range []struct {
+		policy *model.PodEgressPolicy
+		look   func(pod model.Pod) string
+	}{
+		{standard, PodFirewallContainerName},
+		{standard, PodNetworkName},
+		{offline, PodNetworkName},
+	} {
+		c := newFirewallCase(t, tc.policy)
+		look, hung := tc.look(c.stored), make(chan struct{})
+		answer := func(status int) {
+			c.f.mu.Lock()
+			defer c.f.mu.Unlock()
+			c.f.requestHook = func(method, path string) int {
+				if method != http.MethodGet || !strings.Contains(path, "/"+look) {
+					return 0
+				}
+				if status == 0 {
+					<-hung
+				}
+				return status
+			}
+		}
+		check := func(what string, reset bool, err error, want bool) {
+			t.Helper()
+			if reset != want || (err == nil) != want {
+				t.Errorf("%s, %s %s: reset %v, %v", tc.policy.Mode, look, what, reset, err)
+			}
+			if id, has, _ := c.has(tc.policy); id == "" || !has {
+				t.Errorf("%s, %s %s: container %q has the policy: %v", tc.policy.Mode, look, what, id, has)
+			}
+		}
+		answer(500)
+		reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+		check("fails", reset, err, false)
+		_, reset, err = c.m.ApplyPodFirewall(ctx, c.stored)
+		check("fails", reset, err, false)
+		if look == PodFirewallContainerName(c.stored) || tc.policy == offline {
+			answer(404)
+			reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+			check("is gone", reset, err, true)
+		}
+		firewallReapplyTimeout = 20 * time.Millisecond
+		answer(0)
+		reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, nil)
+		check("hangs", reset, err, false)
+		close(hung)
+		firewallReapplyTimeout = 30 * time.Second
+	}
+}
+
+// TestUnseenFirewallIsNotLeft: a container that can have the policy that failed gets the
+// restored one although the engine does not answer a look at once, and a reset if it never does.
+func TestUnseenFirewallIsNotLeft(t *testing.T) {
+	ctx := context.Background()
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	strict, offline := &model.PodEgressPolicy{Mode: model.EgressModeStrict}, &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	for _, restored := range []*model.PodEgressPolicy{strict, offline} {
+		for _, name := range []func(model.Pod) string{PodContainerName, PodNetworkName, PodFirewallContainerName} {
+			for _, failures := range []int32{1, 2, 1000} {
+				c := newFirewallCase(t, strict)
+				look := "/" + name(c.stored)
+				if restored == offline && look == "/"+PodFirewallContainerName(c.stored) {
+					continue // not looked at
+				}
+				c.stored.EgressPolicy = standard
+				c.loadsButFails(true)
+				if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil {
+					t.Fatal("no error")
+				}
+				c.loadsButFails(false)
+				c.stored.EgressPolicy = restored
+				var asked atomic.Int32
+				c.f.mu.Lock()
+				c.f.requestHook = func(method, path string) int {
+					if method == http.MethodGet && (strings.HasSuffix(path, look) || strings.HasSuffix(path, look+"/json")) && asked.Add(1) <= failures {
+						return 500
+					}
+					return 0
+				}
+				c.f.mu.Unlock()
+				reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, standard)
+				if err != nil || reset != (failures == 1000 || restored == offline) || failures == 1000 && asked.Load() != firewallLooks {
+					t.Errorf("%s, %d failures at %s: reset %v, %v, asked %d times", restored.Mode, failures, look, reset, err, asked.Load())
+				}
+				if _, has, _ := c.has(restored); !reset && !has {
+					t.Errorf("%s, %d failures at %s: the container has another policy", restored.Mode, failures, look)
+				}
+			}
+		}
+	}
+}
+
+// TestOtherSidecarHasNoRules: the rules are loaded again into a sidecar that was started again
+// or replaced outside Ratchet, both when a policy is taken back and at the next use.
+func TestOtherSidecarHasNoRules(t *testing.T) {
+	ctx := context.Background()
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	for _, replaced := range []bool{false, true} {
+		for _, used := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			for round := range 2 { // the first time Ratchet started it, then it only looked
+				c.f.mu.Lock()
+				pod, fw := c.f.containers[PodContainerName(c.stored)], c.f.containers[PodFirewallContainerName(c.stored)]
+				if replaced {
+					delete(c.f.byID, fw.id)
+					fw.id, fw.nftScripts = fmt.Sprintf("other%d", round), nil
+					pod.networkMode, c.f.byID[fw.id] = "container:"+fw.id, fw
+				}
+				c.f.mu.Unlock()
+				if !replaced {
+					if err := c.m.docker.StartContainer(ctx, fw.id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, has, _ := c.has(strict); has {
+					t.Fatal("the rules are there still")
+				}
+				if used {
+					c.use()
+				} else if reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, nil); reset || err != nil {
+					t.Error(reset, err)
+				}
+				id, has, loads := c.has(strict)
+				if id != pod.id || !has {
+					t.Errorf("replaced %v, used %v, round %d: container %q has the policy: %v", replaced, used, round, id, has)
+				}
+				if c.use(); loads != 1 {
+					t.Errorf("loaded %d times", loads)
+				}
+				if _, _, n := c.has(strict); n != loads {
+					t.Errorf("replaced %v, used %v, round %d: loaded again", replaced, used, round)
+				}
+			}
+		}
+	}
+}
+
+// abandonedLoad applies the stored policy with a client that is gone when the engine has the
+// rules. late carries them out.
+func (c *firewallCase) abandonedLoad() (late func()) {
+	c.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	held := make(chan func(), 1)
+	c.hold(func(load func()) { held <- load; cancel() })
+	defer c.hold(nil)
+	if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); !errors.Is(err, context.Canceled) {
+		c.t.Fatal(err)
+	}
+	return <-held
+}
+
+func (c *firewallCase) hold(hold func(load func())) {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.nftHold = hold
+}
+
+// TestLateFirewallLoadChangesNothing: the engine carries out abandoned loads only after the
+// policy was taken back, or after the next use. The container keeps the stored policy.
+func TestLateFirewallLoadChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	for _, used := range []bool{false, true} {
+		for _, restarted := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			var late []func()
+			for range 2 {
+				c.stored.EgressPolicy = standard
+				late = append(late, c.abandonedLoad())
+			}
+			c.stored.EgressPolicy = strict
+			restore := func() {
+				t.Helper()
+				if used {
+					c.use()
+				} else if reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, standard); reset || err != nil {
+					t.Error(reset, err)
+				}
+			}
+			// One more that fails says nothing about those before it.
+			c.f.mu.Lock()
+			c.f.nftFailErr = "no memory"
+			c.f.mu.Unlock()
+			if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil {
+				t.Error("no error")
+			}
+			c.f.mu.Lock()
+			c.f.nftFailErr = ""
+			c.f.mu.Unlock()
+			restore()
+			if restarted { // which forgets what the kernel had
+				if err := c.m.docker.StartContainer(ctx, PodFirewallContainerName(c.stored)); err != nil {
+					t.Fatal(err)
+				}
+				restore()
+			}
+			for i, load := range late {
+				load()
+				if id, has, _ := c.has(strict); id == "" || !has {
+					t.Errorf("used %v, restarted %v, load %d: container %q has the policy: %v", used, restarted, i, id, has)
+				}
+			}
+			c.stored.EgressPolicy = standard // and others load as before
+			if live, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err != nil || !live {
+				t.Error(live, err)
+			}
+			if _, has, _ := c.has(standard); !has {
+				t.Error("a new policy is not loaded")
+			}
+		}
+	}
+}
+
+// answerLoads makes answer the engine's part in each load, after which its stream ends. load
+// carries the load out.
+func (c *firewallCase) answerLoads(answer func(stdout io.Writer, load func())) {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.streamHandler = nil
+	if answer == nil {
+		return
+	}
+	fw := c.f.containers[PodFirewallContainerName(c.stored)]
+	c.f.streamHandler = func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool {
+		if !strings.Contains(strings.Join(cfg.Cmd, " "), "nft -f -") {
+			return false
+		}
+		script, _ := io.ReadAll(stdin)
+		answer(stdout, func() {
+			c.f.mu.Lock()
+			defer c.f.mu.Unlock()
+			_ = fw.loadNft(string(script))
+		})
+		_ = stdout.(*fakeStdoutFramer).w.Flush()
+		return true
+	}
+}
+
+// TestFailedFirewallLoadIsGivenUp: a load that failed can be carried out later, however it
+// failed, unless the script says that nft refused it. So it changes nothing after the next one.
+func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	frame := func(w io.Writer, size byte, data string) {
+		_, _ = w.(*fakeStdoutFramer).w.Write(append([]byte{1, 0, 0, 0, 0, 0, 0, size}, data...))
+	}
+	nothing := func(io.Writer) {}
+	for _, tc := range []struct {
+		what    string
+		start   int                              // status of the start; -1: the connection ends
+		answer  func(w io.Writer)                // until the stream ends
+		wait    func(cancel func())              // the stream does not end before the client's time
+		inspect string                           // of the exec after that
+		ctx     func() (context.Context, func()) // of the change
+		refuse  func(f *fakeDocker)              // nft does
+		says    string
+		ended   bool
+	}{
+		{what: "cut before the start", start: -1},
+		{what: "start refused", start: 500, says: "HTTP 500"},
+		{what: "cut before any output", answer: nothing, says: "did not complete"}, // exit 0 without the sentinel
+		{what: "cut in a header", answer: func(w io.Writer) { _, _ = w.(*fakeStdoutFramer).w.Write([]byte{1, 0, 0}) }, says: "did not complete"},
+		{what: "cut in a frame", answer: func(w io.Writer) { frame(w, 100, "part") }, says: "unexpected EOF"},
+		{what: "cut, and still running", answer: nothing, inspect: `{"Running":true,"ExitCode":null}`, says: "did not complete"},
+		{what: "cut, and a status", answer: nothing, inspect: `{"Running":false,"ExitCode":137}`, says: "exit 137"},
+		{what: "cut, and a word like nft's", answer: func(w io.Writer) { frame(w, 9, "refused!\n") }, inspect: `{"ExitCode":1}`, says: "exit 1): refused!"},
+		{what: "cut, and a status of 0 with nft's word", answer: func(w io.Writer) { frame(w, byte(len(nftRefused)+1), nftRefused+"\n") }, says: "did not complete"},
+		{what: "exec inspect fails", answer: nothing, inspect: "500", says: "HTTP 500"},
+		{what: "timeout", wait: func(func()) {}, ctx: func() (context.Context, func()) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}, says: "deadline exceeded"},
+		{what: "cancelled", wait: func(cancel func()) { cancel() }, ctx: func() (context.Context, func()) {
+			return context.WithCancel(context.Background())
+		}, says: "canceled"},
+		{what: "refused by nft", refuse: func(f *fakeDocker) { f.nftFailErr = "no memory" }, says: "exit 1): no memory", ended: true},
+		{what: "nft is missing", refuse: func(f *fakeDocker) { f.nftMissing = true }, says: "exit 127): nftables (nft) not found", ended: true},
+	} {
+		for _, used := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			c.stored.EgressPolicy = standard
+			ctx, cancel := context.Background(), func() {}
+			if tc.ctx != nil {
+				ctx, cancel = tc.ctx()
+			}
+			var late []func()
+			if tc.answer != nil || tc.wait != nil {
+				c.answerLoads(func(w io.Writer, load func()) {
+					late = append(late, load)
+					if tc.wait != nil {
+						tc.wait(cancel)
+						<-ctx.Done()
+						return
+					}
+					tc.answer(w)
+				})
+			}
+			c.f.mu.Lock()
+			if tc.refuse != nil {
+				tc.refuse(c.f)
+			}
+			if tc.start != 0 {
+				c.f.requestHook = func(_, path string) int {
+					if !strings.HasSuffix(path, "/start") {
+						return 0
+					}
+					if tc.start < 0 {
+						panic(http.ErrAbortHandler)
+					}
+					return tc.start
+				}
+			}
+			if tc.inspect != "" {
+				c.f.execInspectHook = func(*fakeExec) (int, string) {
+					if tc.inspect == "500" {
+						return 500, `{"message":"broken"}`
+					}
+					return 200, tc.inspect
+				}
+			}
+			c.f.mu.Unlock()
+			live, reset, err := c.m.ApplyPodFirewall(ctx, c.stored)
+			cancel()
+			if err == nil || live || reset || !strings.Contains(err.Error(), tc.says) || strings.Contains(err.Error(), nftRefused) && !strings.Contains(tc.what, "nft's word") {
+				t.Errorf("%s: live %v, reset %v, %v", tc.what, live, reset, err)
+			}
+			if n := len(c.m.getPodState(podKey(c.stored)).fwGivenUp); n != map[bool]int{true: 0, false: 1}[tc.ended] {
+				t.Errorf("%s: %d given up", tc.what, n)
+			}
+			c.answerLoads(nil)
+			c.f.mu.Lock()
+			c.f.nftFailErr, c.f.nftMissing, c.f.requestHook, c.f.execInspectHook = "", false, nil, nil
+			c.f.mu.Unlock()
+			c.stored.EgressPolicy = strict
+			if used {
+				c.use()
+			} else if reset, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, standard); reset || err != nil {
+				t.Errorf("%s: reset %v, %v", tc.what, reset, err)
+			}
+			for _, load := range late {
+				load()
+			}
+			for range 2 {
+				if id, has, _ := c.has(strict); id == "" || !has {
+					t.Errorf("%s, used %v: container %q has the policy: %v", tc.what, used, id, has)
+				}
+				c.use()
+			}
+			if (tc.answer != nil || tc.wait != nil) != (len(late) == 1) {
+				t.Errorf("%s: %d late loads", tc.what, len(late))
+			}
+		}
+	}
+}
+
+// TestNftWrapperSaysThatNftRefused: only the script knows that nft has ended without loading.
+func TestNftWrapperSaysThatNftRefused(t *testing.T) {
+	for _, tc := range []struct{ nft, want string }{{"(exit 3)", nftRefused + "\n"}, {"true", ""}} {
+		// Never the real nft.
+		script := strings.NewReplacer("nft -f -", tc.nft, "command -v nft", "true").Replace(loadNftWrapperScript)
+		out, err := exec.Command("/bin/sh", "-c", script).Output()
+		var exit *exec.ExitError
+		if string(out) != tc.want || (tc.want == "") != (err == nil) || err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 3) {
+			t.Errorf("%s: %q, %v", tc.nft, out, err)
+		}
+	}
+	script := strings.NewReplacer("nft -f -", "true", "command -v nft", "false").Replace(loadNftWrapperScript)
+	if out, err := exec.Command("/bin/sh", "-c", script).Output(); string(out) != nftRefused+"\n" || err == nil || err.Error() != "exit status 127" {
+		t.Errorf("no nft: %q, %v", out, err)
+	}
+}
+
+// TestSpentSidecarIsReplaced: after too many loads that were given up nothing more is loaded into
+// the sidecar, whose Pod has no container until there is a new one. So the scripts stay short,
+// and the late loads mean nothing. Loads that the engine refused do not count.
+func TestSpentSidecarIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	defer func(n int) { firewallLoadsGivenUpMax = n }(firewallLoadsGivenUpMax)
+	firewallLoadsGivenUpMax = 5
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	for _, how := range []string{"taken back", "changed", "used"} {
+		for _, givenUp := range []int{4, 5} {
+			c := newFirewallCase(t, strict)
+			id, _, _ := c.has(strict)
+			c.stored.EgressPolicy = standard
+			c.f.mu.Lock()
+			c.f.nftFailErr = "no memory"
+			c.f.mu.Unlock()
+			for range 20 {
+				if _, reset, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil || reset {
+					t.Fatal(reset, err)
+				}
+			}
+			c.f.mu.Lock()
+			c.f.nftFailErr = ""
+			c.f.mu.Unlock()
+			var late []func()
+			for range givenUp {
+				late = append(late, c.abandonedLoad())
+			}
+			c.stored.EgressPolicy = strict
+			reset, err, spent := false, error(nil), givenUp == 5
+			logged := captureLog(t)
+			switch how {
+			case "taken back":
+				reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, standard)
+			case "changed":
+				_, reset, err = c.m.ApplyPodFirewall(ctx, c.stored)
+			case "used":
+				c.use()
+			}
+			if said := strings.Count(logged(), "Pod \""+podKey(c.stored)+"\": its container and firewall sidecar are replaced, which ends what runs in it: 5 loads"); said != map[bool]int{true: 1, false: 0}[spent] {
+				t.Errorf("%s after %d: warned %d times:\n%s", how, givenUp, said, logged())
+			}
+			if err != nil || reset != (spent && how != "used") {
+				t.Errorf("%s after %d: reset %v, %v", how, givenUp, reset, err)
+			}
+			if reset {
+				if err := c.m.ResetPodVM(ctx, c.stored); err != nil {
+					t.Fatal(err)
+				}
+				if id, _, _ := c.has(strict); id != "" {
+					t.Errorf("%s: container %q runs on", how, id)
+				}
+				c.use()
+			}
+			for _, load := range late {
+				load()
+			}
+			now, has, _ := c.has(strict)
+			if !has || now == id == spent {
+				t.Errorf("%s after %d: container %q is %q now, and has the policy: %v", how, givenUp, id, now, has)
+			}
+			if n := len(c.m.getPodState(podKey(c.stored)).fwGivenUp); n != givenUp%5 {
+				t.Errorf("%s after %d: %d are named", how, givenUp, n)
+			}
+		}
+	}
+}
+
+// TestFirewallHoldsAtRandom: changes of the policy that work, fail, are answered wrongly or
+// abandoned and carried out later, or are taken back, between uses, restarts of the sidecar
+// and looks that fail. Whenever a use, a change or a restored policy ends well, the container
+// has the stored policy, also when what was abandoned is carried out then.
+func TestFirewallHoldsAtRandom(t *testing.T) {
+	ctx := context.Background()
+	defer func(n int) { firewallLoadsGivenUpMax = n }(firewallLoadsGivenUpMax)
+	firewallLoadsGivenUpMax = 4
+	policies := []*model.PodEgressPolicy{
+		{Mode: model.EgressModeStandard},
+		{Mode: model.EgressModeStrict},
+		{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: "192.0.2.1/32"}}},
+		{Mode: model.EgressModeOffline},
+	}
+	checked, lates, refused := 0, 0, 0
+	for seed := range int64(60) {
+		rnd := rand.New(rand.NewSource(seed))
+		c := newFirewallCase(t, policies[0])
+		var late []func()
+		var trace []string
+		restarted := false
+		step := func(format string, args ...any) { trace = append(trace, fmt.Sprintf(format, args...)) }
+		holds := func() {
+			t.Helper()
+			for range rnd.Intn(2) * len(late) {
+				late[0]()
+				late = late[1:]
+				lates++
+				step("a late load")
+			}
+			checked++
+			restarted = false
+			if id, has, _ := c.has(c.stored.EgressPolicy); id != "" && !has {
+				t.Fatalf("seed %d %q: the container has not %s", seed, trace, c.stored.EgressPolicy.Mode)
+			}
+		}
+		for range 25 {
+			switch rnd.Intn(5) {
+			case 0:
+				c.use()
+				step("used")
+				holds()
+			case 1:
+				name := PodFirewallContainerName(c.stored)
+				if err := c.m.docker.StartContainer(ctx, name); err == nil {
+					step("restarted")
+					restarted = true
+				}
+			default:
+				before := c.stored.EgressPolicy
+				next := policies[rnd.Intn(len(policies))]
+				c.stored.EgressPolicy = next
+				how := rnd.Intn(5)
+				actx, cancel := context.WithCancel(ctx)
+				switch how {
+				case 1:
+					c.loadsButFails(true)
+				case 2:
+					c.hold(func(load func()) { late = append(late, load); cancel() })
+				case 4: // the stream is cut, and looks as if it had ended
+					c.answerLoads(func(_ io.Writer, load func()) { late = append(late, load) })
+				case 3:
+					n := int32(rnd.Intn(5) + 1)
+					var asked atomic.Int32
+					c.f.mu.Lock()
+					c.f.requestHook = func(string, string) int {
+						if asked.Add(1) == n {
+							return 500
+						}
+						return 0
+					}
+					c.f.mu.Unlock()
+				}
+				_, reset, err := c.m.ApplyPodFirewall(actx, c.stored)
+				cancel()
+				c.loadsButFails(false)
+				c.hold(nil)
+				c.answerLoads(nil)
+				c.f.mu.Lock()
+				c.f.requestHook = nil
+				c.f.mu.Unlock()
+				step("%s to %s, how %d: reset %v, %v", before.Mode, next.Mode, how, reset, err)
+				if err != nil {
+					c.stored.EgressPolicy = before
+					if rnd.Intn(3) == 0 {
+						step("not applied again")
+						continue // that failed too
+					}
+					from, n := int32(rnd.Intn(8)), int32(rnd.Intn(5)) // requests that fail
+					var asked atomic.Int32
+					c.f.mu.Lock()
+					c.f.requestHook = func(method, _ string) int {
+						if i := asked.Add(1); method == http.MethodGet && i > from && i <= from+n {
+							return 500
+						}
+						return 0
+					}
+					c.f.mu.Unlock()
+					reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, next)
+					c.f.mu.Lock()
+					c.f.requestHook = nil
+					c.f.mu.Unlock()
+					step("taken back, requests %d to %d fail: reset %v, %v", from+1, from+n, reset, err)
+					if err != nil {
+						if refused++; restarted {
+							continue // which was not seen, so the next use loads the rules
+						}
+					}
+				}
+				if reset {
+					if err := c.m.ResetPodVM(ctx, c.stored); err != nil {
+						t.Fatal(err)
+					}
+				}
+				holds()
+			}
+		}
+	}
+	if checked < 500 || lates < 50 || refused == 0 {
+		t.Errorf("%d checked, %d late loads, %d policies not taken back", checked, lates, refused)
+	}
+}
+
+// TestFailedFirewallLoadIsTriedAgain: after a load that failed, the next use loads the same
+// policy, which stays stored when it cannot be taken back.
+func TestFailedFirewallLoadIsTriedAgain(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStandard})
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	c.stored.EgressPolicy = strict
+	c.f.mu.Lock()
+	c.f.nftFailErr = "no memory"
+	c.f.mu.Unlock()
+	if _, _, err := c.m.ApplyPodFirewall(context.Background(), c.stored); err == nil {
+		t.Fatal("no error")
+	}
+	c.f.mu.Lock()
+	c.f.nftFailErr = ""
+	c.f.mu.Unlock()
+	if _, has, _ := c.has(strict); has {
+		t.Fatal("loaded")
+	}
+	c.use()
+	if _, has, _ := c.has(strict); !has {
+		t.Error("the container has not the stored policy after a use")
+	}
+}
+
+// TestTakenBackFirewallHasALimit: applying a restored policy has 30 seconds, from when it has
+// the Pod.
+func TestTakenBackFirewallHasALimit(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStrict})
+	asked := 0
+	c.m.SetPodLookup(func(ctx context.Context, _ string) (model.Pod, error) {
+		asked++
+		if end, ok := ctx.Deadline(); !ok || time.Until(end) > 30*time.Second {
+			t.Errorf("ends at %v (%v)", end, ok)
+		}
+		return c.stored, nil
+	})
+	if _, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, nil); err != nil || asked != 1 {
+		t.Error(asked, err)
+	}
+}
+
+// TestTakenBackFirewallLeavesALockedPod: the container of a Pod that is locked meanwhile goes,
+// so nothing is asked of the engine for it.
+func TestTakenBackFirewallLeavesALockedPod(t *testing.T) {
+	c := newFirewallCase(t, &model.PodEgressPolicy{Mode: model.EgressModeStrict})
+	keys := &fakeKeyring{deks: map[string][]byte{}}
+	c.m.SetKeyring(keys)
+	c.stored.Encrypted = true
+	var asked atomic.Int32
+	c.f.mu.Lock()
+	c.f.requestHook = func(string, string) int { asked.Add(1); return 0 }
+	c.f.mu.Unlock()
+	for _, locked := range []bool{true, false} {
+		if !locked {
+			keys.deks[c.stored.ID] = make([]byte, 32)
+		}
+		asked.Store(0)
+		if reset, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, nil); reset || err != nil {
+			t.Error(reset, err)
+		}
+		if n := asked.Load(); (n == 0) != locked {
+			t.Errorf("locked %v: %d requests", locked, n)
+		}
 	}
 }

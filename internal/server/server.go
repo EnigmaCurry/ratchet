@@ -1599,8 +1599,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	firewallFailures := s.firewallWrites.failuresOf(r.PathValue("podID"))
-	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	existing, firewalls, err := s.podAndFirewalls(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1634,8 +1633,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		if firewall == nil {
 			return err
 		}
-		if back := s.takeBackFirewall(r.Context(), arrived, firewall, false); back.err != nil {
+		if back := s.takeBackFirewall(r.Context(), arrived, firewall); back.err != nil {
 			err = fmt.Errorf("%w; a firewall policy that was not applied could not be taken back either", err)
+		} else if back.again != nil {
+			err = fmt.Errorf("%w; the stored firewall policy could not be applied again: %v", err, back.again)
 		}
 		firewall = nil
 		return err
@@ -1650,7 +1651,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if body.EgressPolicy != nil && change.EgressPolicy == nil {
 		known := false
 		_, _, err := s.deps.Store.EditPod(r.Context(), arrived.ID, func(cur model.Pod) (model.PodChange, error) {
-			firewall, known = s.firewallWrites.resend(arrived.ID, arrived.EgressPolicy, cur.EgressPolicy, firewallFailures)
+			firewall, known = s.firewallWrites.resend(arrived.ID, arrived.EgressPolicy, cur.EgressPolicy, firewalls)
 			return model.PodChange{}, nil
 		})
 		if err != nil {
@@ -1658,7 +1659,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !known {
-			writeError(w, http.StatusConflict, "nothing was saved: the firewall policy that was sent was the stored one, but may have been taken back since, because it could not be applied; try again")
+			writeError(w, http.StatusConflict, "nothing was saved: the firewall policy that was sent was the stored one, but was taken back since, because it could not be applied; try again")
 			return
 		}
 	}
@@ -2141,6 +2142,7 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	if err != nil {
 		return err
 	}
+	s.firewallWrites.forget(pod.ID)
 	if s.deps.Matrix != nil {
 		s.deps.Matrix.OnPodDeleted(pod.ID)
 	}

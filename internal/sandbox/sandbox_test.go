@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +65,9 @@ type fakeContainer struct {
 	tmpfs            map[string]string
 	shmSize          int64
 	pidsLimit        int64
-	nftScripts       []string
+	nftScripts       []string        // in this run
+	nftChains        map[string]bool // of the table ratchet_loads
+	starts           int
 	procs            []*fakeProc
 	labels           map[string]string
 }
@@ -199,6 +202,7 @@ type fakeDocker struct {
 	gocryptfsNoMount bool
 	nftLost          bool // the rules are loaded, but the answer is that they are not
 	nftFailErr       string
+	nftHold          func(load func()) // gets the load instead, which is not answered
 
 	// podmanInspect makes container inspect answer the way Podman's
 	// Docker-compatible API does: Config.Image as the resolved reference
@@ -1021,8 +1025,9 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		"Name":  "/" + c.name,
 		"Image": c.imageID,
 		"State": map[string]any{
-			"Running": c.running,
-			"Status":  "running",
+			"Running":   c.running,
+			"Status":    "running",
+			"StartedAt": fmt.Sprintf("2026-01-01T00:00:%02dZ", c.starts),
 		},
 		"Config": map[string]any{
 			"Image":    image,
@@ -1107,13 +1112,40 @@ func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request
 			return
 		}
 	}
-	c.running = true
+	c.running, c.starts = true, c.starts+1
+	c.nftScripts, c.nftChains = nil, nil
 	c.procs = []*fakeProc{
 		{pid: 1, cmd: "/usr/bin/tini -- sleep infinity", running: true},
 		{pid: 2, cmd: "sleep infinity", running: true},
 	}
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// loadNft carries out the commands for the table ratchet_loads as nft does, and keeps the rest
+// of the script. If a chain is there that it creates, it does nothing. Caller must hold f.mu.
+func (c *fakeContainer) loadNft(script string) (failure string) {
+	header, rules, _ := strings.Cut(script, "\n\n")
+	chains := maps.Clone(c.nftChains)
+	if chains == nil {
+		chains = map[string]bool{}
+	}
+	for line := range strings.Lines(header) {
+		verb, chain, ok := strings.Cut(strings.TrimSpace(line), " chain inet ratchet_loads ")
+		switch {
+		case !ok:
+		case verb == "add":
+			chains[chain] = true
+		case verb == "create" && chains[chain]:
+			return "Error: Could not process rule: File exists"
+		case verb == "create":
+			chains[chain] = true
+		case verb == "delete":
+			delete(chains, chain)
+		}
+	}
+	c.nftChains, c.nftScripts = chains, append(c.nftScripts, rules)
+	return ""
 }
 
 func (f *fakeDocker) handleContainerTop(w http.ResponseWriter, _ *http.Request, name string) {
@@ -1776,22 +1808,30 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 	if strings.Contains(script, "nft -f -") {
 		f.mu.Lock()
 		missing := f.nftMissing
-		failErr, lost := f.nftFailErr, f.nftLost
-		if !missing && failErr == "" && c != nil {
-			c.nftScripts = append(c.nftScripts, string(stdin))
+		failErr, lost, hold := f.nftFailErr, f.nftLost, f.nftHold
+		if !missing && failErr == "" && c != nil && hold == nil {
+			failErr = c.loadNft(string(stdin))
 		}
 		f.mu.Unlock()
+		if hold != nil {
+			hold(func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				_ = c.loadNft(string(stdin))
+			})
+			return "", "no answer\n", 1
+		}
 		if missing {
-			return "", "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image\n", 127
+			return nftRefused + "\n", "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image\n", 127
 		}
 		if failErr != "" {
-			return "", failErr + "\n", 1
+			return nftRefused + "\n", failErr + "\n", 1
 		}
 		if lost {
 			return "", "no answer\n", 1
 		}
 		if len(bytes.TrimSpace(stdin)) == 0 {
-			return "", "nft: empty ruleset\n", 1
+			return nftRefused + "\n", "nft: empty ruleset\n", 1
 		}
 		return "", "", 0
 	}

@@ -314,9 +314,15 @@ type podState struct {
 	bootPending *pendingBoot
 	// staging counts the exports and imports whose archive can be in
 	// /workspace/.ratchet; without one, bootstrap removes what is there.
-	staging       atomic.Int32
+	staging atomic.Int32
+	// The rules fwPolicyJSON were loaded into the sidecar fwContainerID in its run that
+	// started at fwStartedAt: another one has none.
 	fwContainerID string
+	fwStartedAt   string
 	fwPolicyJSON  string
+	// fwGivenUp are the loads into the sidecar fwGivenUpIn that it can still carry out.
+	fwGivenUp   []string
+	fwGivenUpIn string
 	// firewall is the Pod's firewall policy as it was read from the store last, nil before
 	// that (withStoredFirewallLocked).
 	firewall    **model.PodEgressPolicy
@@ -597,7 +603,6 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", fmt.Errorf("invalid pod egress policy: %w", err)
 	}
 	isOffline := policy.Mode == model.EgressModeOffline
-	policyKey := egressPolicyCacheKey(policy)
 
 	vol := PodVolumeName(pod)
 	netName := PodNetworkName(pod)
@@ -821,8 +826,11 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				if insp.Config.User != sandboxUserSpec || !imageMatches(insp) || !hasPodHardening(insp, hardening) || insp.HostConfig.NetworkMode != wantNetMode || (pod.Encrypted && !m.cryptHelperHealthy(ctx, pod, insp.ID)) {
 					return "", false, nil
 				}
-				if ps.fwContainerID != fwInsp.ID || ps.fwPolicyJSON != policyKey {
-					if lerr := m.loadFirewallLocked(ctx, ps, fwInsp.ID, policy); lerr != nil {
+				if !ps.hasFirewall(fwInsp, policy) {
+					if ps.firewallSpentLocked(pod, fwInsp) {
+						return "", false, nil // both are replaced
+					}
+					if lerr := m.loadFirewallLocked(ctx, ps, fwInsp, policy); lerr != nil {
 						_ = m.dropContainerLocked(ctx, ps, pod, insp.ID)
 						m.removePodFirewallLocked(ctx, ps, pod)
 						return "", false, lerr
