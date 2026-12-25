@@ -933,6 +933,28 @@ func TestParkedEventResumedBySweep(t *testing.T) {
 	}
 }
 
+// The budget is raised while a bot's turn, which found it used up, has not stored the pause
+// yet: the bot goes on without waiting for a sweep.
+func TestBudgetRaisedBeforePauseIsStored(t *testing.T) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	st.onUpsert = func() error {
+		if raise() != 0 {
+			t.Error("resumed before there is a pause")
+		}
+		return nil
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+	if n := f.hits.Load(); n != 1 {
+		t.Errorf("%d model calls, want 1", n)
+	}
+}
+
 // While it cannot be read whether a bot is paused, its newer events do not overtake those
 // that the pause has parked.
 func TestPauseThatCannotBeRead(t *testing.T) {

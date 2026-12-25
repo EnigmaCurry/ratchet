@@ -148,6 +148,9 @@ type Engine struct {
 	stateSeqs   atomic.Uint64
 	stateOrders sync.Map // bot ID -> *stateOrder
 
+	// budgetChanges counts the changes of budgets and models that can end a budget pause.
+	budgetChanges atomic.Uint64
+
 	// reqMu serializes concurrent deliver() admissions for the same
 	// (botID, requestID) pair so duplicate retries never race AppendMessage.
 	// promotableAdmitting tracks mailbox event IDs whose timeline Message has

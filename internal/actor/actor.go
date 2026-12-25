@@ -445,8 +445,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// WakeSource is tracked for both real bots and child tasks using
 	// isHumanUserEvent (never userOwned).
 	turnEv := turnEventContext{
-		chainID: ev.ChainID,
-		hop:     ev.HopCount,
+		chainID:       ev.ChainID,
+		hop:           ev.HopCount,
+		budgetChanges: e.budgetChanges.Load(),
 	}
 	e.updateWakeSource(&turnEv, pod, ev)
 	for i := range preDrained {
@@ -2255,6 +2256,7 @@ type turnEventContext struct {
 	wakeInitialized  bool
 	hasHumanWake     bool
 	nonHumanTainted  bool
+	budgetChanges    uint64 // Engine.budgetChanges as the turn began
 }
 
 // isHumanUserEvent reports whether eventType represents direct human user input

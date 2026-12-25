@@ -421,6 +421,10 @@ func (e *Engine) pauseBotForBudget(
 			PausedAt:     pause.PausedAt,
 		},
 	})
+	// A budget raised (or a model changed) before the pause was stored found no pause to end.
+	if e.budgetChanges.Load() != turnEv.budgetChanges {
+		e.tryResumeBudgetPausedBot(ctx, pause, false)
+	}
 	return false
 }
 
@@ -555,6 +559,7 @@ func (e *Engine) ResumeBudgetPausedForGrant(ctx context.Context, spenderUserID, 
 	if e.deps.Store == nil {
 		return 0
 	}
+	e.budgetChanges.Add(1)
 	pauses, err := e.deps.Store.ListBotBudgetPausesByGrant(ctx, spenderUserID, llmModelID)
 	if err != nil || len(pauses) == 0 {
 		return 0
@@ -580,6 +585,7 @@ func (e *Engine) ResumeBudgetPausedForBot(ctx context.Context, botID string) int
 	if e.deps.Store == nil || strings.TrimSpace(botID) == "" {
 		return 0
 	}
+	e.budgetChanges.Add(1)
 	ids := []string{botID}
 	if tasks, err := e.deps.Store.ListTasksByParent(ctx, botID); err == nil {
 		for _, t := range tasks {
