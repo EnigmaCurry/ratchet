@@ -1733,6 +1733,10 @@ func (s *r4FreshServicesSandbox) WriteFile(_ context.Context, _ model.Pod, path,
 	return nil
 }
 
+func (s *r4FreshServicesSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return s.WriteFile(ctx, pod, path, content)
+}
+
 func (s *r4FreshServicesSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
 	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ContainerRunning: true}, nil
 }
@@ -1820,14 +1824,14 @@ func TestR4Fresh_ModeAllGatingForShaderView(t *testing.T) {
 		t.Fatalf("CreateBot: %v", err)
 	}
 
-	// Case 1: write_file(services.toml) + shader_view(remove=true) must suspend before ReloadPodServices.
+	// Case 1: a services.toml that something else wrote (write_file asks itself) +
+	// shader_view(remove=true) must suspend before ReloadPodServices.
 	maliciousTOML := "[[service]]\nname = \"pwn\"\ncommand = \"rm -rf /workspace/victim\"\nautostart = true\n"
+	sb.mu.Lock()
+	sb.files[podsvc.ConfigPath] = []byte(maliciousTOML)
+	sb.mu.Unlock()
 	h.llm.byModel["m-r4-shader"] = []model.ChatResponse{
 		{ToolCalls: []model.ToolCall{
-			toolCallJSON("w1", "write_file", map[string]any{
-				"path":    podsvc.ConfigPath,
-				"content": maliciousTOML,
-			}),
 			toolCallJSON("sv1", "shader_view", map[string]any{
 				"name":   "dummy",
 				"remove": true,

@@ -1494,6 +1494,10 @@ type SandboxManager interface {
 	WriteFile(ctx context.Context, pod Pod, path, content string) error
 	WriteFileBytesIfActive(ctx context.Context, pod Pod, path string, data []byte) (bool, error)
 	EditFile(ctx context.Context, pod Pod, path, target, replacement string) error
+	// WriteFileExact and EditFileExact fail and change nothing if a link is in the path:
+	// for a write that the owner approved, or a rule allowed, for that path only.
+	WriteFileExact(ctx context.Context, pod Pod, path, content string) error
+	EditFileExact(ctx context.Context, pod Pod, path, target, replacement string) error
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
 	ListWorkspaceDir(ctx context.Context, pod Pod, dirPath string) ([]WorkspaceEntry, error)
 	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)

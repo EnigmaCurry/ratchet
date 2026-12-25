@@ -77,6 +77,16 @@ func (e *Engine) hasPendingBashApproval(ctx context.Context, botID string) bool 
 	return err == nil && has
 }
 
+// approvalActivity says in the list of bots what the bot waits for.
+func (e *Engine) approvalActivity(ctx context.Context, botID string) string {
+	if st := e.bashApprovalStore(); st != nil {
+		if list, err := st.ListPendingBashApprovalsByBot(ctx, botID); err == nil && len(list) > 0 && model.IsFileWriteTool(list[0].Payload.Tool) {
+			return "Awaiting " + list[0].Payload.Tool + " approval"
+		}
+	}
+	return "Awaiting bash approval"
+}
+
 // updateWakeSource updates turnEventContext's wake source for both real bots
 // and child tasks, reusing isHumanUserEvent as the single human-input
 // classifier.
@@ -314,22 +324,58 @@ func (e *Engine) podForGate(tc *toolCtx) (model.Pod, error) {
 	return pod, nil
 }
 
-// checkBashApprovalGate evaluates a bash or monitor command against the Pod's
+// refuseProtectedOutput is for the tools that save an image under a name the bot gives. An
+// image is of no use as a control file, so where write_file would ask they refuse.
+func (e *Engine) refuseProtectedOutput(tc *toolCtx, file string) error {
+	pod, err := e.podForGate(tc)
+	if err != nil {
+		return err
+	}
+	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
+		return nil
+	}
+	policy := *pod.BashApprovalPolicy
+	policy.Rules = nil // a rule for write_file is not for images
+	dec, err := e.bashGate().Evaluate(tc.ctx, bashgate.EvalRequest{
+		Tool: model.BashApprovalToolWriteFile, Path: file, Cwd: resolveToolCwd("", tc.bot.DefaultCwd), HumanStarted: tc.wakeSource.HumanStarted,
+		Policy: policy, PodEnv: tc.pod.Env, BotEnv: tc.bot.Env,
+	})
+	if err != nil {
+		return fmt.Errorf("approval gate evaluation failed: %w", err)
+	}
+	if dec.Action == bashgate.ActionAllow {
+		return nil
+	}
+	why := dec.OpaqueReason
+	if why == "" {
+		why = strings.TrimSuffix(dec.Reason, ".")
+	}
+	return fmt.Errorf("an image is not saved there: %s. Save it under another name, or give no path", why)
+}
+
+// checkBashApprovalGate evaluates a bash or monitor command, or a file write, against the Pod's
 // current approval policy. If the command must ask, it persists a durable
 // bash_approvals row, sets tc.approvalOut, and returns the serialized
 // BashApprovalPrompt JSON with gated=true.
 func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPayload) (string, bool, error) {
+	promptJSON, gated, _, err := e.checkGate(tc, payload)
+	return promptJSON, gated, err
+}
+
+// checkGate also reports whether it was a rule that allowed the call.
+func (e *Engine) checkGate(tc *toolCtx, payload model.BashApprovalPayload) (promptJSON string, gated, byRule bool, err error) {
 	pod, err := e.podForGate(tc)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
-		return "", false, nil
+		return "", false, false, nil
 	}
 
 	policy := *pod.BashApprovalPolicy
 	dec, err := e.bashGate().Evaluate(tc.ctx, bashgate.EvalRequest{
 		Command:      payload.Command,
+		Path:         payload.FilePath,
 		Cwd:          payload.Cwd,
 		Tool:         payload.Tool,
 		Background:   payload.Background,
@@ -339,15 +385,15 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		BotEnv:       tc.bot.Env,
 	})
 	if err != nil {
-		return "", false, fmt.Errorf("approval gate evaluation failed: %w", err)
+		return "", false, false, fmt.Errorf("approval gate evaluation failed: %w", err)
 	}
 	if dec.Action == bashgate.ActionAllow {
-		return "", false, nil
+		return "", false, dec.MatchedRulePattern != "", nil
 	}
 
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
-		return "", false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
+		return "", false, false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
 	}
 
 	// Synchronously expire any overdue pending row for this bot before creating
@@ -397,7 +443,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		CreatedAt:     now,
 	})
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 
 	e.publishPodApprovalCountUpdate(tc.ctx, pod.ID)
@@ -405,7 +451,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 	prompt := apr.ToPrompt()
 	tc.approvalOut = &prompt
 	b, _ := json.Marshal(prompt)
-	return string(b), true, nil
+	return string(b), true, false, nil
 }
 
 // ResolveBashApproval processes an operator's Approve or Deny click for a
@@ -643,19 +689,30 @@ func (e *Engine) publishApprovalRecord(rec *model.BashApprovalRecord) {
 	}
 }
 
+// approvalNoun is what an approval is for, in what the bot is told.
+func approvalNoun(p model.BashApprovalPayload) string {
+	if model.IsFileWriteTool(p.Tool) {
+		return "file write"
+	}
+	return "command"
+}
+
+func capitalized(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
+
 func formatDenyNotice(apr model.BashApproval, who, reason string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Command approval (%s, tool=%s) was refused by %s and did NOT run.", apr.ID, apr.Payload.Tool, who)
+	fmt.Fprintf(&b, "%s approval (%s, tool=%s) was refused by %s and did NOT run.", capitalized(approvalNoun(apr.Payload)), apr.ID, apr.Payload.Tool, who)
 	if strings.TrimSpace(reason) != "" {
 		fmt.Fprintf(&b, " Reason: %s", strings.TrimSpace(reason))
 	}
-	fmt.Fprintf(&b, "\nRefused command (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+	fmt.Fprintf(&b, "\nRefused %s (cwd=%s): %s", approvalNoun(apr.Payload), apr.Payload.Cwd, apr.Payload.Command)
 	return b.String()
 }
 
 func formatExpiryNotice(apr model.BashApproval) string {
-	return fmt.Sprintf("Command approval (%s, tool=%s) timed out, not approved; the command did NOT run.\nExpired command (cwd=%s): %s",
-		apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
+	noun := approvalNoun(apr.Payload)
+	return fmt.Sprintf("%s approval (%s, tool=%s) timed out, not approved; the %s did NOT run.\nExpired %s (cwd=%s): %s",
+		capitalized(noun), apr.ID, apr.Payload.Tool, noun, noun, apr.Payload.Cwd, apr.Payload.Command)
 }
 
 // executePendingApprovedEvents executes any approved EventBashApprovalResponse
@@ -727,11 +784,13 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 				svcCtx = podsvc.WithApprovalTime(turnCtx, *apr.DecidedAt)
 			}
 			output, runErr = e.executeApprovedPodServices(svcCtx, freshPod, apr.Payload)
+		case model.BashApprovalToolWriteFile, model.BashApprovalToolEditFile:
+			output, runErr = e.runFileWrite(turnCtx, freshPod, bot, apr.Payload, true)
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
 		var body strings.Builder
-		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
+		fmt.Fprintf(&body, "Approved %s (%s, tool=%s, cwd=%s) approved by %s:\n", approvalNoun(apr.Payload), apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
 		if runErr != nil {
 			fmt.Fprintf(&body, "error: %v", runErr)
 		} else {
@@ -770,6 +829,11 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		e.setExecuting(p.ApprovalID, false)
 		if serr != nil {
 			return false, ranApproved, serr
+		}
+		if runErr != nil && model.IsFileWriteTool(apr.Payload.Tool) {
+			// The card says "approved" and nothing of how it went, which for a write is
+			// all there is to know: it now says that the write failed.
+			e.appendApprovalDecisionMessage(ctx, apr, model.BashApprovalVerdictFailed, apr.DecidedBy, now, runErr.Error(), "")
 		}
 	}
 	return executedOrOther, ranApproved, nil
@@ -852,9 +916,10 @@ func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStor
 	if err := aprStore.CancelUnstartedBashApproval(ctx, p.ApprovalID, *ev, "system:not_started", now, func(apr model.BashApproval) *model.BashApprovalRecord {
 		apr.BotID, apr.PodID, apr.Status = ev.BotID, ev.PodID, model.BashApprovalStatusCancelled
 		apr.Payload.ChainID, apr.Payload.HopCount = ev.ChainID, ev.HopCount
-		body := fmt.Sprintf("Approved command (%s) did NOT run: %s.", apr.ID, why)
+		noun := approvalNoun(apr.Payload)
+		body := fmt.Sprintf("Approved %s (%s) did NOT run: %s.", noun, apr.ID, why)
 		if apr.Payload.Command != "" {
-			body += fmt.Sprintf("\nCommand (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+			body += fmt.Sprintf("\n%s (cwd=%s): %s", capitalized(noun), apr.Payload.Cwd, apr.Payload.Command)
 		}
 		e.addNotice(&rec, *ev, p, pod, apr, p.Sender, body, now)
 		return &rec
@@ -1027,6 +1092,7 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 	}
 	evalReq := bashgate.EvalRequest{
 		Command:      payload.Command,
+		Path:         payload.FilePath,
 		Cwd:          payload.Cwd,
 		Tool:         payload.Tool,
 		Background:   payload.Background,
@@ -1208,8 +1274,9 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 		var rec model.BashApprovalRecord
 		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID, func(apr model.BashApproval) *model.BashApprovalRecord {
 			if !skipWake {
-				e.addRefusal(&rec, pod, apr, "ratchet", fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart, a lock of its Pod or a database error while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
-					apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command), now)
+				noun := approvalNoun(apr.Payload)
+				e.addRefusal(&rec, pod, apr, "ratchet", fmt.Sprintf("Approved %s (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart, a lock of its Pod or a database error while running; do not assume it completed or re-run without checking.\nInterrupted %s: %s",
+					noun, apr.ID, apr.Payload.Tool, apr.Payload.Cwd, noun, apr.Payload.Command), now)
 			}
 			return &rec
 		}); err != nil {

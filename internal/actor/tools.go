@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
@@ -346,9 +347,9 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 	case "configure_avatar":
 		return e.toolConfigureAvatar(tc, args)
 	case "write_file":
-		return e.toolWriteFile(*tc, args)
+		return e.toolWriteFile(tc, args)
 	case "edit_file":
-		return e.toolEditFile(*tc, args)
+		return e.toolEditFile(tc, args)
 	case "show_file":
 		return e.toolShowFile(tc, args)
 	case "show_preview":
@@ -715,6 +716,11 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	if cleanOut == "/workspace/.ratchet" || strings.HasPrefix(cleanOut, "/workspace/.ratchet/") {
 		return "", fmt.Errorf("output_path must stay inside /workspace")
 	}
+	if strArg(args, "output_path") != "" {
+		if err := e.refuseProtectedOutput(tc, cleanOut); err != nil {
+			return "", err
+		}
+	}
 
 	// Optional reference image (image-to-image edit / UV template repaint).
 	var refImage []byte
@@ -871,45 +877,83 @@ func normalizeWorkspaceEventPath(bot model.Bot, rawPath string) string {
 	return filepath.Clean(p)
 }
 
-func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) {
-	path := strArg(args, "path")
-	content := strArg(args, "content")
-	if strings.TrimSpace(path) == "" {
-		return "", fmt.Errorf("path is required")
+func (e *Engine) toolWriteFile(tc *toolCtx, args map[string]any) (string, error) {
+	w := model.BashApprovalPayload{
+		Tool:        model.BashApprovalToolWriteFile,
+		FilePath:    strArg(args, "path"),
+		FileContent: strArg(args, "content"),
+		FileAppend:  boolArg(args, "append", false),
 	}
-	cleanPath := normalizeWorkspaceEventPath(tc.bot, path)
-	if boolArg(args, "append", false) {
-		existing, rerr := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, path, 16*1024*1024)
+	return e.gatedFileWrite(tc, w)
+}
+
+func (e *Engine) toolEditFile(tc *toolCtx, args map[string]any) (string, error) {
+	w := model.BashApprovalPayload{
+		Tool:            model.BashApprovalToolEditFile,
+		FilePath:        strArg(args, "path"),
+		EditTarget:      strArg(args, "target"),
+		EditReplacement: strArg(args, "replacement"),
+	}
+	if w.EditTarget == "" {
+		return "", fmt.Errorf("target is required")
+	}
+	return e.gatedFileWrite(tc, w)
+}
+
+// gatedFileWrite writes at once, or after the owner's approval when the file is one
+// that the gate protects.
+func (e *Engine) gatedFileWrite(tc *toolCtx, w model.BashApprovalPayload) (string, error) {
+	if err := bashgate.CheckFilePath(w.Tool, w.FilePath); err != nil {
+		return "", err
+	}
+	w.Command = bashgate.FileWriteCommand(w.Tool, w.FilePath)
+	w.Cwd = resolveToolCwd("", tc.bot.DefaultCwd)
+	promptJSON, gated, byRule, err := e.checkGate(tc, w)
+	if err != nil {
+		return "", err
+	}
+	if gated {
+		return promptJSON, nil
+	}
+	return e.runFileWrite(tc.ctx, tc.pod, tc.bot, w, byRule)
+}
+
+// runFileWrite does what w says and nothing else, now or after an approval. With exact
+// (the owner or a rule allowed this path) it fails if a link leads the path elsewhere.
+func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot, w model.BashApprovalPayload, exact bool) (string, error) {
+	write, edit := e.deps.Sandbox.WriteFile, e.deps.Sandbox.EditFile
+	if exact {
+		write, edit = e.deps.Sandbox.WriteFileExact, e.deps.Sandbox.EditFileExact
+	}
+	path, result := w.FilePath, "Edit applied."
+	switch {
+	case w.Tool == model.BashApprovalToolEditFile:
+		if err := edit(ctx, pod, path, w.EditTarget, w.EditReplacement); err != nil {
+			return "", err
+		}
+	case w.FileAppend:
+		existing, rerr := e.deps.Sandbox.ReadFileBytes(ctx, pod, path, 16*1024*1024)
 		if rerr != nil {
-			le := strings.ToLower(rerr.Error())
-			// Fail only on a locked pod or a path-validation / permission error;
-			// treat file-not-found as an empty file so append=true creates it.
-			if errors.Is(rerr, model.ErrPodLocked) || strings.Contains(le, "outside") || strings.Contains(le, "locked") {
-				return "", rerr
+			// Only a missing file counts as an empty one: after any other error the write
+			// would replace what could not be read.
+			if !errors.Is(rerr, model.ErrWorkspaceNotFound) {
+				return "", fmt.Errorf("nothing was appended, as the file could not be read: %w", rerr)
 			}
 			existing = nil
 		}
-		combined := string(existing) + content
-		if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, combined); err != nil {
+		combined := string(existing) + w.FileContent
+		if err := write(ctx, pod, path, combined); err != nil {
 			return "", err
 		}
-		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{cleanPath}, "write_file")
-		return fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(content), path, len(combined)), nil
+		result = fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(w.FileContent), path, len(combined))
+	default:
+		if err := write(ctx, pod, path, w.FileContent); err != nil {
+			return "", err
+		}
+		result = fmt.Sprintf("Wrote %d bytes to %s.", len(w.FileContent), path)
 	}
-	if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, content); err != nil {
-		return "", err
-	}
-	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{cleanPath}, "write_file")
-	return fmt.Sprintf("Wrote %d bytes to %s.", len(content), path), nil
-}
-
-func (e *Engine) toolEditFile(tc toolCtx, args map[string]any) (string, error) {
-	rawPath := strArg(args, "path")
-	if err := e.deps.Sandbox.EditFile(tc.ctx, tc.pod, rawPath, strArg(args, "target"), strArg(args, "replacement")); err != nil {
-		return "", err
-	}
-	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{normalizeWorkspaceEventPath(tc.bot, rawPath)}, "edit_file")
-	return "Edit applied.", nil
+	e.publishWorkspaceChanged(pod, bot.ID, []string{normalizeWorkspaceEventPath(bot, path)}, w.Tool)
+	return result, nil
 }
 
 // parseShowFileFragment interprets a trailing `#fragment` stripped from a
@@ -1400,6 +1444,11 @@ func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, erro
 	captureScreenshot, screenshotPath, err := parseShowPreviewScreenshotArg(args["screenshot"], tc.bot.DefaultCwd)
 	if err != nil {
 		return "", err
+	}
+	if screenshotPath != "" {
+		if err := e.refuseProtectedOutput(tc, screenshotPath); err != nil {
+			return "", err
+		}
 	}
 
 	fullPage, err := optionalStrictBoolArg(args, "full_page", false)

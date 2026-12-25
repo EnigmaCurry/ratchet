@@ -3,9 +3,11 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -201,6 +203,52 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &d)
 		if d.Action != want {
 			t.Errorf("Pod %s: %d %s, want %s", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+
+	// A file tool instead of a command.
+	for body, want := range map[string]string{
+		`{"tool":"write_file","path":"/workspace/home/.ssh/config"%s}`:                       "ask",
+		`{"tool":"edit_file","path":"/workspace/main.go","human_started":false%s}`:           "allow",
+		`{"tool":"write_file","path":"~/.ssh/config"%s}`:                                     "",
+		`{"tool":"edit_file","path":"/etc/gitconfig"%s}`:                                     "",
+		`{"tool":"write_file"%s}`:                                                            "",
+		`{"tool":"write_file","path":" ","command":"ls"%s}`:                                  "",
+		`{"tool":"monitor","command":"ls"%s}`:                                                "",
+		`{"tool":"bash","command":"ls"%s}`:                                                   "allow",
+		`{"tool":"write_file","path":"/workspace/.git/config","command":"echo hello"%s}`:     "ask",
+		`{"tool":"edit_file","path":"/workspace/a/../r/.git/config","human_started":true%s}`: "ruled",
+	} {
+		rules := ""
+		if want == "ruled" {
+			rules, want = `{"action":"allow","pattern":"edit_file /workspace/r/.git/config"}`, "allow"
+		}
+		rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bash-approval-policy/test", fmt.Sprintf(body, `,"policy":{"mode":"rules","rules":[`+rules+`]}`))
+		var d bashgate.Decision
+		_ = json.Unmarshal(rec.Body.Bytes(), &d)
+		if string(d.Action) != want || (rec.Code == http.StatusOK) != (want != "") {
+			t.Errorf("%s: %d %s, want %q", body, rec.Code, rec.Body.String(), want)
+		}
+	}
+
+	// The same paths and answers as the tool: TestFilePathsAsTested in internal/actor.
+	var paths map[string]string
+	if raw, err := os.ReadFile("../bashgate/testdata/file-paths.json"); err != nil || json.Unmarshal(raw, &paths) != nil || len(paths) < 20 {
+		t.Fatal("no paths", err)
+	}
+	for _, mode := range []string{"rules", "all"} {
+		for path, want := range paths {
+			body, _ := json.Marshal(map[string]any{"tool": "write_file", "path": path, "policy": map[string]any{"mode": mode, "rules": []any{}}})
+			rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bash-approval-policy/test", string(body))
+			got := "refuse"
+			if rec.Code == http.StatusOK {
+				var d bashgate.Decision
+				_ = json.Unmarshal(rec.Body.Bytes(), &d)
+				got = string(d.Action)
+			}
+			if got != want {
+				t.Errorf("%s %q: %d %s, want %s", mode, path, rec.Code, rec.Body.String(), want)
+			}
 		}
 	}
 

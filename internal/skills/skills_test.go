@@ -903,6 +903,12 @@ func (s *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, conten
 func (s *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
 	return nil
 }
+func (s *fakeSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return nil
+}
+func (s *fakeSandbox) EditFileExact(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return nil
+}
 func (s *fakeSandbox) ReadRawFileIfActive(ctx context.Context, pod model.Pod, path string) (string, bool, error) {
 	return "", false, nil
 }

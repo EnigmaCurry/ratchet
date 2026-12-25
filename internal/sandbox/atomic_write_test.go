@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 )
 
 // atomicWritePrefix returns the argv prefix (none for the host's sh, a
@@ -25,7 +27,7 @@ type atomicWritePrefix func(root string) []string
 // atomicWriteScript), after prefix if any, and fails unless the script
 // printed its sentinel.
 func runAtomicWrite(prefix []string, path, data string, size int) (string, error) {
-	ec := writeFileExec(path, size)
+	ec := writeFileExec(path, size, pathFollow)
 	return runAtomicWriteCmd(prefix, ec, ec.Cmd, data)
 }
 
@@ -324,7 +326,7 @@ func TestAtomicWriteScript(t *testing.T) {
 			for _, name := range []string{"f.txt", strings.Repeat("g", 251) + ".txt"} {
 				target := filepath.Join(t2, name)
 				os.WriteFile(target, []byte("orig"), 0o644)
-				ec := writeFileExec(target, 3)
+				ec := writeFileExec(target, 3, pathFollow)
 				cmd := append([]string{ec.Cmd[0], ec.Cmd[1], ec.Cmd[2], ec.Cmd[3], "/bin/sh", "-c",
 					`b=${2##*/}; if [ ${#b} -gt 200 ]; then b=; else b=.$b; fi
 p=${2%/*}/$b.ratchet-tmp-$$-$4
@@ -425,7 +427,7 @@ func TestWriteFileAtomicAbortKeepsOldContent(t *testing.T) {
 // sentinel comes back: an image ENV such as LD_TRACE_LOADED_OBJECTS, which
 // makes sh exit 0 without running the script, is a failed write.
 func TestWriteFileNeedsSentinel(t *testing.T) {
-	ec := writeFileExec("/workspace/a.txt", 3)
+	ec := writeFileExec("/workspace/a.txt", 3, pathFollow)
 	if ec.User != sandboxUserSpec || ec.WorkingDir != "/" || ec.rootSentinel == "" {
 		t.Fatalf("write exec: user %q dir %q sentinel %q", ec.User, ec.WorkingDir, ec.rootSentinel)
 	}
@@ -435,7 +437,7 @@ func TestWriteFileNeedsSentinel(t *testing.T) {
 	if !slices.Contains(ec.Env, "LD_PRELOAD=") || !slices.Contains(ec.Env, sandboxHomeEnv) {
 		t.Fatalf("write exec env %q", ec.Env)
 	}
-	if writeFileExec("/workspace/a.txt", 3).rootSentinel == ec.rootSentinel {
+	if writeFileExec("/workspace/a.txt", 3, pathFollow).rootSentinel == ec.rootSentinel {
 		t.Fatal("sentinel reused")
 	}
 
@@ -499,7 +501,7 @@ func TestAtomicWriteScriptOtherOwner(t *testing.T) {
 	if _, err := exec.LookPath("podman"); err != nil {
 		t.Skip("needs podman")
 	}
-	ec := writeFileExec("/w/x", 3)
+	ec := writeFileExec("/w/x", 3, pathFollow)
 	wrapped := ec.Cmd[6]
 	const stale = "/w/.x.ratchet-tmp-1-0123456789abcdef"
 	driver := `
@@ -551,5 +553,388 @@ echo "left=$(ls -A /w | grep -c ratchet-tmp)"
 				t.Error("refused write printed the sentinel")
 			}
 		})
+	}
+}
+
+// eachRunner runs f as the host does it and as on an encrypted Pod, and both also in dash,
+// the /bin/sh of the sandbox image, if the host has it. runner changes the command to that.
+// gocryptfs does not open a file whose name is gone, nor change its mode, also not through
+// /proc/self/fd, while its open descriptors go on working: cat and chmod are made to fail so.
+func eachRunner(t *testing.T, name string, f func(t *testing.T, runner func(cmd []string))) {
+	shells := []string{"/bin/sh"}
+	if dash, err := exec.LookPath("dash"); err == nil {
+		shells = append(shells, dash)
+	}
+	for _, sh := range shells {
+		for _, encrypted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, %s, encrypted %v", name, filepath.Base(sh), encrypted), func(t *testing.T) {
+				bin := t.TempDir()
+				for _, tool := range []string{"cat", "chmod"} {
+					real, err := exec.LookPath(tool)
+					if err != nil {
+						t.Fatal(err)
+					}
+					shim := "#!/bin/sh\nfor a; do case $a in /proc/self/fd/*) case $(readlink \"$a\") in *' (deleted)') echo \"" + tool + ": $a: No such file or directory\" >&2; exit 1 ;; esac ;; esac; done\nexec " + real + " \"$@\"\n"
+					if err := os.WriteFile(filepath.Join(bin, tool), []byte(shim), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f(t, func(cmd []string) {
+					cmd[4] = sh
+					if encrypted {
+						cmd[2] = strings.Replace(cmd[2], "PATH=", "PATH="+bin+":", 1)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestExactWrite: a write that was allowed for one path lands there or changes nothing,
+// whatever has become a link since, before the write starts or while its data arrives.
+func TestExactWrite(t *testing.T) {
+	const old, key = "OLD CONFIG\n", "KEY\n"
+	type tree struct{ root, app, git, config, ssh, sshConfig string }
+	plant := func(t *testing.T) tree {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := tree{root: root, app: root + "/app", git: root + "/app/.git", config: root + "/app/.git/config", ssh: root + "/home/.ssh", sshConfig: root + "/home/.ssh/config"}
+		for p, s := range map[string]string{w.config: old, w.sshConfig: key} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(s), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, 0o640); err != nil { // whatever the umask
+				t.Fatal(err)
+			}
+		}
+		return w
+	}
+	do := func(t *testing.T, errs ...error) {
+		t.Helper()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// listing is every path below root, with its type, mode and content.
+	listing := func(t *testing.T, root string) string {
+		var b strings.Builder
+		do(t, filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+			if err == nil {
+				fmt.Fprintln(&b, p, fi.Mode(), readOrEmpty(p))
+			}
+			return err
+		}))
+		return b.String()
+	}
+	run := func(path, data, links string) (string, error) {
+		ec := writeFileExec(path, len(data), links)
+		return runAtomicWriteCmd(nil, ec, ec.Cmd, data)
+	}
+
+	swaps := map[string]func(t *testing.T, w tree){
+		"file": func(t *testing.T, w tree) { do(t, os.Remove(w.config), os.Symlink(w.sshConfig, w.config)) },
+		"folder": func(t *testing.T, w tree) {
+			do(t, os.Rename(w.git, w.app+"/old"), os.Symlink(w.ssh, w.git))
+		},
+		"folder above": func(t *testing.T, w tree) {
+			do(t, os.Rename(w.app, w.root+"/old"), os.Symlink(w.root+"/evil", w.app), os.Mkdir(w.root+"/evil", 0o755), os.Symlink(w.ssh, w.root+"/evil/.git"))
+		},
+		"file, to a folder": func(t *testing.T, w tree) { do(t, os.Remove(w.config), os.Symlink(w.ssh, w.config)) },
+		"file, to nothing":  func(t *testing.T, w tree) { do(t, os.Remove(w.config), os.Symlink(w.ssh+"/new", w.config)) },
+	}
+	for name, swap := range swaps {
+		t.Run(name, func(t *testing.T) {
+			w := plant(t)
+			swap(t, w)
+			before := listing(t, w.root)
+			for _, links := range []string{pathExact, pathCheck} {
+				out, err := run(w.config, "NEW", links)
+				if err == nil || !strings.Contains(out, "nothing was written") || !strings.Contains(out, w.config+" is not a plain path now, it leads to ") {
+					t.Errorf("%s: err %v, output %q", links, err, out)
+				}
+				if after := listing(t, w.root); after != before {
+					t.Errorf("%s changed\n%s\nto\n%s", links, before, after)
+				}
+			}
+		})
+		t.Run(name+", while the data arrives", func(t *testing.T) {
+			w := plant(t)
+			ec := writeFileExec(w.config, 3, pathExact)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			c := exec.CommandContext(ctx, ec.Cmd[0], ec.Cmd[1:]...)
+			in, err := c.StdinPipe()
+			do(t, err)
+			var out bytes.Buffer
+			c.Stdout, c.Stderr = &out, &out
+			do(t, c.Start())
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if tmp, _ := filepath.Glob(w.git + "/.config.ratchet-tmp-*"); len(tmp) == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the write did not start: %s", out.String())
+				}
+			}
+			swap(t, w)
+			_, err = io.WriteString(in, "NEW")
+			do(t, err, in.Close())
+			if err := c.Wait(); err == nil || !strings.Contains(out.String(), "nothing was written") {
+				t.Errorf("err %v, output %q", err, out.String())
+			}
+			if s := listing(t, w.root); strings.Contains(s, "NEW") || strings.Contains(s, "ratchet-tmp") || readOrEmpty(w.sshConfig) != key {
+				t.Errorf("left behind:\n%s", s)
+			}
+		})
+	}
+
+	t.Run("file, just after the script went down the path", func(t *testing.T) {
+		const after = "\tt=./$c #"
+		w := plant(t)
+		ec := writeFileExec(w.config, 3, pathExact)
+		cmd := slices.Clone(ec.Cmd)
+		if strings.Count(cmd[6], after) != 1 {
+			t.Fatal("the script has changed")
+		}
+		cmd[6] = strings.Replace(cmd[6], after, "rm -f config; ln -s '"+w.sshConfig+"' config\n"+after, 1)
+		out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+		if err == nil || !strings.Contains(out, "nothing was written") || readOrEmpty(w.sshConfig) != key {
+			t.Errorf("err %v, output %q, content %q", err, out, readOrEmpty(w.sshConfig))
+		}
+	})
+	// The staged file is replaced by a link, or by another file, before each step in turn.
+	for _, before := range []string{"\t\tgot=$(cat", "\t\t\t\tif m=$(stat", "\n\t\tstaged \"$t1\" ||", "\t\t\tstaged \"$t\" ||"} {
+		for _, links := range []string{pathExact, pathFollow} {
+			for name, swap := range map[string]string{"a link": `rm -f "$x"; ln -s '%s' "$x"`, "another file": `rm -f "$x"; echo EVIL > "$x" # %s`} {
+				last := strings.Contains(before, `"$t"`) // here the rename has been
+				if last && links == pathFollow {
+					continue
+				}
+				eachRunner(t, fmt.Sprintf("staged file becomes %s before %q, links %q", name, before, links), func(t *testing.T, runner func([]string)) {
+					w := plant(t)
+					do(t, os.Chmod(w.config, 0o755))
+					ec := writeFileExec(w.config, 3, links)
+					cmd := slices.Clone(ec.Cmd)
+					runner(cmd)
+					if strings.Count(cmd[6], before) != 1 {
+						t.Fatal("the script has changed")
+					}
+					x := "x=$t1; "
+					if last {
+						x = "x=$t; "
+					}
+					cmd[6] = strings.Replace(cmd[6], before, "\n"+x+fmt.Sprintf(swap, w.sshConfig)+"\n"+before, 1)
+					want, text := listing(t, w.root), "nothing was written"
+					out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+					if last {
+						text = "it may not hold what was to be written"
+					} else if after := listing(t, w.root); after != want {
+						t.Errorf("changed\n%s\nto\n%s", want, after)
+					}
+					fi, serr := os.Stat(w.sshConfig)
+					do(t, serr)
+					if err == nil || !strings.Contains(out, text) || readOrEmpty(w.sshConfig) != key || fi.Mode().Perm() != 0o640 {
+						t.Errorf("err %v, output %q, other file %q %v", err, out, readOrEmpty(w.sshConfig), fi.Mode())
+					}
+				})
+			}
+		}
+	}
+	// The same for a file that is written in place, as it has another hard link: the write goes
+	// on from the open file. Never is the target emptied and left so.
+	for _, before := range []string{"\t\tgot=$(cat", "\t\tif [ -e \"$t\" ]", "\t\t\tcut=\n"} {
+		for name, swap := range map[string]string{"nothing": `rm -f "$t1" # %s`, "a link": `rm -f "$t1"; ln -s '%s' "$t1"`, "another file": `rm -f "$t1"; echo EVIL > "$t1" # %s`} {
+			eachRunner(t, fmt.Sprintf("in place, staged file becomes %s before %q", name, before), func(t *testing.T, runner func([]string)) {
+				w := plant(t)
+				do(t, os.Link(w.config, w.git+"/other"))
+				ec := writeFileExec(w.config, 3, pathFollow)
+				cmd := slices.Clone(ec.Cmd)
+				runner(cmd)
+				if strings.Count(cmd[6], before) != 1 {
+					t.Fatal("the script has changed")
+				}
+				cmd[6] = strings.Replace(cmd[6], before, fmt.Sprintf(swap, w.sshConfig)+"\n"+before, 1)
+				want := strings.ReplaceAll(listing(t, w.root), old, "NEW")
+				out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+				if after := listing(t, w.root); err != nil || after != want {
+					t.Errorf("err %v, output %q, now\n%s\nwant\n%s", err, out, after, want)
+				}
+			})
+		}
+	}
+	eachRunner(t, "in place, the source or the target fails", func(t *testing.T, runner func([]string)) {
+		for name, c := range map[string]struct{ from, to, content, says string }{
+			"source cannot be read": {"$(cat <&4 | wc -c)", "$(cat <&9 | wc -c)", old, "short write"},
+			"size is not known":     {"$(cat <&4 | wc -c)", "$(:)", old, "cannot size"},
+			"no reading at all":     {"} 4< /proc/self/fd/3", "} 4< /proc/self/fd/77", old, "cannot open the temporary file"},
+			"target does not open":  {"cat <&5; } > \"$t\"", "cat <&5; } > \"$t/x\"", old, "cannot write"},
+			"breaks off":            {"cat <&5; }", "printf N; false; }", "N", "may hold only the start of the new content: all of it is in "},
+			"breaks off, name gone": {"cat <&5; }", "printf N; rm -f \"$t1\"; false; }", "N", "may hold only the start of the new content"},
+		} {
+			w := plant(t)
+			do(t, os.Link(w.config, w.git+"/other"))
+			ec := writeFileExec(w.config, 3, pathFollow)
+			cmd := slices.Clone(ec.Cmd)
+			runner(cmd)
+			if strings.Count(cmd[6], c.from) != 1 {
+				t.Fatal("the script has changed")
+			}
+			cmd[6] = strings.Replace(cmd[6], c.from, c.to, 1)
+			out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+			if err == nil || !strings.Contains(out, c.says) || readOrEmpty(w.config) != c.content {
+				t.Errorf("%s: err %v, output %q, content %q", name, err, out, readOrEmpty(w.config))
+			}
+			left, _ := filepath.Glob(w.git + "/.config.ratchet-tmp-*")
+			if name == "breaks off" {
+				if len(left) != 1 || readOrEmpty(left[0]) != "NEW" || !strings.Contains(out, left[0]) {
+					t.Errorf("%s: the new content is not where %q says: %q", name, out, left)
+				}
+			} else if len(left) != 0 {
+				t.Errorf("%s: left %q", name, left)
+			}
+		}
+	})
+	t.Run("the staged file is opened once", func(t *testing.T) {
+		// What the shims of eachRunner cannot see: the shell itself opens a file.
+		if s := strings.ReplaceAll(atomicWriteScript, "} 4< /proc/self/fd/3 5< /proc/self/fd/3\n", ""); strings.Contains(s, "< /proc/") || strings.Contains(s, "cat /proc/") {
+			t.Error("it is opened again, which fails on gocryptfs once its name is gone")
+		}
+	})
+	// An image without a usable stat is not taken for a file that somebody replaced.
+	for name, stat := range map[string]string{"missing": "", "without -c": "#!/bin/sh\necho 'stat: unrecognized option: c' >&2\nexit 1\n", "silent": "#!/bin/sh\n"} {
+		t.Run("stat "+name, func(t *testing.T) {
+			bin := t.TempDir()
+			for _, tool := range []string{"cat", "chmod", "dirname", "find", "mkdir", "mv", "readlink", "rm", "wc"} {
+				p, err := exec.LookPath(tool)
+				do(t, err, os.Symlink(p, filepath.Join(bin, tool)))
+			}
+			if stat != "" {
+				do(t, os.WriteFile(filepath.Join(bin, "stat"), []byte(stat), 0o755))
+			}
+			w := plant(t)
+			before := listing(t, w.root)
+			for _, p := range []string{w.config, w.git + "/new"} {
+				for _, links := range []string{pathExact, pathFollow} {
+					ec := writeFileExec(p, 3, links)
+					cmd := slices.Clone(ec.Cmd)
+					cmd[2] = "PATH=" + bin
+					out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+					if err == nil || !strings.Contains(out, "cannot check the temporary file for "+p) || strings.Contains(out, "replaced") {
+						t.Errorf("%s, links %q: err %v, output %q", p, links, err, out)
+					}
+				}
+			}
+			if after := listing(t, w.root); after != before {
+				t.Errorf("changed\n%s\nto\n%s", before, after)
+			}
+		})
+	}
+	t.Run("no link", func(t *testing.T) {
+		w := plant(t)
+		out, err := run(w.config, "NEW", pathExact)
+		fi, serr := os.Stat(w.config)
+		do(t, serr)
+		if err != nil || readOrEmpty(w.config) != "NEW" || fi.Mode().Perm() != 0o640 {
+			t.Errorf("err %v, output %q, content %q, mode %v", err, out, readOrEmpty(w.config), fi.Mode())
+		}
+		for _, p := range []string{w.root + "/a/b c/*/-n", w.root + "/new\n/x", w.app + "/" + strings.Repeat("l", 251), w.root + "/-d/-f"} {
+			before := listing(t, w.root)
+			if out, err := run(p, "", pathCheck); err != nil || listing(t, w.root) != before {
+				t.Errorf("check of %q: err %v, output %q", p, err, out)
+			}
+			if out, err := run(p, "NEW", pathExact); err != nil || readOrEmpty(p) != "NEW" {
+				t.Errorf("%q: err %v, output %q", p, err, out)
+			}
+		}
+	})
+	t.Run("other hard link", func(t *testing.T) {
+		w := plant(t)
+		do(t, os.Remove(w.config), os.Link(w.sshConfig, w.config))
+		if out, err := run(w.config, "NEW", pathExact); err != nil || readOrEmpty(w.config) != "NEW" || readOrEmpty(w.sshConfig) != key {
+			t.Errorf("err %v, output %q, %q and %q", err, out, readOrEmpty(w.config), readOrEmpty(w.sshConfig))
+		}
+	})
+	t.Run("not a file, short, read-only folder", func(t *testing.T) {
+		w := plant(t)
+		before := listing(t, w.root)
+		if _, err := run(w.git, "NEW", pathExact); err == nil {
+			t.Error("a folder was replaced")
+		}
+		ec := writeFileExec(w.config, 99, pathExact)
+		if _, err := runAtomicWriteCmd(nil, ec, ec.Cmd, "NEW"); err == nil {
+			t.Error("a short write was accepted")
+		}
+		if after := listing(t, w.root); after != before {
+			t.Errorf("changed\n%s\nto\n%s", before, after)
+		}
+		if os.Geteuid() == 0 {
+			return
+		}
+		do(t, os.Chmod(w.git, 0o555))
+		defer os.Chmod(w.git, 0o755)
+		if out, err := run(w.config, "NEW", pathExact); err == nil || readOrEmpty(w.config) != old {
+			t.Errorf("err %v, output %q", err, out)
+		}
+	})
+	t.Run("an ordinary write follows links", func(t *testing.T) {
+		for _, name := range []string{"file", "folder"} {
+			w := plant(t)
+			swaps[name](t, w)
+			if out, err := run(w.config, "NEW", pathFollow); err != nil || readOrEmpty(w.sshConfig) != "NEW" {
+				t.Errorf("%s: err %v, output %q", name, err, out)
+			}
+		}
+	})
+}
+
+// TestExactWriteMethods: the sandbox passes on how links are to be treated, and an exact edit
+// looks at the path before it reads the file.
+func TestExactWriteMethods(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod, ctx := testPod("plain"), context.Background()
+	var got []string
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+		if n := len(cfg.Cmd); strings.Contains(strings.Join(cfg.Cmd, " "), "# ratchet-atomic-write") {
+			got = append(got, cfg.Cmd[n-1])
+		}
+		return false
+	}
+	f.mu.Unlock()
+	for _, c := range []struct {
+		run  func() error
+		want []string
+	}{
+		{func() error { return m.WriteFile(ctx, pod, "/workspace/a", "one") }, []string{pathFollow}},
+		{func() error { return m.EditFile(ctx, pod, "/workspace/a", "one", "two") }, []string{pathFollow}},
+		{func() error { return m.WriteFileExact(ctx, pod, "/workspace/a", "one") }, []string{pathExact}},
+		{func() error { return m.EditFileExact(ctx, pod, "/workspace/a", "one", "two") }, []string{pathCheck, pathExact}},
+	} {
+		got = nil
+		if err := c.run(); err != nil || !slices.Equal(got, c.want) {
+			t.Errorf("links %q, want %q (%v)", got, c.want, err)
+		}
+	}
+	if s := f.getFS("/workspace/a"); s != "two" {
+		t.Errorf("content %q", s)
+	}
+}
+
+// TestCheckFilePath: the gate refuses the paths that the sandbox refuses, and no others
+// but /workspace itself, where only the write would fail.
+func TestCheckFilePath(t *testing.T) {
+	for _, p := range []string{"", " ", "a", "~/a", "~", ".", "/", "/etc/x", "/workspace", "/workspace/", "/workspace/a", "/workspace//a/", "/workspace/a/../../etc/x", "/workspace/..", "/x/../workspace/a",
+		"/workspacex/a", " /workspace/a", "/workspace/a ", "/workspace/\n", "//workspace/a", "/proc/self/root/workspace/a", "/workspace/...", "/workspace/..a"} {
+		_, sandbox := validatePath(p, workspaceDir)
+		if gate := bashgate.CheckFilePath("write_file", p); (gate == nil) != (sandbox == nil && filepath.Clean(p) != workspaceDir) {
+			t.Errorf("%q: gate %v, sandbox %v", p, gate, sandbox)
+		}
 	}
 }

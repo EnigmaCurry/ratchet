@@ -265,6 +265,11 @@ func (e *Engine) runShaderTool(tc *toolCtx, args map[string]any, filmstrip bool)
 	if err != nil {
 		return "", err
 	}
+	if req.OutPath != "" {
+		if err := e.refuseProtectedOutput(tc, req.OutPath); err != nil {
+			return "", err
+		}
+	}
 	renderer, ok := e.deps.Sandbox.(model.ShaderRenderer)
 	if !ok {
 		return "", fmt.Errorf("shader rendering is not available on this server")

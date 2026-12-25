@@ -68,7 +68,7 @@ func (m *memSandbox) ReadFileBytes(_ context.Context, pod model.Pod, path string
 	defer m.mu.Unlock()
 	v, ok := m.files[pod.ID+":"+path]
 	if !ok {
-		return nil, fmt.Errorf("file not found: %s", path)
+		return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
 	}
 	data := []byte(v)
 	if maxBytes > 0 && len(data) > maxBytes {
@@ -146,6 +146,12 @@ func (m *memSandbox) WriteFileBytesIfActive(_ context.Context, pod model.Pod, pa
 	defer m.mu.Unlock()
 	m.files[pod.ID+":"+path] = string(data)
 	return true, nil
+}
+func (m *memSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return m.WriteFile(ctx, pod, path, content)
+}
+func (m *memSandbox) EditFileExact(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return m.EditFile(ctx, pod, path, target, replacement)
 }
 func (m *memSandbox) EditFile(_ context.Context, pod model.Pod, path, target, replacement string) error {
 	m.mu.Lock()

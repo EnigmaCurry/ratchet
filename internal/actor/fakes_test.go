@@ -2016,6 +2016,9 @@ func (s *fakeStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string)
 type fakeSandbox struct {
 	mu sync.Mutex
 
+	links       map[string]string // path -> where it leads, for exact writes
+	exactWrites []string
+
 	bashResult  model.BashResult
 	bashErr     error
 	onBash      func(model.BashRequest) (model.BashResult, error)
@@ -2122,7 +2125,7 @@ func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 	if v, ok := f.writtenFiles[path]; ok {
 		return []byte(v), nil
 	}
-	return nil, fmt.Errorf("sandbox: read %s: no such file", path)
+	return nil, fmt.Errorf("sandbox: read %s: %w", path, model.ErrWorkspaceNotFound)
 }
 
 // InspectSecretTarget implements model.SecretWorkspaceAccessor over writtenFiles.
@@ -2247,7 +2250,36 @@ func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, conten
 func (f *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if old, ok := f.writtenFiles[path]; ok {
+		if target == "" || !strings.Contains(old, target) {
+			return fmt.Errorf("sandbox: target not found in %s", path)
+		}
+		f.writtenFiles[path] = strings.ReplaceAll(old, target, replacement)
+	}
 	f.edited = append(f.edited, path)
+	return nil
+}
+func (f *fakeSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	if err := f.exact(path); err != nil {
+		return err
+	}
+	return f.WriteFile(ctx, pod, path, content)
+}
+func (f *fakeSandbox) EditFileExact(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	if err := f.exact(path); err != nil {
+		return err
+	}
+	return f.EditFile(ctx, pod, path, target, replacement)
+}
+
+// exact notes a write for exactly path, which fails if the test made path a link.
+func (f *fakeSandbox) exact(path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exactWrites = append(f.exactWrites, path)
+	if to := f.links[path]; to != "" {
+		return fmt.Errorf("sandbox: write %s failed (exit 1): it leads to %s", path, to)
+	}
 	return nil
 }
 func (f *fakeSandbox) ReadRawFileIfActive(ctx context.Context, pod model.Pod, path string) (string, bool, error) {

@@ -154,7 +154,17 @@ func (s *Server) handleTestPodBashApprovalPolicy(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Command) == "" {
+	tool := model.BashApprovalToolBash
+	if model.IsFileWriteTool(req.Tool) {
+		tool = req.Tool
+		if err := bashgate.CheckFilePath(tool, req.Path); err != nil { // the tool refuses it too
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if req.Tool != "" && req.Tool != tool {
+		writeError(w, http.StatusBadRequest, "tool must be bash, write_file or edit_file")
+		return
+	} else if strings.TrimSpace(req.Command) == "" {
 		writeError(w, http.StatusBadRequest, "command is required")
 		return
 	}
@@ -180,7 +190,8 @@ func (s *Server) handleTestPodBashApprovalPolicy(w http.ResponseWriter, r *http.
 
 	dec, err := bashgate.NewRuleEngine().Evaluate(r.Context(), bashgate.EvalRequest{
 		Command:      req.Command,
-		Tool:         model.BashApprovalToolBash,
+		Path:         req.Path,
+		Tool:         tool,
 		HumanStarted: humanStarted,
 		Policy:       policy,
 		PodEnv:       pod.Env,

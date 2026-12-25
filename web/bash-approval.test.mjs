@@ -14,6 +14,10 @@ import {
   parseBashApprovalDecision,
   computeBashApprovalState,
   formatDecisionBadge,
+  oneLineHTML,
+  decisionToast,
+  writeFailedToast,
+  approvedResultBadge,
   formatApprovalExpiry,
   formatWakeSourceBadge,
   renderBashApprovalCardHTML,
@@ -28,6 +32,7 @@ import {
   retiredRuleInfo,
   writerRuleNote,
   noEffectRuleNote,
+  fileRuleNote,
   reasonHTML,
   renderTestedCommandsHTML,
   hasHiddenChars,
@@ -465,7 +470,7 @@ test("the test box sends every line as written and shows the answer in a live re
   const res = fakeEl();
   const root = fakeEl({}, { "#pod-ba-test-cmd": cmd, "#pod-ba-test-result": res });
   const context = {
-    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, $: () => root,
+    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, oneLineHTML, $: () => root,
     collectPodBashApprovalDraftFromDOM: () => ({}),
     validateBashApprovalPolicyDraft: () => ({ ok: true, policy: { mode: "rules" } }),
     api: async (url, { body }) => (sent.push(body), { action: "ask", reason: "why", evaluations: [] }),
@@ -478,6 +483,28 @@ test("the test box sends every line as written and shows the answer in a live re
   await context.run("p1", root);
   assert.equal(sent.length, 1);
   assert.match(res.innerHTML, /Enter a command to test/);
+  // With a file tool chosen the text is a path.
+  const tool = fakeEl({ value: "edit_file" });
+  const both = fakeEl({}, { "#pod-ba-test-cmd": fakeEl({ value: "/workspace/.git/config\n" }), "#pod-ba-test-result": res, "#pod-ba-test-tool": tool });
+  await context.run("p1", both);
+  tool.value = "bash";
+  await context.run("p1", both);
+  assert.deepEqual(sent.splice(1).map(({ tool, path, command }) => ({ tool, path, command })), [
+    { tool: "edit_file", path: "/workspace/.git/config\n", command: undefined },
+    { tool: undefined, path: undefined, command: "/workspace/.git/config\n" },
+  ]);
+  // Every path goes out as written (the Go tests hold the server and the tools to the same
+  // list), and the box says so when that is hard to see.
+  tool.value = "write_file";
+  const paths = Object.keys(JSON.parse(fs.readFileSync(path.join(__dirname, "../internal/bashgate/testdata/file-paths.json"), "utf8"))).filter((p) => p.trim());
+  assert.ok(paths.length > 20);
+  for (const p of paths) {
+    both.querySelector("#pod-ba-test-cmd").value = p;
+    await context.run("p1", both);
+    assert.equal(sent.pop().path, p);
+    assert.equal(/Tested exactly this path/.test(res.innerHTML), p.trim() !== p, JSON.stringify(p));
+  }
+  assert.match(section, /<select id="pod-ba-test-tool"[^>]*>\s*<option value="bash">.*<option value="write_file">.*<option value="edit_file">/s);
   // An answer goes when the command changes, also one that is still on its way.
   context.clear(root);
   assert.equal(res.innerHTML, "");
@@ -619,12 +646,17 @@ test("app.js computeInterviewStepMap handles bash_approval_prompt with tool_call
 
 test("app.js eventBadge renders clean badges for bash_approval_response (B4 regression)", () => {
   const fnSrc = extractAppFunction(appJS, "eventBadge");
-  const sandbox = { esc: (s) => String(s || "") };
+  const sandbox = { esc: (s) => String(s || ""), approvedResultBadge };
   vm.runInNewContext(`${fnSrc}; this.eventBadge = eventBadge;`, sandbox);
 
   const ok = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Approved command (apr-1): exit_code: 0" }, {});
   assert.match(ok.badge, /Approved command output/);
   assert.doesNotMatch(ok.badge, />owner</);
+  const file = (tool, output, kind = "file write") => sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: `<event type="x">\nApproved ${kind} (apr-1, tool=${tool}, cwd=/workspace) approved by owner:\n${output}` }, {});
+  assert.match(file("write_file", "Wrote 3 bytes to /workspace/.npmrc.").badge, /system">🛡 Approved write_file result</);
+  assert.match(file("edit_file", "error: sandbox: write failed").badge, /error">🛡 Approved edit_file failed</);
+  assert.match(file("bash", "error: x", "command").badge, /Approved command output/);
+  assert.match(sandbox.eventBadge({ event_type: "bash_approval_response", content: "Approved file write (a, tool=write_file, cwd=/) was interrupted by a Ratchet daemon restart" }, {}).badge, /File write interrupted/);
 
   const denied = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Command approval (apr-1) was refused by owner" }, {});
   assert.match(denied.badge, /Approval refused/);
@@ -835,4 +867,129 @@ test("allow rules with wildcards are marked when they match a command that can w
   assert.equal(writerRuleNote({ action: "allow", pattern: "cp *", comment: "Added via Approve and always allow" }), null);
   assert.equal(writerRuleNote(null), null);
   assert.equal(writerRuleNote({ action: "allow", pattern: "" }), null);
+});
+
+test("the card of a file write shows the file and the change, and says what it leaves out", () => {
+  const base = { id: "a1", tool: "write_file", command: "write_file /workspace/.git/config", cwd: "/workspace", file_path: "/workspace/.git/config", mode: "rules", reason: "Writes to it.", can_always_allow: true, allow_pattern_exact_only: true, suggested_allow_pattern: "write_file /workspace/.git/config", created_at: "2026-12-24T00:00:00Z" };
+  const card = (p) => renderBashApprovalCardHTML({ ...base, ...p }, { botId: "b", active: true, isOwner: true });
+  const full = card({ file_texts: [{ kind: "content", text: "[core]\n<b>\n", chars: 11, lines: 2 }] });
+  assert.match(full, /File Write Approval/);
+  assert.match(full, /file: <code[^>]*>\/workspace\/\.git\/config<\/code>/);
+  assert.match(full, /Replaces the whole file/);
+  assert.match(full, /aria-label="New content"><code[^>]*>\[core\]\n&lt;b&gt;\n<\/code>/);
+  assert.match(full, /data-action="bash-approval-always-allow"/);
+  assert.match(full, /lets write_file write this file from now on, whatever it writes/);
+  assert.doesNotMatch(full, /cwd:|NOT shown|the rest of a longer script/);
+  assert.match(card({ file_append: true, file_texts: [{ kind: "content", text: "x", chars: 1, lines: 1 }] }), /Adds this text at the end.*text to add/s);
+
+  const edit = card({ tool: "edit_file", file_texts: [{ kind: "old", text: "a", chars: 1, lines: 1 }, { kind: "new", text: "", chars: 0 }] });
+  assert.match(edit, /in every place where it stands.*aria-label="Old text".*aria-label="New text".*The new text is empty/s);
+
+  const cut = card({ file_texts: [{ kind: "content", text: "a".repeat(8000), chars: 9000, cut: 1000, lines: 1 }] });
+  assert.match(cut, /The new content is longer than this box: 1 line, 9000 characters\. The last 1000 characters are NOT shown, and Approve covers them too\.<\/div>/);
+  assert.match(card({ file_texts: [{ kind: "content", text: "a".repeat(8000), chars: 9000, cut: 1000, cut_hidden: true, lines: 1 }] }), /Approve covers them too\. Hidden characters are among them\.<\/div>/);
+  assert.match(card({ file_texts: [{ kind: "content", text: "a\u202eb", chars: 3, lines: 1 }] }), /Contains hidden characters.*\\u202E/s);
+  assert.match(card({ opaque: true, can_always_allow: false, file_texts: [] }), /no rule can allow this write/);
+  assert.match(card({ mode: "all", can_always_allow: false, file_texts: [] }), /rules do not count then\. Approve writes it once/);
+});
+
+test("an approved file write that failed says so, on the card and in the timeline", () => {
+  const msg = (verdict, extra = {}) => ({ event_type: "bash_approval_decision", content: JSON.stringify({ approval_id: "a1", tool: "write_file", command: "write_file /workspace/.npmrc", verdict, who: "alice", ...extra }) });
+  const failed = { reason: "it leads to /workspace/<x>" };
+  const { decisionsById } = computeBashApprovalState({ messages: [msg("approved"), msg("failed", failed)] });
+  const info = formatDecisionBadge(decisionsById.get("a1"));
+  assert.deepEqual(info, { label: "Approved by alice, but the write failed", cls: "danger", detail: "Error: it leads to /workspace/<x>" });
+  assert.match(renderBashApprovalCardHTML({ id: "a1", tool: "write_file", file_path: "/workspace/.npmrc", file_texts: [] }, { decision: decisionsById.get("a1") }), /but the write failed/);
+});
+
+test("a path on the card shows every space, tab and line break", () => {
+  const code = (s) => `<span class="hidden-char">${s}</span>`;
+  for (const [path, want] of [
+    ["/workspace/a  b", "/workspace/a  b"],
+    ["/workspace/ok.txt\nfile: /x", `/workspace/ok.txt${code("\\n")}file: /x`],
+    ["/a\tb\r\x1b", `/a${code("\\t")}b${code("\\u000D")}${code("\\u001B")}`],
+    [" /a  ", `${code("\\u0020")}/a${code("\\u0020")}${code("\\u0020")}`],
+    ["  ", code("\\u0020").repeat(2)],
+    ["/a\\n<b>", "/a\\n&lt;b&gt;"],
+    ["/a \n b", `/a ${code("\\n")} b`],
+    ["", ""],
+  ]) {
+    assert.equal(oneLineHTML(path), want, JSON.stringify(path));
+    const shown = `<code class="mono approval-text" dir="ltr">${want}</code>`;
+    const file = renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_path: path, file_texts: [] }, { active: true, isOwner: true });
+    assert.ok(file.includes(`file: ${shown}`), JSON.stringify(path));
+    assert.equal(file.includes("Contains hidden characters"), want.includes("hidden-char"), JSON.stringify(path));
+    if (path) assert.ok(renderBashApprovalCardHTML({ id: "p", tool: "bash", command: "ls", cwd: path }, {}).includes(`cwd: ${shown}`));
+  }
+  assert.match(reasonHTML([{ text: "Writes to " }, { text: "a  b ", command: true }], ""), /a  b<span class="hidden-char">\\u0020<\/span><\/code>/);
+});
+
+test("the styles keep a long path inside the card, with its spaces", () => {
+  const css = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const rule = (sel) => css.slice(css.indexOf(`\n${sel}`)).split("}")[0];
+  for (const sel of [".bash-approval-card {", ".bash-approval-audit .approval-text {", ".reason-word {", ".event-card-body {"]) assert.match(rule(sel), /overflow-wrap: anywhere/, sel);
+  assert.match(rule(".bash-approval-meta .approval-text,"), /white-space: break-spaces/);
+  assert.match(rule(".reason-word {"), /white-space: break-spaces/);
+});
+
+test("a write that failed has the last word, whichever answer comes first", async () => {
+  const run = async (tool, verdict, failFirst, alwaysAllow = false, answer = { policy: {} }) => {
+    const toasts = [];
+    const card = { dataset: { approvalTool: tool }, querySelector: (s) => (s.includes("pattern") ? { value: "write_file /workspace/.npmrc", readOnly: true } : null) };
+    let context;
+    const event = () => context.note({ approval_id: "a1", tool, verdict });
+    context = {
+      state: { bashApprovalDrafts: new Map(), approvedHere: new Map() },
+      document: { querySelector: () => card }, CSS: { escape: (s) => s },
+      focusedBashApprovalControl: () => null, restoreBashApprovalFocus() {}, renderBotTimelineEverywhere() {}, dropPendingBashApproval() {}, findPodForBot: () => null,
+      patternSubsumesAskRule: () => false, decisionToast, writeFailedToast,
+      toast: (text, kind) => toasts.push(`${kind}: ${text}`),
+      api: async () => {
+        if (failFirst) event();
+        if (answer instanceof Error) throw answer;
+        return alwaysAllow ? answer : {};
+      },
+    };
+    vm.runInNewContext(`${extractAppFunction(appJS, "noteFailedWrite")}\nasync ${extractAppFunction(appJS, "submitBashApprovalDecision")}\nglobalThis.note = noteFailedWrite; globalThis.submit = submitBashApprovalDecision;`, context);
+    event(); // somebody else's approval says nothing here
+    await context.submit("b1", "a1", "approve", alwaysAllow, "h");
+    if (!failFirst) event();
+    event(); // again, as after a new connection
+    return toasts;
+  };
+  const failed = "error: The approved write_file failed: see the card";
+  assert.deepEqual(await run("write_file", "failed", true), [failed]);
+  assert.deepEqual(await run("write_file", "failed", true, true), [`${failed}. The allow rule was added.`]);
+  assert.deepEqual(await run("write_file", "failed", false, true), ["ok: Approved & allow rule added", failed]);
+  assert.deepEqual(await run("write_file", "failed", true, true, {}), ["warn: Approved once. No rule was added, because the Pod's rules changed.", failed]);
+  assert.equal((await run("write_file", "failed", true, false, new Error("connection lost")))[0], failed);
+  assert.deepEqual(await run("write_file", "failed", false), ["ok: File write approved", failed]);
+  assert.deepEqual(await run("write_file", "approved", true), ["ok: File write approved"]);
+  assert.deepEqual(await run("bash", "approved", true), ["ok: Command approved"]);
+  assert.match(appJS, /const d = parseBashApprovalDecision\(msg\);\s*if \(d\) \{\s*noteFailedWrite\(d\);/);
+});
+
+test("the messages after a click name a file write", () => {
+  assert.equal(decisionToast("approve", "write_file", false), "File write approved");
+  assert.equal(decisionToast("deny", "edit_file", false), "File write denied");
+  assert.equal(decisionToast("approve", "bash", false), "Command approved");
+  assert.equal(decisionToast("deny", undefined, false), "Command denied");
+  assert.equal(decisionToast("approve", "write_file", true), "Approved & allow rule added");
+  assert.equal(writeFailedToast({ verdict: "failed", tool: "edit_file" }), "The approved edit_file failed: see the card");
+  assert.equal(writeFailedToast({ verdict: "approved", tool: "edit_file" }), "");
+  assert.match(renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_texts: [] }, {}), /data-approval-tool="write_file"/);
+  const one = (hidden) => renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_texts: [{ kind: "content", text: "a", chars: 8001, cut: 1, cut_hidden: hidden, lines: 1 }] }, {});
+  assert.match(one(false), /The last character is NOT shown, and Approve covers it too\.<\/div>/);
+  assert.match(one(true), /covers it too\. It is a hidden character\.<\/div>/);
+});
+
+test("a rule for a file tool says whether it counts", () => {
+  const note = (pattern, action = "allow") => fileRuleNote({ action, pattern });
+  assert.match(note("write_file /workspace/.git/config"), /^Lets the tool write_file write this file without asking/);
+  assert.match(note("edit_file '/workspace/a b/.npmrc'"), /^Lets the tool edit_file/);
+  for (const p of ["write_file *", "write_file", "write_file*", "write_file /workspace/*", "write_file ~/.ssh/config", "write_file /etc/x", "edit_file /workspace/a/../b", "edit_file /workspace/a b", "write_file /workspace/a > b", "A=1 write_file /workspace/a"]) assert.match(note(p), /^Has no effect on the tool (write|edit)_file: a rule/, p);
+  assert.match(note("write_file /workspace/.git/config", "ask"), /whatever the Ask rules are/);
+  for (const p of ["*", "echo write_file", "write_files /a", "ls", ""]) assert.equal(note(p), null, p);
+  assert.match(renderBashApprovalRuleNoteHTML({ action: "allow", pattern: "write_file /workspace/x" }), /Lets the tool write_file/);
+  assert.equal(fileRuleNote(null), null);
 });

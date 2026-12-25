@@ -206,7 +206,7 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
 					podID = b.PodID
 				}
-				e.setStateAt(ctx, seq, podID, botID, model.BotStateWaitingInput, "Awaiting bash approval")
+				e.setStateAt(ctx, seq, podID, botID, model.BotStateWaitingInput, e.approvalActivity(ctx, botID))
 				return
 			}
 			e.mu.Unlock()
@@ -1247,7 +1247,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// wakes remain safely queued in mailbox_events until decided or expired.
 		if suspendedForApproval {
 			endTurn(model.MailboxDone)
-			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting bash approval")
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, e.approvalActivity(ctx, bot.ID))
 			measureOnEarlyExit()
 			return
 		}

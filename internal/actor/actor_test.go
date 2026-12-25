@@ -2731,14 +2731,17 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 
 	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
 
-	// 1. write_file (overwrite, append, relative path, and validation error).
-	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "/workspace/docs/../notes.md", "content": "v1"}); err != nil {
+	// 1. write_file (overwrite, append, relative path as the sandbox refuses it, and validation error).
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "/workspace/docs/../notes.md", "content": "v1"}); err != nil {
 		t.Fatalf("toolWriteFile: %v", err)
 	}
-	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "rel.txt", "content": "chunk", "append": true}); err != nil {
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "/workspace/sub/rel.txt", "content": "chunk", "append": true}); err != nil {
 		t.Fatalf("toolWriteFile append: %v", err)
 	}
-	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "", "content": "bad"}); err == nil {
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "rel.txt", "content": "bad"}); err == nil {
+		t.Fatal("expected error for a relative write_file path")
+	}
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "", "content": "bad"}); err == nil {
 		t.Fatal("expected error for empty write_file path")
 	}
 	evts := drainWorkspaceEvents()
@@ -2753,7 +2756,7 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 	}
 
 	// 2. edit_file.
-	if _, err := env.engine.toolEditFile(*tc, map[string]any{"path": "/workspace/src/main.go", "target": "a", "replacement": "b"}); err != nil {
+	if _, err := env.engine.toolEditFile(tc, map[string]any{"path": "/workspace/src/main.go", "target": "a", "replacement": "b"}); err != nil {
 		t.Fatalf("toolEditFile: %v", err)
 	}
 	evts = drainWorkspaceEvents()
@@ -2863,8 +2866,8 @@ func TestWorkspaceChangedSSESuppressedWhenPodLocked(t *testing.T) {
 	lockedTC := &toolCtx{engine: env.engine, ctx: ctx, pod: lockedPod, bot: lockedBot, chainID: "chain-lock", hop: 0}
 
 	env.engine.publishWorkspaceChanged(lockedPod, lockedBot.ID, []string{"/workspace/secret.txt"}, "write_file")
-	_, _ = env.engine.toolWriteFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "content": "top-secret"})
-	_, _ = env.engine.toolEditFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "target": "top", "replacement": "very"})
+	_, _ = env.engine.toolWriteFile(lockedTC, map[string]any{"path": "/workspace/secret.txt", "content": "top-secret"})
+	_, _ = env.engine.toolEditFile(lockedTC, map[string]any{"path": "/workspace/secret.txt", "target": "top", "replacement": "very"})
 	env.sandbox.bashResult = model.BashResult{Backgrounded: false, Output: "ok\n", ExitCode: 0}
 	_, _ = env.engine.toolBash(lockedTC, map[string]any{"command": "echo hi"})
 	env.engine.handleProcessExit(model.ProcessExitNotice{

@@ -23,6 +23,10 @@ import {
   renderTestedCommandsHTML,
   visibleText,
   hasHiddenChars,
+  oneLineHTML,
+  decisionToast,
+  writeFailedToast,
+  approvedResultBadge,
   renderPodBashApprovalSectionHTML,
   envTextareaHTML,
   renderRestoreWarningsHTML,
@@ -374,6 +378,7 @@ const state = {
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   bootApprovals: null, // Startup Files dialog: { podId, data, drafts: Map(askId -> { submitting, error }) }
+  approvedHere: new Map(), // approvalId -> { answered, failed }: approvals given in this tab, which is told when the write fails
   bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
@@ -9371,9 +9376,11 @@ function eventBadge(m, pod) {
       return { cls: "error", badge: `<span class="event-badge error">🛡 Approval refused</span>` };
     }
     if (/was interrupted by a Ratchet daemon restart/i.test(txt)) {
-      return { cls: "system", badge: `<span class="event-badge system">🛡 Command interrupted</span>` };
+      return { cls: "system", badge: `<span class="event-badge system">🛡 ${/Approved file write \(/.test(txt) ? "File write" : "Command"} interrupted</span>` };
     }
-    return { cls: "system", badge: `<span class="event-badge system">🛡 Approved command output</span>` };
+    const { label, failed } = approvedResultBadge(txt);
+    const cls = failed ? "error" : "system";
+    return { cls, badge: `<span class="event-badge ${cls}">🛡 ${label}</span>` };
   }
   return { cls: "system", badge: `<span class="event-badge system">${esc(m.sender || m.event_type || "")}</span>` };
 }
@@ -21384,6 +21391,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   if (!root || !podId) return;
   const cmdEl = root.querySelector("#pod-ba-test-cmd");
   const wakeEl = root.querySelector("#pod-ba-test-wake");
+  const toolEl = root.querySelector("#pod-ba-test-tool");
   const resEl = root.querySelector("#pod-ba-test-result");
   // The box is a live region, so it stays in the page; what is in it can be scrolled.
   const run = {};
@@ -21393,7 +21401,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   };
   const cmd = cmdEl ? cmdEl.value : ""; // as written, with every line and space
   if (!cmd.trim()) {
-    show(`<span class="muted">Enter a command to test.</span>`);
+    show(`<span class="muted">Enter a command${toolEl ? " or a path" : ""} to test.</span>`);
     return;
   }
   const draft = collectPodBashApprovalDraftFromDOM(root);
@@ -21403,17 +21411,30 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
     return;
   }
   const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
+  const isFile = Boolean(toolEl && toolEl.value && toolEl.value !== "bash");
+  const what = isFile ? { tool: toolEl.value, path: cmd } : { command: cmd };
   try {
     const dec = await api(`/api/pods/${encodeURIComponent(podId)}/bash-approval-policy/test`, {
       method: "POST",
-      body: { command: cmd, policy: check.policy, human_started: humanStarted },
+      body: { ...what, policy: check.policy, human_started: humanStarted },
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
     const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);
-    show(`<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
+    const judged = isFile && oneLineHTML(cmd, esc) !== esc(cmd) ? `<div class="muted small">Tested exactly this path: <code class="mono approval-text reason-word" dir="ltr">${oneLineHTML(cmd, esc)}</code></div>` : "";
+    show(`${judged}<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
   } catch (err) {
     show(`<span class="bash-approval-error">${esc(err.message || String(err))}</span>`);
   }
+}
+
+// noteFailedWrite tells the tab that approved a write that it failed. If the answer to the
+// approval is not here yet, the message waits for it, as that says whether a rule was added.
+function noteFailedWrite(d) {
+  const text = writeFailedToast(d);
+  const here = state.approvedHere.get(d.approval_id);
+  if (!text || !here || here.failed) return;
+  here.failed = text;
+  if (here.answered) toast(text, "error");
 }
 
 async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAllow, cmdHash) {
@@ -21455,6 +21476,8 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     return;
   }
   state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: true, error: "" });
+  const here = { answered: false, failed: "" };
+  if (decision === "approve") state.approvedHere.set(approvalId, here); // before the answer: the write may be faster
   renderBotTimelineEverywhere(botId);
   try {
     const body = { decision };
@@ -21477,11 +21500,15 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     }
     const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
     if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
-    else toast(decision === "approve" ? (ruleAdded ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
+    else if (!here.failed) toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok");
+    here.answered = true;
+    if (here.failed) toast(here.failed + (ruleAdded ? ". The allow rule was added." : ""), "error");
     dropPendingBashApproval(botId, approvalId);
     renderBotTimelineEverywhere(botId);
     restoreBashApprovalFocus(botId, approvalId, focusedControl);
   } catch (err) {
+    if (!here.answered && here.failed) toast(here.failed, "error");
+    here.answered = true;
     const status = err && typeof err.status === "number" ? err.status : 0;
     if (status === 409 || status === 404) {
       // Stale card (already decided, expired, cancelled, or task/bot closed):
@@ -41611,6 +41638,7 @@ function handleMessageCreated(ev) {
   if (msg.event_type === "bash_approval_decision") {
     const d = parseBashApprovalDecision(msg);
     if (d) {
+      noteFailedWrite(d);
       state.bashApprovalDrafts.delete(d.approval_id);
       if (Array.isArray(thread.pendingApprovals)) {
         thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
