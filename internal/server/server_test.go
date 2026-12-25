@@ -5835,7 +5835,7 @@ func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
 		t.Fatalf("raw key leaked: %s", rec.Body.String())
 	}
 
-	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"http://local:8080/v1"}`)
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"https://api.openai.com/v2"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT preserve: %d %s", rec.Code, rec.Body.String())
 	}
@@ -6002,7 +6002,7 @@ func TestAccountTTSPronunciationsAndSpeakSubstitution(t *testing.T) {
 		t.Fatalf("tts_pronunciations_json = %q", us.TTSPronunciationsJSON)
 	}
 
-	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"http://local:8080/v1"}`)
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"https://api.openai.com/v2","image_model":"m"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT image-settings 2: %d %s", rec.Code, rec.Body.String())
 	}
