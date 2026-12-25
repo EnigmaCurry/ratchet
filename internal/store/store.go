@@ -176,6 +176,7 @@ func (s *SQLiteStore) SetKeyring(kr model.PodKeyring) {
 			_, err := s.CancelApprovedBashApprovalsByPod(ctx, podID, model.ApprovalCancelledByLock, nowUTC())
 			return err
 		})
+		v.ReadPodWith(s.GetPod)
 	}
 	s.krMu.Lock()
 	defer s.krMu.Unlock()

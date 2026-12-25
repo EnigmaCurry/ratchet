@@ -55,7 +55,7 @@ func (h *autoLockHarness) want(what string, calls ...string) {
 }
 
 func (h *autoLockHarness) unlock(ctx context.Context, podID string) error {
-	_, err := h.unlockPodWithDEKAndOrigin(ctx, model.Pod{ID: podID, Encrypted: true, AutoLockSeconds: 60}, bytes.Repeat([]byte{1}, 32), "", "")
+	_, err := h.unlockPodWithDEKAndOrigin(ctx, model.Pod{ID: podID, Encrypted: true, AutoLockSeconds: 60}, bytes.Repeat([]byte{1}, 32), "", "", h.readPod)
 	return err
 }
 
@@ -241,6 +241,64 @@ func TestLongerAutoLockAfterExpiry(t *testing.T) {
 	h.UpdatePodAutoLock("p", 3600)
 	if h.usable("p") {
 		t.Error("the key can be used again without an unlock")
+	}
+}
+
+// A Pod is changed or deleted while its unlock waits for the auto-locker, or goes on. The
+// unlock does not go by the Pod as it was when it began.
+func TestPodChangesDuringUnlock(t *testing.T) {
+	for _, when := range []string{"while it waits", "after it has read the Pod again"} {
+		for _, deleted := range []bool{false, true} {
+			h := newAutoLockHarness(t)
+			stored := model.Pod{ID: "p", Encrypted: true, AutoLockSeconds: 60}
+			var gone, err error
+			h.ReadPodWith(func(context.Context, string) (model.Pod, error) { return stored, gone })
+			change := func() {
+				if deleted {
+					h.LockPod("p") // as the server does, before and after
+					gone = model.ErrNotFound
+					h.ForgetPod("p")
+				} else {
+					stored.AutoLockSeconds = 5
+					h.UpdatePodAutoLock("p", 5)
+				}
+			}
+			h.start(time.Hour)
+			h.open("p")
+			h.expire()
+			if when == "while it waits" {
+				inLock, goOn := make(chan struct{}), make(chan struct{})
+				h.lock = func(string) error {
+					close(inLock)
+					<-goOn
+					return nil
+				}
+				locker := async(func() error { h.lockExpired(); return nil })
+				<-inLock
+				unlock := async(func() error { return h.unlock(t.Context(), "p") })
+				time.Sleep(20 * time.Millisecond)
+				change()
+				close(goOn)
+				soon(t, "auto-locker", locker)
+				err = soon(t, "unlock", unlock)
+			} else {
+				h.BeforeUnlock(func(context.Context, string) error { change(); return nil })
+				err = h.unlock(t.Context(), "p")
+			}
+			if deleted {
+				if !errors.Is(err, ErrStaysLocked) || !errors.Is(err, model.ErrNotFound) || h.usable("p") {
+					t.Errorf("deleted %s: %v, usable %v", when, err, h.usable("p"))
+				}
+				continue
+			}
+			if err != nil || !h.usable("p") {
+				t.Errorf("%s: %v, usable %v", when, err, h.usable("p"))
+			}
+			h.past.Add(int64(5 * time.Second))
+			if h.usable("p") {
+				t.Errorf("changed %s: usable after the new time", when)
+			}
+		}
 	}
 }
 

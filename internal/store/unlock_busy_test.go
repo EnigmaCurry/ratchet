@@ -32,7 +32,10 @@ func TestUnlockEndsWithItsRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pod := model.Pod{ID: "p", Encrypted: true, EncryptedDEK: sealed}
+	pod, err := st.CreatePod(t.Context(), model.Pod{ID: "p", Slug: "p", CreatedBy: "u", Encrypted: true, EncryptedDEK: sealed})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	other, err := sql.Open("sqlite", path)
 	if err != nil {

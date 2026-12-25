@@ -2245,6 +2245,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	gone = err == nil || s.podGone(pod.ID)
+	if gone && s.deps.Vault != nil {
+		s.deps.Vault.ForgetPod(pod.ID) // for an unlock meanwhile
+	}
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()

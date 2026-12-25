@@ -908,7 +908,7 @@ func TestBeforeUnlock(t *testing.T) {
 	unlock("time is over", 4)
 	v.LockPod("p")
 	fail = errors.New("disk I/O error")
-	until, err := v.unlockPodWithDEKAndOrigin(t.Context(), pod, dek, "", "")
+	until, err := v.unlockPodWithDEKAndOrigin(t.Context(), pod, dek, "", "", nil)
 	if _, ok := v.GetPodDEK("p"); ok || !until.IsZero() || !errors.Is(err, ErrStaysLocked) || !errors.Is(err, fail) {
 		t.Errorf("until %v, %v, unlocked %v; want the Pod to stay locked", until, err, ok)
 	}
