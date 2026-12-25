@@ -690,7 +690,6 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.ImageModel = strings.TrimSpace(req.ImageModel)
 	clearKey := req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == "")
 
 	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
@@ -704,8 +703,16 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	}
 	// Clearing the key leaves the saved address, also one that could not be saved now.
 	ownURL := found.ImageBaseURL
-	if !clearKey || sshconn.TrimURL(req.ImageBaseURL) != sshconn.TrimURL(ownURL) {
-		if ownURL, err = parseImageURL(req.ImageBaseURL); err != nil {
+	askedURL, askedModel := ownURL, found.ImageModel
+	setIfGiven(&askedURL, req.ImageBaseURL)
+	if req.ImageModel != nil {
+		askedModel = *req.ImageModel
+	} else if askedURL != ownURL && s.checkImageServer(found, model.UserSettings{ImageBaseURL: ownURL, ImageAPIKey: "x"}, model.UserSettingsChange{ImageBaseURL: &askedURL}) != nil {
+		askedModel = "" // the model was one of the other server: choose anew
+	}
+	givesURL := req.ImageBaseURL != nil || req.ImageAPIKey != nil // a new key goes to the address
+	if givesURL && (!clearKey || sshconn.TrimURL(askedURL) != sshconn.TrimURL(ownURL)) {
+		if ownURL, err = parseImageURL(askedURL); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -717,7 +724,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	settings := model.UserSettings{
 		ImageBaseURL: ownURL,
 		ImageAPIKey:  found.ImageAPIKey,
-		ImageModel:   req.ImageModel,
+		ImageModel:   strings.TrimSpace(askedModel),
 	}
 	var change model.UserSettingsChange
 	switch {
@@ -1063,6 +1070,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			s.completeEvent(&ev)
 			b, err := json.Marshal(ev)
 			if err != nil {
 				continue
@@ -1070,6 +1078,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 			flusher.Flush()
 		}
+	}
+}
+
+// completeEvent fills in what the API derives of a bot or a Pod, as in its other answers:
+// the page takes the whole record from the event, whoever published it.
+func (s *Server) completeEvent(ev *model.SSEEvent) {
+	switch rec := ev.Payload.(type) {
+	case model.Bot:
+		rec.BashWritesNote = bashgate.SSHWriteNote(rec.Env)
+		ev.Payload = rec
+	case model.Pod:
+		s.decoratePod(&rec)
+		ev.Payload = rec
 	}
 }
 
@@ -1907,6 +1928,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
+	if s.deps.Hub != nil { // for the other windows that show the Pod
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: updated})
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -2693,7 +2717,9 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		}
 		botOwnerID = s.botOwnerUserIDForLLM(r.Context(), pod)
 	}
-	var body botMutationRequest
+	// What the request leaves out stays as it is: it is decoded over the bot as found.
+	body := botMutationRequest{Bot: existing}
+	body.DisabledSkills = slices.Clone(existing.DisabledSkills)
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

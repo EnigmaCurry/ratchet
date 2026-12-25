@@ -151,9 +151,9 @@ type AccountImageSettingsResponse struct {
 
 // AccountImageSettingsUpdateRequest is posted to PUT /api/account/image-settings.
 type AccountImageSettingsUpdateRequest struct {
-	ImageBaseURL string  `json:"image_base_url"`
-	ImageModel   string  `json:"image_model"`
-	ImageAPIKey  *string `json:"image_api_key,omitempty"` // nil = keep existing; non-nil "" = clear; non-empty = replace
+	ImageBaseURL *string `json:"image_base_url,omitempty"` // nil = keep existing
+	ImageModel   *string `json:"image_model,omitempty"`    // nil = keep existing
+	ImageAPIKey  *string `json:"image_api_key,omitempty"`  // nil = keep existing; non-nil "" = clear; non-empty = replace
 	ClearAPIKey  bool    `json:"clear_api_key,omitempty"`
 }
 
