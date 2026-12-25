@@ -1163,8 +1163,8 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, c model.TaskCompletion) 
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ? WHERE id = ? AND kind = ? AND task_status = ?`,
-		model.TaskStatusClosed, toNanos(nowUTC()), result, c.TaskID, model.BotKindTask, model.TaskStatusOpen)
+	res, err := tx.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ?, task_reported_to_parent = MAX(task_reported_to_parent, ?) WHERE id = ? AND kind = ? AND task_status = ?`,
+		model.TaskStatusClosed, toNanos(nowUTC()), result, boolInt(c.Reported), c.TaskID, model.BotKindTask, model.TaskStatusOpen)
 	if err != nil {
 		return nil, err
 	}
@@ -1176,8 +1176,10 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, c model.TaskCompletion) 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM schedules WHERE bot_id = ? AND enabled = 1`, c.TaskID); err != nil {
 		return nil, err
 	}
-	if err := insertEvent(ctx, tx, c.Event, payload); err != nil {
-		return nil, err
+	if c.Event.ID != "" {
+		if err := insertEvent(ctx, tx, c.Event, payload); err != nil {
+			return nil, err
+		}
 	}
 	saved := make([]model.Message, len(c.Messages))
 	for i, msg := range c.Messages {

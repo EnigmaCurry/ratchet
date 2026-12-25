@@ -68,6 +68,44 @@ func (h *realRecoveryHarness) checkEnd(t *testing.T, when string, bot, task mode
 	}
 }
 
+// TestReportClosesAndTellsInOne: a user who closes a task with a report to its parent gets
+// both, or an error and neither.
+func TestReportClosesAndTellsInOne(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	task := h.taskWithTimerAndJob(t, bot, model.TaskOriginUser)
+	opts := model.TaskCloseOptions{NotifyParent: true, Summary: "THE-RESULT"}
+
+	allow := h.refuseEvents(t, bot.ID)
+	if closed, err := eng.CloseTaskWithOptions(ctx, task.ID, opts); err == nil {
+		t.Errorf("closed without telling the parent: %+v", closed)
+	}
+	h.checkEnd(t, "refused", bot, task, false, false)
+	if got, _ := h.st.GetBot(ctx, task.ID); got.TaskReportedToParent || got.TaskResult != "" {
+		t.Errorf("refused, but reported: %v, result %q", got.TaskReportedToParent, got.TaskResult)
+	}
+	allow()
+
+	closed, err := eng.CloseTaskWithOptions(ctx, task.ID, opts)
+	if err != nil || closed.TaskStatus != model.TaskStatusClosed || !closed.TaskReportedToParent || closed.TaskResult != "THE-RESULT" {
+		t.Fatalf("%+v, %v", closed, err)
+	}
+	h.checkEnd(t, "then", bot, task, true, true)
+	waitFor(t, func() bool { l := h.log(t, bot.ID); return l[len(l)-1].Content == "done" }, "the parent to go on")
+	h.noQueued(t, bot.ID)
+
+	// A parent that takes no event: the task closes all the same.
+	task = h.taskWithTimerAndJob(t, bot, model.TaskOriginUser)
+	h.exec(t, `UPDATE bots SET archived = 1 WHERE id = ?`, bot.ID)
+	if closed, err := eng.CloseTaskWithOptions(ctx, task.ID, opts); err != nil || closed.TaskStatus != model.TaskStatusClosed || !closed.TaskReportedToParent {
+		t.Errorf("archived parent: %+v, %v", closed, err)
+	}
+	h.checkEnd(t, "archived parent", bot, task, true, true) // once, by the first
+	h.noQueued(t, bot.ID)
+}
+
 // taskCompletes has the task call complete_task once, and everything else answered "done".
 func taskCompletes(h *realRecoveryHarness) {
 	called := false

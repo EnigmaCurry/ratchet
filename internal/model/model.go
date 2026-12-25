@@ -784,13 +784,15 @@ type Message struct {
 	OutputOf string `json:"-"`
 }
 
-// TaskCompletion is a task that ends by itself, and the report to its parent.
+// TaskCompletion is a task that ends, by itself or by the user, and the report to its
+// parent.
 type TaskCompletion struct {
-	TaskID string
-	Result string
+	TaskID   string
+	Result   string
+	Reported bool // by the user: see Bot.TaskReportedToParent
 	// Messages go into the logs of the task and of its parent, in this order.
 	Messages []Message
-	// Event tells the parent.
+	// Event tells the parent. One without an ID does not.
 	Event MailboxEvent
 }
 

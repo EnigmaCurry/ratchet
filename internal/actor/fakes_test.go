@@ -991,6 +991,9 @@ func (s *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([
 	if _, err := s.CloseTask(ctx, c.TaskID, c.Result); err != nil {
 		return nil, err
 	}
+	if c.Reported {
+		_ = s.MarkTaskReportedToParent(ctx, c.TaskID)
+	}
 	_, _ = s.CancelSchedulesByBot(ctx, c.TaskID)
 	saved := make([]model.Message, len(c.Messages))
 	for i, m := range c.Messages {
@@ -1004,6 +1007,9 @@ func (s *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([
 			p.AlreadyAppended, p.MessageSeq = true, saved[i].Seq
 			c.Event.Payload, _ = json.Marshal(p)
 		}
+	}
+	if c.Event.ID == "" {
+		return saved, nil
 	}
 	_, err := s.EnqueueMailbox(ctx, c.Event)
 	return saved, err

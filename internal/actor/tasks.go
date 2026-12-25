@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -638,52 +639,21 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	defer e.holdBot(taskID, false)()
 	e.abortBotMonitors([]string{taskID})
 
+	if opts.NotifyParent {
+		e.CancelTaskBashApprovals(ctx, taskID, "system:task_closed")
+		return e.closeAndReport(ctx, pod, task, parent, opts)
+	}
+
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
 	e.CancelTaskBashApprovals(ctx, taskID, "system:task_closed")
 	var procIDs []string
 	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
 		procIDs = r.ReassignBotJobs(pod.ID, taskID, parent.ID)
 	}
-
-	summary := strings.TrimSpace(opts.Summary)
-	output := strings.TrimSpace(opts.Output)
-	facts := strings.TrimSpace(opts.Facts)
-	notifyParent := opts.NotifyParent
-
-	if notifyParent {
-		// Automatically capture the task's latest assistant deliverable when the
-		// user did not supply one (mirrors complete_task's fallback).
-		if output == "" {
-			output = boundOutput(e.latestTaskAssistantOutput(ctx, taskID), maxAutoOutputChars, taskID)
-		} else {
-			output = boundOutput(output, maxExplicitOutputChars, taskID)
-		}
-		if summary == "" {
-			summary = "Task completed and reported by user"
-		}
-	} else {
-		summary, output, facts = "", "", ""
-	}
-
-	result := summary
-	if output != "" {
-		result += "\n\n" + output
-	}
-	if facts != "" {
-		result += "\n\n" + facts
-	}
-
-	closed, err := e.deps.Store.CloseTask(ctx, taskID, result)
+	closed, err := e.deps.Store.CloseTask(ctx, taskID, "")
 	if err != nil {
 		return model.Bot{}, err
 	}
-	if notifyParent {
-		if err := e.deps.Store.MarkTaskReportedToParent(ctx, taskID); err != nil {
-			return model.Bot{}, err
-		}
-		closed.TaskReportedToParent = true
-	}
-
 	payload := model.TaskEventPayload{
 		Action:          model.TaskActionClosed,
 		TaskID:          taskID,
@@ -692,54 +662,58 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
-	wakeChainID := ""
-	if notifyParent {
-		payload.Action = model.TaskActionCompleted
-		payload.Summary = summary
-		payload.Output = output
-		payload.Facts = facts
-		if task.TaskRequesterBotID != "" {
-			if reqName := e.resolveRequesterName(ctx, pod, parent, task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID); reqName != "" {
-				payload.RequesterBotID = task.TaskRequesterBotID
-				payload.RequesterName = reqName
-				payload.RequesterTaskID = task.TaskRequesterTaskID
-				wakeChainID = task.TaskRequesterChainID
-			} else {
-				payload.RequesterUnreachable = true
-			}
-		}
-	}
-	// Persist the task_event on the task's own thread.
+	// A closed task_event on both threads, WITHOUT enqueuing any mailbox wakeup.
 	e.appendTaskEvent(ctx, pod, task, payload)
+	e.appendTaskEvent(ctx, pod, parent, payload)
 
-	if notifyParent {
-		// Wake the parent by delivering the SAME task_event on the requester's
-		// original chain when peer-requested and reachable (or a fresh chain
-		// otherwise) at hop 1, so the parent evaluates the deliverable or
-		// relays it back.
-		if wakeChainID == "" {
-			wakeChainID = newChainID()
-		}
-		if nextHop := 1; nextHop <= e.maxHops() {
-			raw, _ := json.Marshal(payload)
-			_, _, _ = e.deliver(ctx, pod, parent, deliverSpec{
-				eventType:     model.EventTaskEvent,
-				content:       string(raw),
-				sender:        e.WorkspaceBotName(ctx, task),
-				senderPodID:   pod.ID,
-				senderPodSlug: pod.Slug,
-				authority:     "user",
-				hopCount:      nextHop,
-				chainID:       wakeChainID,
-				task:          taskID,
-			})
-		}
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	return closed, nil
+}
+
+// closeAndReport closes a task for the user and tells its parent, which it wakes to
+// evaluate the deliverable or relay it back: both or neither.
+func (e *Engine) closeAndReport(ctx context.Context, pod model.Pod, task, parent model.Bot, opts model.TaskCloseOptions) (model.Bot, error) {
+	summary := strings.TrimSpace(opts.Summary)
+	output := strings.TrimSpace(opts.Output)
+	// Automatically capture the task's latest assistant deliverable when the
+	// user did not supply one (mirrors complete_task's fallback).
+	if output == "" {
+		output = boundOutput(e.latestTaskAssistantOutput(ctx, task.ID), maxAutoOutputChars, task.ID)
 	} else {
-		// Silent close: log a closed task_event on the parent thread WITHOUT
-		// enqueuing any mailbox wakeup.
-		e.appendTaskEvent(ctx, pod, parent, payload)
+		output = boundOutput(output, maxExplicitOutputChars, task.ID)
 	}
+	if summary == "" {
+		summary = "Task completed and reported by user"
+	}
+	const hop = 1
+	report := e.reportToParent(ctx, pod, task, parent, summary, output, strings.TrimSpace(opts.Facts), "user", hop)
+	report.Reported = true
+	untold := report.TaskCompletion // for a parent that takes no event
+	untold.Event = model.MailboxEvent{}
+	report.Messages = append(report.Messages, eventMessage(&report.Event))
 
+	saved, err := []model.Message(nil), model.ErrBotArchived
+	if hop <= e.maxHops() {
+		saved, err = e.deps.Store.CompleteTask(ctx, report.TaskCompletion)
+	}
+	if told := err == nil; told {
+		defer e.wakeForReport(ctx, report.Event)
+	} else if errors.Is(err, model.ErrBotArchived) {
+		saved, err = e.deps.Store.CompleteTask(ctx, untold)
+	}
+	if err != nil {
+		if now, open := report.notStored(); !open && now.ID != "" { // someone else was faster
+			return now, nil
+		}
+		return model.Bot{}, err
+	}
+	for _, m := range saved {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: m.BotID, Payload: m})
+	}
+	closed, err := e.deps.Store.GetBot(ctx, task.ID)
+	if err != nil {
+		return model.Bot{}, err
+	}
 	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
 	return closed, nil
 }
