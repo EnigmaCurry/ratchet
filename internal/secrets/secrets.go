@@ -50,6 +50,16 @@ func EndpointAAD(ownerUserID, endpointID, field string) []byte {
 	))
 }
 
+// StoreAAD is EndpointAAD for a secret in another table: column is its table and column, and
+// ids name its row and whom that belongs to.
+func StoreAAD(column string, ids ...string) []byte {
+	aad := fmt.Sprintf("store-secret-v1:%d:%s", len(column), column)
+	for _, id := range ids {
+		aad += fmt.Sprintf(":%d:%s", len(id), id)
+	}
+	return []byte(aad)
+}
+
 // IsSealed reports whether s carries the sealed ciphertext prefix.
 func IsSealed(s string) bool {
 	return strings.HasPrefix(s, Prefix)
@@ -140,6 +150,16 @@ func (s *Sealer) VerifyKeyIfSealed() error {
 		return nil
 	}
 	_, err = s.loadExistingKey()
+	return err
+}
+
+// Prepare loads the key, or makes the key file as Seal does, so that a later Seal reads
+// nothing: neither the file nor, for the check before a new key, the database.
+func (s *Sealer) Prepare() error {
+	if s == nil {
+		return fmt.Errorf("%w: sealer is nil", ErrKeyUnavailable)
+	}
+	_, err := s.loadOrCreateKey()
 	return err
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/compaction"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
@@ -102,6 +103,7 @@ func newSQLiteActorHarness(t *testing.T, dbPath string) *sqliteActorHarness {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	kr := &testKeyring{keys: map[string][]byte{}}
 	st.SetKeyring(kr)
 
@@ -795,4 +797,14 @@ func TestBashApproval_ExpiryLockedEncryptedSecondWakePolicyChangeAndRace(t *test
 	}
 	// Verify reflect unused import avoided:
 	_ = reflect.TypeOf(pod)
+}
+
+// sealWithTestKey has st seal its secrets with a key that is in no file.
+func sealWithTestKey(t testing.TB, st *store.SQLiteStore) {
+	t.Helper()
+	sealer, err := secrets.NewFromKey([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
 }

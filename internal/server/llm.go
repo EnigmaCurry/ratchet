@@ -164,7 +164,7 @@ func (s *Server) secretsSealer() *secrets.Sealer {
 			sealer := secrets.NewFileSealer(path)
 			if s.deps.Store != nil {
 				sealer.SetHasSealedDataCheck(func() (bool, error) {
-					return s.deps.Store.HasSealedLLMEndpoints(context.Background())
+					return s.deps.Store.HasSealedSecrets(context.Background())
 				})
 			}
 			s.fallbackSealer = sealer

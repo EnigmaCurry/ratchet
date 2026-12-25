@@ -741,6 +741,7 @@ type UserSettings struct {
 	User                    string    `json:"user"`
 	ImageBaseURL            string    `json:"image_base_url"`
 	ImageAPIKey             string    `json:"-"` // never serialized to JSON directly
+	ImageAPIKeyUnreadable   bool      `json:"-"` // there is one, but the server's key file does not open it
 	ImageModel              string    `json:"image_model"`
 	TTSPronunciationsJSON   string    `json:"tts_pronunciations_json,omitempty"`
 	PushPrefsJSON           string    `json:"push_prefs_json,omitempty"`
@@ -945,16 +946,18 @@ func FormatWebhookRequestID(wh Webhook, deliveryID string) string {
 
 // Webhook defines an inbound HTTP trigger mapped to a target bot in a Pod.
 type Webhook struct {
-	ID              string     `json:"id"`
-	Slug            string     `json:"slug"`
-	PodID           string     `json:"pod_id"`
-	TargetBotID     string     `json:"target_bot_id"`
-	SecretMode      string     `json:"secret_mode"` // bearer | hmac_sha256
-	SecretValue     string     `json:"secret_value,omitempty"`
-	PromptTemplate  string     `json:"prompt_template"`
-	Enabled         bool       `json:"enabled"`
-	LastTriggeredAt *time.Time `json:"last_triggered_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
+	ID          string `json:"id"`
+	Slug        string `json:"slug"`
+	PodID       string `json:"pod_id"`
+	TargetBotID string `json:"target_bot_id"`
+	SecretMode  string `json:"secret_mode"` // bearer | hmac_sha256
+	SecretValue string `json:"secret_value,omitempty"`
+	// SecretUnreadable: there is one, but the server's key file does not open it.
+	SecretUnreadable bool       `json:"-"`
+	PromptTemplate   string     `json:"prompt_template"`
+	Enabled          bool       `json:"enabled"`
+	LastTriggeredAt  *time.Time `json:"last_triggered_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
 }
 
 // PreviewBookmark is a saved Pod Preview target: a port inside the Pod and a
@@ -1910,7 +1913,7 @@ type Store interface {
 	GetAccessibleLLMModel(ctx context.Context, userID, modelRowID string) (*AccessibleLLMModel, error)
 	ListBotsUsingLLMModel(ctx context.Context, ownerUserID, modelRowID string) ([]LLMBotReference, error)
 	ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID, endpointID string) ([]LLMBotReference, error)
-	HasSealedLLMEndpoints(ctx context.Context) (bool, error)
+	HasSealedSecrets(ctx context.Context) (bool, error)
 	CountLLMEndpointsAndModels(ctx context.Context) (endpoints int, models int, err error)
 
 	// Token Usage Ledger (raw 30-day rows + permanent UTC daily rollups) & Grant Budgets

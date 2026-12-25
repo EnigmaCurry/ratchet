@@ -68,7 +68,8 @@ func SSHHost(baseURL string) string {
 // An own ssh:// address counts only while the account is an admin's: anyone else has none,
 // and neither the key and the model that go with it, unless it is the server's own address.
 // The server's key goes only to the server's own URL: an account that has another one and
-// no key gets none. enabled is true when there is a key or a URL.
+// no key gets none. enabled is true when there is a key or a URL, but false for an account whose
+// own key cannot be read: nothing stands in for that.
 func Account(us *model.UserSettings, admin bool, serverURL, serverKey, serverModel string) (baseURL, apiKey, modelName string, enabled bool) {
 	switch {
 	case us == nil:
@@ -78,6 +79,9 @@ func Account(us *model.UserSettings, admin bool, serverURL, serverKey, serverMod
 		apiKey, modelName = us.ImageAPIKey, us.ImageModel
 	}
 	baseURL = cmp.Or(baseURL, serverURL)
+	if us != nil && us.ImageAPIKeyUnreadable {
+		return baseURL, "", cmp.Or(modelName, serverModel), false
+	}
 	if apiKey == "" && SameServer(baseURL, serverURL) {
 		apiKey = serverKey
 	}

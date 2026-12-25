@@ -650,6 +650,9 @@ func (s *Server) accountImageSettingsResponse(ctx context.Context, user string, 
 		resp.ImageModel = us.ImageModel
 		resp.HasAPIKey = us.ImageAPIKey != ""
 		resp.APIKeyHint = maskAPIKey(us.ImageAPIKey)
+		if us.ImageAPIKeyUnreadable {
+			resp.HasAPIKey, resp.APIKeyHint = true, "cannot be read, enter it again"
+		}
 	}
 	if resp.ImageModel == "" {
 		resp.ImageModel = s.deps.Cfg.ImageModel
@@ -718,6 +721,8 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		ImageBaseURL: ownURL,
 		ImageAPIKey:  found.ImageAPIKey,
 		ImageModel:   req.ImageModel,
+
+		ImageAPIKeyUnreadable: found.ImageAPIKeyUnreadable && !clearKey && req.ImageAPIKey == nil,
 	}
 	var change model.UserSettingsChange
 	switch {
@@ -745,7 +750,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	if refuse(s.checkImageServer(found, found, change)) {
 		return
 	}
-	if settings.ImageModel == "" {
+	if settings.ImageModel == "" && !settings.ImageAPIKeyUnreadable {
 		effectiveBase, effectiveKey, _, _ := s.imageAccount(r.Context(), user, &settings)
 		if effectiveKey != "" || (effectiveBase != "" && !strings.Contains(strings.ToLower(effectiveBase), "api.openai.com")) {
 			if _, rec, lerr := s.listImageModels(r.Context(), effectiveBase, effectiveKey); lerr == nil && rec != "" {
@@ -777,7 +782,7 @@ func (s *Server) checkImageServer(found, cur model.UserSettings, change model.Us
 		return imagegen.SameServer(cmp.Or(a, s.deps.Cfg.ImageBaseURL), cmp.Or(b, s.deps.Cfg.ImageBaseURL))
 	}
 	if change.ImageBaseURL != nil {
-		if cur.ImageAPIKey != "" && change.ImageAPIKey == nil && !same(*change.ImageBaseURL, cur.ImageBaseURL) {
+		if (cur.ImageAPIKey != "" || cur.ImageAPIKeyUnreadable) && change.ImageAPIKey == nil && !same(*change.ImageBaseURL, cur.ImageBaseURL) {
 			return errImageServerNeedsKey
 		}
 		return nil
@@ -833,6 +838,10 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 	}
 	// The saved key is for the saved URL's server.
 	if existing != nil && apiKey == "" && s.checkImageServer(*existing, *existing, model.UserSettingsChange{ImageBaseURL: &baseURL}) == nil {
+		if existing.ImageAPIKeyUnreadable {
+			writeError(w, http.StatusBadRequest, "the saved image API key cannot be read: enter it again")
+			return
+		}
 		apiKey = existing.ImageAPIKey
 	}
 	baseURL, apiKey, _, _ = s.imageAccount(r.Context(), user, &model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
@@ -5687,6 +5696,10 @@ func (s *Server) writeFailure(w http.ResponseWriter, err error, source, message 
 	}
 	if errors.Is(err, model.ErrEncryptedPodsUnavailable) {
 		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if errors.Is(err, secrets.ErrKeyUnavailable) {
+		writeError(w, http.StatusInternalServerError, "server secrets key unavailable — contact administrator")
 		return
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {

@@ -474,6 +474,14 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   those you had approved in the old Pod. A backup that does not say its mode (a
   `.7z` you packed yourself, or one with more than 256 MiB of chats and media) and has
   such a file puts a Pod whose mode was never set in mode `all`, and says so.
+- **Upgrade notes, stored secrets**: the first start encrypts image API keys, webhook
+  secrets and the push keys of devices with `<DataDir>/auth/secrets.key`, as the keys of
+  LLM endpoints are already, and then writes the database anew to remove the plain copies.
+  That needs free space of up to about twice the size of `ratchet.db`; without it, the log
+  has a warning and the next start tries again. **Back up `auth/secrets.key` together with
+  the database:** without it the server does not start. Older backups still hold the
+  plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
+  them again and pair devices again.
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -801,11 +809,14 @@ Until they are deleted, the text of left-over rows is still in the database file
 messages also in its search index, and some of it can be read by whoever has the
 file:
 
-- **of a plain Pod:** everything, such as messages, system prompts, webhook secrets
-  and the environment values of its bots;
+- **of a plain Pod:** everything, such as messages, system prompts and the
+  environment values of its bots;
 - **of an encrypted Pod:** what Ratchet does not encrypt there either, such as
-  webhook secrets, webhook prompt templates and the system prompts of its bots.
+  webhook prompt templates and the system prompts of its bots.
   Messages and environment values stay encrypted.
+
+Webhook secrets are encrypted with the server's `auth/secrets.key` once a version that
+does so has started, but plain in backups from before.
 
 If doctor reports left-over rows, replace the webhook secrets that deleted Pods and
 bots shared with other services, and the keys and passwords that were in the

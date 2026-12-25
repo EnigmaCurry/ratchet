@@ -61,6 +61,7 @@ func newStaleEnv(t *testing.T) staleEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.st.SetSealer(sealer)
 	st := &beforeSaves{SQLiteStore: env.st}
 	env.srv = server.New(server.Deps{Cfg: env.cfg, Store: st, Sandbox: env.sb, Hub: env.hub, Actor: env.fa, Secrets: sealer, AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: asRyan})
 	return staleEnv{taskTestEnv: env, st: st, sealer: sealer}

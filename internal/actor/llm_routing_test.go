@@ -176,7 +176,7 @@ func TestActorAccountDefaultFailClosedAndSanitizedResolveError(t *testing.T) {
 	keyPath := filepath.Join(tmp, "auth", "secrets.key")
 	sealer := secrets.NewFileSealer(keyPath)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 
 	admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})
@@ -258,7 +258,7 @@ func TestActorAccountDefaultFailClosedAndSanitizedResolveError(t *testing.T) {
 	}
 	sealer2 := secrets.NewFileSealer(keyPath)
 	sealer2.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 	router2 := llm.NewRouter(st, sealer2, cfg)
 	defer router2.Close()

@@ -4,14 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 )
 
 const webhookColumns = `id, slug, pod_id, target_bot_id, secret_mode, secret_value, prompt_template, enabled, last_triggered_at, created_at`
 
-func scanWebhook(sc rowScanner, w *model.Webhook) error {
+func (s *SQLiteStore) scanWebhook(sc rowScanner, w *model.Webhook) error {
 	var lastTriggered sql.NullInt64
 	var enabled int
 	var createdAt int64
@@ -27,6 +29,7 @@ func scanWebhook(sc rowScanner, w *model.Webhook) error {
 		w.LastTriggeredAt = &t
 	}
 	w.CreatedAt = fromNanos(createdAt)
+	w.SecretUnreadable = !s.unseal(&w.SecretValue, webhookAAD(w.PodID, w.ID))
 	return nil
 }
 
@@ -42,8 +45,12 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 		wh.CreatedAt = nowUTC()
 	}
 
+	secret, err := s.sealing()(wh.SecretValue, webhookAAD(wh.PodID, wh.ID))
+	if err != nil {
+		return model.Webhook{}, err
+	}
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM webhooks WHERE slug = ?`, wh.Slug).Scan(&existing)
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM webhooks WHERE slug = ?`, wh.Slug).Scan(&existing)
 	if err == nil {
 		return model.Webhook{}, fmt.Errorf("store: webhook slug %q already exists", wh.Slug)
 	}
@@ -53,7 +60,7 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO webhooks (`+webhookColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		wh.ID, wh.Slug, wh.PodID, wh.TargetBotID, wh.SecretMode, wh.SecretValue,
+		wh.ID, wh.Slug, wh.PodID, wh.TargetBotID, wh.SecretMode, secret,
 		wh.PromptTemplate, boolInt(wh.Enabled), nil, toNanos(wh.CreatedAt),
 	)
 	if err != nil {
@@ -69,7 +76,7 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 func (s *SQLiteStore) GetWebhook(ctx context.Context, id string) (model.Webhook, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE id = ?`, id)
 	var wh model.Webhook
-	if err := scanWebhook(row, &wh); err != nil {
+	if err := s.scanWebhook(row, &wh); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Webhook{}, ErrNotFound
 		}
@@ -78,15 +85,20 @@ func (s *SQLiteStore) GetWebhook(ctx context.Context, id string) (model.Webhook,
 	return wh, nil
 }
 
-// GetWebhookBySlug returns a webhook by its unique slug.
+// GetWebhookBySlug returns a webhook by its unique slug, for a delivery: it fails if the
+// secret to check that with cannot be read.
 func (s *SQLiteStore) GetWebhookBySlug(ctx context.Context, slug string) (model.Webhook, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE slug = ?`, slug)
 	var wh model.Webhook
-	if err := scanWebhook(row, &wh); err != nil {
+	if err := s.scanWebhook(row, &wh); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Webhook{}, ErrNotFound
 		}
 		return model.Webhook{}, err
+	}
+	if wh.SecretUnreadable {
+		log.Printf("ratchet [ERROR] store: a delivery is refused, as the secret of webhook %s does not open with the secrets key file: restore the right file, or enter the secret again", wh.ID)
+		return model.Webhook{}, fmt.Errorf("store: the secret of webhook %q cannot be read: %w", wh.ID, secrets.ErrKeyUnavailable)
 	}
 	return wh, nil
 }
@@ -101,7 +113,7 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	whs := []model.Webhook{}
 	for rows.Next() {
 		var wh model.Webhook
-		if err := scanWebhook(rows, &wh); err != nil {
+		if err := s.scanWebhook(rows, &wh); err != nil {
 			return nil, err
 		}
 		whs = append(whs, wh)
@@ -111,13 +123,14 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 
 // EditWebhook writes the settings of a webhook that edit names, as model.Store says.
 func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(current model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	seal := s.sealing()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return before, after, err
 	}
 	defer tx.Rollback()
 	read := func(wh *model.Webhook) error {
-		err := scanWebhook(tx.QueryRowContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE id = ?`, id), wh)
+		err := s.scanWebhook(tx.QueryRowContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE id = ?`, id), wh)
 		if err == sql.ErrNoRows {
 			return ErrNotFound
 		}
@@ -140,7 +153,9 @@ func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(curr
 	}
 	setIf(&columns, "target_bot_id", c.TargetBotID)
 	setIf(&columns, "secret_mode", c.SecretMode)
-	setIf(&columns, "secret_value", c.SecretValue)
+	if err := sealIf(&columns, "secret_value", c.SecretValue, seal, webhookAAD(before.PodID, id)); err != nil {
+		return before, after, err
+	}
 	setIf(&columns, "prompt_template", c.PromptTemplate)
 	setBoolIf(&columns, "enabled", c.Enabled)
 	if len(columns.names) == 0 {

@@ -522,7 +522,7 @@ func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	defer st.Close()
 	sealer := secrets.NewFileSealer(keyPath)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 	cfg := config.Config{
 		AuthMode:             "proxy",
@@ -620,7 +620,7 @@ func TestSecRegression_FailClosedKeyIsolationAndGenericKeyError(t *testing.T) {
 	}
 	sealer2 := secrets.NewFileSealer(keyPath)
 	sealer2.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 	router2 := llm.NewRouter(st, sealer2, cfg)
 	defer router2.Close()

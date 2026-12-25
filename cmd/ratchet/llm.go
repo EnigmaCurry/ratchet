@@ -111,7 +111,7 @@ func openLLMCLIStoreToRead(cfg config.Config) (*store.SQLiteStore, error) {
 func withLLMCLISealer(cfg config.Config, st *store.SQLiteStore) (*store.SQLiteStore, *secrets.Sealer, error) {
 	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 	if err := sealer.VerifyKeyIfSealed(); err != nil {
 		_ = st.Close()

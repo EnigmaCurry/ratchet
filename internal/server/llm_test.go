@@ -32,6 +32,7 @@ func newLLMTestServer(t *testing.T, fakeLLM *httptest.Server) (*server.Server, *
 	t.Cleanup(func() { _ = st.Close() })
 
 	sealer := secrets.NewFileSealer(filepath.Join(dir, "auth", "secrets.key"))
+	st.SetSealer(sealer)
 	_ = fakeLLM
 	cfg := config.Config{
 		AuthMode:             "proxy",

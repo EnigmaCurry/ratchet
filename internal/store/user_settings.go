@@ -10,12 +10,13 @@ import (
 
 const userSettingsColumns = `user, image_base_url, image_api_key, image_model, tts_pronunciations_json, push_prefs_json, default_llm_model_id, default_vision_llm_model_id, updated_at`
 
-func scanUserSettings(sc rowScanner, us *model.UserSettings) error {
+func (s *SQLiteStore) scanUserSettings(sc rowScanner, us *model.UserSettings) error {
 	var updatedAt int64
 	if err := sc.Scan(&us.User, &us.ImageBaseURL, &us.ImageAPIKey, &us.ImageModel, &us.TTSPronunciationsJSON, &us.PushPrefsJSON, &us.DefaultLLMModelID, &us.DefaultVisionLLMModelID, &updatedAt); err != nil {
 		return err
 	}
 	us.UpdatedAt = fromNanos(updatedAt)
+	us.ImageAPIKeyUnreadable = !s.unseal(&us.ImageAPIKey, imageKeyAAD(us.User))
 	return nil
 }
 
@@ -25,7 +26,7 @@ func (s *SQLiteStore) GetUserSettings(ctx context.Context, user string) (*model.
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+userSettingsColumns+` FROM user_settings WHERE user = ?`, user)
 	var us model.UserSettings
-	if err := scanUserSettings(row, &us); err != nil {
+	if err := s.scanUserSettings(row, &us); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -39,6 +40,7 @@ func (s *SQLiteStore) EditUserSettings(ctx context.Context, user string, edit fu
 	if user == "" {
 		return before, after, fmt.Errorf("store: user must not be empty")
 	}
+	seal := s.sealing()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return before, after, err
@@ -46,7 +48,7 @@ func (s *SQLiteStore) EditUserSettings(ctx context.Context, user string, edit fu
 	defer tx.Rollback()
 	read := func(us *model.UserSettings) error {
 		us.User = user
-		err := scanUserSettings(tx.QueryRowContext(ctx, `SELECT `+userSettingsColumns+` FROM user_settings WHERE user = ?`, user), us)
+		err := s.scanUserSettings(tx.QueryRowContext(ctx, `SELECT `+userSettingsColumns+` FROM user_settings WHERE user = ?`, user), us)
 		if err == sql.ErrNoRows {
 			return nil
 		}
@@ -62,7 +64,9 @@ func (s *SQLiteStore) EditUserSettings(ctx context.Context, user string, edit fu
 
 	var columns columnSet
 	setIf(&columns, "image_base_url", c.ImageBaseURL)
-	setIf(&columns, "image_api_key", c.ImageAPIKey)
+	if err := sealIf(&columns, "image_api_key", c.ImageAPIKey, seal, imageKeyAAD(user)); err != nil {
+		return before, after, err
+	}
 	setIf(&columns, "image_model", c.ImageModel)
 	setIf(&columns, "tts_pronunciations_json", c.TTSPronunciationsJSON)
 	setIf(&columns, "push_prefs_json", c.PushPrefsJSON)

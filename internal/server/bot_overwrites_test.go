@@ -50,6 +50,7 @@ func newBotAPI(t *testing.T) *botAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealWithTestKey(t, st)
 	t.Cleanup(func() { st.Close() })
 	pod, err := st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"})
 	if err != nil {

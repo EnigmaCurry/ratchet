@@ -123,6 +123,33 @@ func main() {
 		log.Printf("ratchet [WARN] pod %s (%s): custom sandbox image %q quarantined: awaiting admin approval", q.PodSlug, q.PodID, q.SandboxImage)
 	}
 
+	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
+	sealer.SetHasSealedDataCheck(func() (bool, error) {
+		return st.HasSealedSecrets(context.Background())
+	})
+	if serr := sealer.VerifyKeyIfSealed(); serr != nil {
+		log.Fatalf("ratchet: %v", serr)
+	}
+	st.SetSealer(sealer)
+	switch n, unreadable, serr := st.SealStoredSecrets(context.Background()); {
+	case errors.Is(serr, secrets.ErrKeyUnavailable):
+		log.Printf("ratchet [WARN] image API keys, webhook secrets or push keys are still stored in plain, and new ones are refused, until the secrets key file can be used: %v", serr)
+	case serr != nil:
+		log.Fatalf("ratchet: %v", serr)
+	default:
+		if n > 0 {
+			log.Printf("ratchet: sealed %d stored secret(s) with the secrets key file; rewriting the database to remove their old copies", n)
+		}
+		if unreadable > 0 {
+			log.Printf("ratchet [WARN] %d stored image API key(s), webhook secret(s) or push key(s) do not open with the secrets key file: restore the right file, or enter them again", unreadable)
+		}
+	}
+	if done, serr := st.ScrubSealedSecrets(context.Background()); serr != nil {
+		log.Printf("ratchet [WARN] old copies of secrets that are sealed now can remain in the database file; the next start tries again: %v", serr)
+	} else if done {
+		log.Printf("ratchet: removed the old copies of sealed secrets from the database file")
+	}
+
 	vt := vault.New()
 	sb, err := newSandbox(cfg, st, vt)
 	if err != nil {
@@ -141,14 +168,6 @@ func main() {
 		defer cancel()
 		_ = sb.RuntimeInfo(probeCtx)
 	}()
-
-	sealer := secrets.NewFileSealer(cfg.SecretsKeyFile)
-	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
-	})
-	if serr := sealer.VerifyKeyIfSealed(); serr != nil {
-		log.Fatalf("ratchet: %v", serr)
-	}
 
 	// Stage 2: one-time import of legacy RATCHET_LLM_* env vars into the first
 	// active admin's account (with grants to existing users), plus deprecation

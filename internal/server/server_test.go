@@ -44,6 +44,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/tts"
@@ -258,6 +259,7 @@ func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 
 	cfg := config.Config{
@@ -4571,6 +4573,7 @@ func newTTSStoreServer(t *testing.T, synth model.Synthesizer, llm model.LLMClien
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	t.Cleanup(func() { st.Close() })
 	vt := vault.New()
 	cfg := config.Config{
@@ -5784,6 +5787,7 @@ func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
@@ -6063,6 +6067,7 @@ func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 	ctx := context.Background()
 	pod, err := st.CreatePod(ctx, model.Pod{Slug: "art", DisplayName: "Art", CreatedBy: "ryan@rymcg.tech"})
@@ -6167,6 +6172,7 @@ func TestBotGoldeneyeGenerateTorsoTextureEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 	ctx := context.Background()
 	pod, err := st.CreatePod(ctx, model.Pod{Slug: "torso", DisplayName: "Torso", CreatedBy: "ryan@rymcg.tech"})
@@ -6322,6 +6328,7 @@ func TestBotGoldeneyeAlignTextureAndGenerateAlignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 	ctx := context.Background()
 	pod, err := st.CreatePod(ctx, model.Pod{Slug: "art2", DisplayName: "Art2", CreatedBy: "ryan@rymcg.tech"})
@@ -7741,6 +7748,7 @@ func TestWebhookIngressIdempotencyHeadersAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	defer st.Close()
 
 	rawDB, err := sql.Open("sqlite", dbPath)
@@ -8107,4 +8115,14 @@ func TestWebhookIngressIdempotencyHeadersAndConcurrency(t *testing.T) {
 	if got := countWebhookMessages(); got != 10 {
 		t.Fatalf("final webhook_event messages count = %d, want 10", got)
 	}
+}
+
+// sealWithTestKey has st seal its secrets with a key that is in no file.
+func sealWithTestKey(t testing.TB, st *store.SQLiteStore) {
+	t.Helper()
+	sealer, err := secrets.NewFromKey([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
 }
