@@ -102,3 +102,51 @@ func TestClientKeyStaysHome(t *testing.T) {
 		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// TestKeyDoesNotFollowRedirects: an image server that redirects to another one, here at
+// another port of the same host, does not take the key along. One to itself does.
+func TestKeyDoesNotFollowRedirects(t *testing.T) {
+	var got []string
+	record := func(name string, r *http.Request) {
+		got = append(got, name+r.URL.Path+" "+r.Header.Get("Authorization"))
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("other", r)
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer other.Close()
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("own", r)
+		if strings.HasPrefix(r.URL.Path, "/v1/") {
+			http.Redirect(w, r, strings.Replace(r.URL.Path, "v1", "v2", 1), http.StatusTemporaryRedirect)
+			return
+		}
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer own.Close()
+	c := imagegen.NewClient(own.URL+"/v1", "server-key", "gpt-image-1", nil)
+	_, _, _ = c.ListModels(t.Context(), "", "")
+	_, _ = c.Generate(t.Context(), model.ImageGenRequest{Prompt: "p"})
+	want := "own/v1/models Bearer server-key\nown/v2/models Bearer server-key\nother/v2/models \n" +
+		"own/v1/images/generations Bearer server-key\nown/v2/images/generations Bearer server-key\nother/v2/images/generations "
+	if strings.Join(got, "\n") != want {
+		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), want)
+	}
+}
+
+// TestErrorsDoNotShowTheKey: an image server that puts the key in its error does not make
+// it visible to whoever asked for the image.
+func TestErrorsDoNotShowTheKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad header "+r.Header.Get("Authorization"), http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	c := imagegen.NewClient(srv.URL, "server-key", "gpt-image-1", nil)
+	_, _, lerr := c.ListModels(t.Context(), "", "")
+	_, gerr := c.Generate(t.Context(), model.ImageGenRequest{Prompt: "p"})
+	for _, err := range []error{lerr, gerr} {
+		if err == nil || strings.Contains(err.Error(), "server-key") || !strings.Contains(err.Error(), "bad header") {
+			t.Errorf("%v", err)
+		}
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
@@ -61,6 +62,7 @@ func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *h
 	if c.httpc == nil {
 		c.httpc = &http.Client{Timeout: c.timeout}
 	}
+	c.httpc = keyStaysHome(c.httpc)
 	if strings.HasPrefix(c.baseURL, "ssh://") {
 		if _, _, _, err := parseSSHURL(c.baseURL); err != nil {
 			c.sshErr = err
@@ -80,7 +82,7 @@ func (c *Client) keyFor(baseURL, key string) string {
 
 // statusError is the error for an answer that is not a success.
 func statusError(resp *http.Response, raw []byte, apiKey string) error {
-	message := extractUpstreamError(raw, resp.Status)
+	message := secrets.ScrubSecrets(extractUpstreamError(raw, resp.Status), apiKey) // it can echo the request
 	if apiKey == "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 		message += " — " + NoKey
 	}
@@ -568,8 +570,6 @@ func imageModelRank(id string) int {
 
 // extractUpstreamError surfaces a clean upstream error message, extracting the
 // OpenAI {"error":{"message":...}} field and capping the snippet at 4 KiB.
-// The API key never appears in these messages (it is only ever sent as an
-// Authorization header).
 func extractUpstreamError(raw []byte, status string) string {
 	var parsed struct {
 		Error struct {
