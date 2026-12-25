@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -36,6 +37,7 @@ type lockFaults struct {
 	used   func()             // called when a security key was checked
 	gone   func(podID string) // called before each DeletePod
 	made   func(podID string) // called before each CreateBot
+	listed func()             // called before each ListBotsByPod
 }
 
 func (f *lockFaults) set(step string, err error) {
@@ -69,6 +71,12 @@ func (s lockFaultStore) GetPod(ctx context.Context, id string) (model.Pod, error
 }
 
 func (s lockFaultStore) ListBotsByPod(ctx context.Context, id string) ([]model.Bot, error) {
+	s.mu.Lock()
+	listed := s.listed
+	s.mu.Unlock()
+	if listed != nil {
+		listed()
+	}
 	if err := s.at("list bots"); err != nil {
 		return nil, err
 	}
@@ -135,6 +143,12 @@ func (s lockFaultSandbox) ResetPodVM(context.Context, model.Pod) error {
 		hook()
 	}
 	return s.at("reset")
+}
+
+// ServePodSSH has a session that ends with ctx.
+func (s lockFaultSandbox) ServePodSSH(ctx context.Context, _ model.Pod, _ []string) (*sandbox.SSHSession, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 const lockRPID = "ratchet.example.com"
@@ -526,5 +540,70 @@ func TestFailedDeletionKeepsLockDue(t *testing.T) {
 		if err := h.srv.DeletePodAndResources(t.Context(), h.pod); err != nil || h.due() {
 			t.Errorf("%s: %v, still to be done after the deletion: %v", was, err, h.due())
 		}
+	}
+}
+
+// The time of a Pod runs out during a session, which sees it before the auto-locker does and
+// ends what runs in the Pod. An unlock just then waits for that, and is not hit by it.
+func TestSessionThatExpiresDoesNotHitUnlock(t *testing.T) {
+	const client = "Bearer client-1.secret-1"
+	for name, connect := range map[string]func(t *testing.T, url string) *bufio.Reader{
+		"terminal": func(t *testing.T, url string) *bufio.Reader {
+			_, br := wsTestDial(t, url, "/api/pods/p/terminal/ws?mode=start")
+			if m := wsReadText(t, br); m["type"] != "ready" {
+				t.Fatalf("%v", m)
+			}
+			return br
+		},
+		"ssh": func(t *testing.T, url string) *bufio.Reader {
+			_, br := sshWSDial(t, url, "/api/ssh/pods/p/connect", client)
+			return br
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLockHarness(t)
+			on := true
+			if _, _, err := h.st.EditPod(t.Context(), "p", func(model.Pod) (model.PodChange, error) { return model.PodChange{SSHEnabled: &on}, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.st.SetPodMember(t.Context(), "p", "u@example.com", model.PodRoleOwner); err != nil {
+				t.Fatal(err)
+			}
+			(&sshTestEnv{st: h.st}).addClient(t, "client-1", "u@example.com", "secret-1")
+			ts := httptest.NewServer(h.srv)
+			defer ts.Close()
+			br := connect(t, ts.URL)
+
+			unlocked := make(chan bool, 1)
+			var once sync.Once
+			h.lockFaults.mu.Lock()
+			h.listed = func() {
+				once.Do(func() {
+					go func() { unlocked <- !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() }()
+					time.Sleep(100 * time.Millisecond)
+				})
+			}
+			h.hook = func() {
+				if _, usable := h.vt.PeekPodDEK("p"); usable {
+					t.Error("the Pod is reset although it was unlocked again")
+				}
+			}
+			h.lockFaults.mu.Unlock()
+			h.vt.UpdatePodAutoLock("p", 1)
+			for m := wsReadText(t, br); m["type"] != "locked"; m = wsReadText(t, br) {
+			}
+			select {
+			case ok := <-unlocked:
+				if !ok {
+					t.Error("not unlocked after the lock")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("nothing was ended in the Pod")
+			}
+			if h.count() != 1 || h.due() {
+				t.Errorf("%d resets, still to be done %v", h.count(), h.due())
+			}
+		})
 	}
 }
