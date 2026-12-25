@@ -753,10 +753,38 @@ versions no longer do this, but do not remove what is there already.
 
 It prints numbers and table names only, reads the database without changing it,
 also beside a running server, and gives up after 10 seconds. It never fails for
-what it finds. Ratchet has no command that removes these rows. An `INFO` line
+what it finds. An `INFO` line
 counts messages that a deleted Pod sent to one that exists: those are in use.
 Another one names tables that a newer schema links in a way the check does not
 know, so that it could not check them in full.
+
+To delete the rows, look at the counts first, then stop the server, copy the database
+and delete:
+
+```bash
+ratchet db clean-orphans           # lists the same counts, changes nothing
+# stop the server; copy ratchet.db, and ratchet.db-wal if there is one
+ratchet db clean-orphans --apply   # asks before it deletes
+```
+
+- It deletes exactly the rows it lists, all or none of them: it checks the result before
+  it keeps it. Rows of Pods and bots that exist stay as they are, and so do messages that
+  a deleted Pod sent to one that exists. It does not need the key of an encrypted Pod.
+- `--apply` refuses while another program has the database open, such as the server, also
+  an older version of it. Run it on the machine (or in the container) where the server
+  runs: it cannot see that a server on another machine or in a virtual machine has the
+  file open. No server can start on the database until it is done.
+- It refuses a database whose schema is not that of the version you run: start and stop
+  the server of that version once, or run the command of the server's version.
+- Without a terminal to ask on, it deletes only with `--yes`.
+- **Matrix:** the rooms of the deleted Pods and bots stay on the homeserver, with what was
+  written there. When Ratchet next runs with the Matrix bridge on, its bots leave these
+  rooms and remove the owner from them, as after every delete of a Pod.
+- It does not touch files of the deleted Pods in the data directory, their containers,
+  networks and volumes (see "Left-over Pod resources" above), or backups. The database
+  file does not get smaller, and deleted text can stay in its unused parts until
+  something overwrites it.
+- 300,000 left-over messages among 600,000 took about 13 seconds.
 
 No left-over row makes a bot run: a left-over webhook answers 404, a schedule does
 not run, and a bot's message search does not return left-over messages. If the Pod
@@ -765,7 +793,7 @@ keep their names, so that a new webhook cannot have one of them, and its open co
 approvals are still counted there. Deleting such a webhook from the Pod's webhook
 list removes it.
 
-The text of left-over rows is still in the database file and its backups, that of
+Until they are deleted, the text of left-over rows is still in the database file and its backups, that of
 messages also in its search index, and some of it can be read by whoever has the
 file:
 

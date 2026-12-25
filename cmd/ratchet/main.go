@@ -579,6 +579,8 @@ func subcommand(args []string, envFile *string) func(args []string) int {
 		}
 	case "doctor":
 		return runDoctor
+	case "db":
+		return runDB
 	case "sandbox":
 		return runSandbox
 	case "matrix":

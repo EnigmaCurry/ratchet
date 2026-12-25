@@ -28,6 +28,7 @@ Commands:
   serve                         Run the Ratchet control plane daemon (default)
   init                          Interactive / scripted setup writing ratchet.env
   doctor                        Run preflight checks (config, auth, TLS, runtime, FUSE, LLM)
+  db clean-orphans              List left-over rows of deleted Pods and bots; delete them with --apply
   sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
   mcp servers|tools|call        Query and call configured MCP servers (stdio or Streamable HTTP)
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME

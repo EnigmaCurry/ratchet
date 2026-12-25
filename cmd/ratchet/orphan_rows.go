@@ -52,7 +52,7 @@ func orphanRowsDoctorChecks(ctx context.Context, cfg config.Config) []doctorChec
 	if len(left) == 0 {
 		checks = append(checks, line("PASS", "no rows left over from deleted Pods or bots"))
 	} else {
-		checks = append(checks, line("WARN", strings.Join(left, "; ")+". These rows stayed in the database when what they belong to was deleted; Ratchet removes nothing of them by itself (see \"Left-over database rows\" in docs/setup.md)"))
+		checks = append(checks, line("WARN", strings.Join(left, "; ")+". These rows stayed in the database when what they belong to was deleted; Ratchet removes nothing of them by itself, `ratchet db clean-orphans` does (see \"Left-over database rows\" in docs/setup.md)"))
 	}
 	if len(senders) > 0 {
 		checks = append(checks, line("INFO", "sent from deleted Pods: "+strings.Join(senders, "; ")+". These are in use: they belong to Pods that exist, and only name a deleted one as the sender"))
