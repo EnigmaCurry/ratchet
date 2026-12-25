@@ -3706,14 +3706,17 @@ const (
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
 // removes what stands under the temporary name once the file was ours, also what another
-// process put there (the name is random and private, and rm does not follow links).
+// process put there, except a folder (the name is random and private, and rm does not follow
+// links).
 // The new content is read through descriptors opened at the start: on an encrypted Pod
 // gocryptfs does not open a file, also not through /proc/self/fd, once its name is gone.
 // So a rewrite in place empties the target only when the new content is open and was read
 // once in full, and it goes on if the temporary file is replaced. Otherwise the write then
 // fails; when that happens in the rename itself, only one with LINKS=exact notices.
 // If a rewrite in place breaks off midway (a full disk), the target holds only the start of
-// the new content; the error says so and the temporary file stays, with all of it, until swept.
+// the new content; the error says so and the temporary file stays, with all of it, until swept
+// (in /tmp, where it is when the target's folder has no write access, nothing sweeps it). A
+// SIGKILL during that copy leaves the same, without an error text.
 //
 // With LINKS=exact the data lands at PATH or nowhere. The script goes down to the folder
 // one step at a time, refusing links, and from then on names files relative to it, so that
@@ -3784,7 +3787,7 @@ else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
 # bot could make a link meanwhile. They are opened at once: when the name is gone, gocryptfs
 # opens the file no more, not even through /proc, and does not change its mode.
 # (fail exits with 9: any other status is a file that could not be created, so not ours. It
-# removes whatever has the name of the staged file then: nobody else has a use for that name.)
+# removes whatever has the name of the staged file then, but no folder: nobody else has a use for that name.)
 staged() { [ "$(stat -c %d:%i -- "$1")" = "$i" ]; } # is it still the file with the name $1, and no link?
 gone() { fail "the temporary file for $1 was replaced by another process, so nothing was written"; }
 (
@@ -3796,7 +3799,7 @@ set -C
 	{
 		open=1
 		i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] ||
-			fail "cannot check the temporary file for $1, so nothing was written: the image needs a stat that knows -c and -L, and /proc"
+			fail "cannot check the temporary file for $1, so nothing was written: the image needs a stat that knows -c and -L, and /proc, or another process removed the file"
 		cat >&3 || fail "cannot stage $t"
 		got=$(cat <&4 | wc -c) # reads all of it: what cannot be read is found out here
 		case $got in '' | *[!0-9\ ]*) fail "cannot size the temporary file for $1, so nothing was written" ;; esac
