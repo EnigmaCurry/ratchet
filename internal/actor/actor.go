@@ -415,6 +415,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// did not: if EndBot cut it short, its events go back to the queue.
 	endTurn := func(status string) {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)
+		e.forgetFailedEvents(turnEventIDs())
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
@@ -1773,14 +1774,32 @@ func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavail
 
 // requeue puts claimed events back in the queue, to be tried again, because of err. If that
 // fails too, the bot's next loop recovers them.
+// The log has a failure once for an event, however often that is tried.
 func (e *Engine) requeue(ctx context.Context, pod model.Pod, bot model.Bot, what string, err error, eventIDs ...string) {
 	if !errors.Is(err, model.ErrPodLocked) && !errors.Is(err, model.ErrBotArchived) {
-		e.recordLog("error", "actor", pod, bot, what+"; it is tried again", err.Error())
+		e.mu.Lock()
+		logged := true
+		for _, id := range eventIDs {
+			logged = logged && e.failedEvents[id]
+			e.failedEvents[id] = true
+		}
+		e.mu.Unlock()
+		if !logged {
+			e.recordLog("error", "actor", pod, bot, what+"; it is tried again", err.Error())
+		}
 	}
 	for _, id := range eventIDs {
 		_ = retryStore(ctx, func(ctx context.Context) error {
 			return e.deps.Store.UpdateMailboxStatus(ctx, id, model.MailboxPending)
 		})
+	}
+}
+
+func (e *Engine) forgetFailedEvents(eventIDs []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range eventIDs {
+		delete(e.failedEvents, id)
 	}
 }
 

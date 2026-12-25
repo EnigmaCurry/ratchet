@@ -356,3 +356,55 @@ func TestApprovedCommandMissedAtTurnStart(t *testing.T) {
 	waitIdle(t, h, eng, "b")
 	h.outcome(t, "b", id, "approved by u1", 1, model.BashApprovalStatusExecuted)
 }
+
+// A queued message that can never be stored is logged once.
+func TestFailureOfEventIsLoggedOnce(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	st := &faultStore{SQLiteStore: h.st}
+	eng.deps.Store = st
+	var tries atomic.Int32
+	f := func(what string) error {
+		if what == "message" {
+			tries.Add(1)
+			return errBrokenStore
+		}
+		return nil
+	}
+	logged := func() (n int) {
+		for _, l := range h.logs.List() {
+			if l.Level == "error" && strings.Contains(l.Message, "Failed to store a queued message") {
+				n++
+			}
+		}
+		return n
+	}
+	startEngine(t, eng)
+	for round := 1; round <= 2; round++ {
+		st.fail.Store(&f)
+		tries.Store(0)
+		payload, _ := json.Marshal(inboxPayload{Content: "ONE", Sender: "u1"})
+		if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool {
+			eng.wake(bot.ID)
+			return tries.Load() >= 5
+		}, "five tries")
+		st.fail.Store(nil)
+		waitFor(t, func() bool {
+			if h.llm.requestCount() < round {
+				eng.wake(bot.ID)
+			}
+			return h.llm.requestCount() == round && !h.isRunning(eng, bot.ID)
+		}, "the answer")
+		waitIdle(t, h, eng, bot.ID)
+		if n := logged(); n != round {
+			t.Errorf("logged %d times for %d events", n, round)
+		}
+	}
+	if len(eng.failedEvents) != 0 {
+		t.Errorf("still remembered: %v", eng.failedEvents)
+	}
+}

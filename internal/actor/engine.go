@@ -111,6 +111,8 @@ type Engine struct {
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
 	executing map[string]bool               // approval ID -> this process runs its command, or ran it and has not marked it
+	// failedEvents has the queued events of which a failure is logged (see requeue).
+	failedEvents map[string]bool
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
 	// ending has the bots among them that EndBot holds.
@@ -209,6 +211,7 @@ func NewEngine(deps Deps) *Engine {
 		running:               make(map[string]bool),
 		cancels:               make(map[string]context.CancelFunc),
 		executing:             make(map[string]bool),
+		failedEvents:          make(map[string]bool),
 		holds:                 make(map[string]int),
 		ending:                make(map[string]bool),
 		compactCancels:        make(map[string]context.CancelFunc),
