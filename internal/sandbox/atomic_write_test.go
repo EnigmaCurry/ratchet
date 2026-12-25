@@ -36,6 +36,14 @@ func runAtomicWrite(prefix []string, path, data string, size int) (string, error
 func runAtomicWriteCmd(prefix []string, ec ExecConfig, cmd []string, data string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if prefix == nil { // on this host, where a write must not sweep the real /tmp
+		tmp, err := os.MkdirTemp("", "write")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(tmp)
+		cmd = withTMPDIR(cmd, tmp)
+	}
 	argv := append(append([]string(nil), prefix...), cmd...)
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.Stdin = strings.NewReader(data)
@@ -46,6 +54,14 @@ func runAtomicWriteCmd(prefix []string, ec ExecConfig, cmd []string, data string
 		err = checkRootExec(ec, stdout.Bytes(), "write")
 	}
 	return stdout.String() + stderr.String(), err
+}
+
+// withTMPDIR gives cmd, an env -i …, a TMPDIR unless it has one.
+func withTMPDIR(cmd []string, dir string) []string {
+	if slices.ContainsFunc(cmd, func(a string) bool { return strings.HasPrefix(a, "TMPDIR=") }) {
+		return cmd
+	}
+	return slices.Insert(slices.Clone(cmd), 2, "TMPDIR="+dir)
 }
 
 // podmanAtomicWrite runs it in image (dash in Debian, busybox in Alpine) as
@@ -731,7 +747,8 @@ func TestExactWrite(t *testing.T) {
 			ec := writeFileExec(w.config, 3, pathExact)
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			c := exec.CommandContext(ctx, ec.Cmd[0], ec.Cmd[1:]...)
+			cmd := withTMPDIR(ec.Cmd, t.TempDir())
+			c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
 			in, err := c.StdinPipe()
 			do(t, err)
 			var out bytes.Buffer
