@@ -107,3 +107,23 @@ func TestResetOfBusyPod(t *testing.T) {
 		reapRemoveTimeout = limit
 	}
 }
+
+// Someone gives up just as they get the Mutex. They do not keep it.
+func TestWaitMutexGivesUpAtTheEnd(t *testing.T) {
+	var mu waitMutex
+	mu.Lock()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waited := make(chan error, 1)
+	go func() { waited <- mu.lockWithin(ctx) }()
+	time.Sleep(20 * time.Millisecond)
+	mu.waitMu.Lock()
+	mu.Unlock()
+	time.Sleep(20 * time.Millisecond) // it is to be handed over
+	cancel()
+	time.Sleep(20 * time.Millisecond) // and is not wanted any more
+	mu.waitMu.Unlock()
+	if err := <-waited; err != nil && !mu.TryLock() {
+		t.Error("it is kept")
+	}
+}
