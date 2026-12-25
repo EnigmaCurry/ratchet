@@ -215,18 +215,34 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		// Hold mailbox processing while a durable budget pause is active so
 		// no wake path can retry in a loop until the budget is raised or the
 		// period rolls over.
-		if bp, paused := e.isBotBudgetPaused(ctx, botID); paused {
+		var bp *model.BotBudgetPause
+		if err := retryStore(ctx, func(ctx context.Context) (err error) {
+			bp, err = e.deps.Store.GetBotBudgetPause(ctx, botID)
+			return err
+		}); err != nil {
+			// Not run either: later events would overtake those that a pause has parked.
+			if ctx.Err() == nil {
+				e.recordLog("error", "actor", model.Pod{}, model.Bot{ID: botID}, "Failed to read whether the bot is paused; its events stay queued and are tried again", err.Error())
+			}
+			e.endLoopForNow(ctx, botID)
+			return
+		}
+		if bp != nil {
 			if !bp.ResetAt.IsZero() && !e.now().Before(bp.ResetAt) {
 				_ = e.tryResumeBudgetPausedBot(ctx, *bp, false)
 			}
-			if bp2, stillPaused := e.isBotBudgetPaused(ctx, botID); stillPaused {
-				e.setState(ctx, bp2.PodID, botID, model.BotStatePausedBudget, "Paused: model budget reached")
+			now, err := e.deps.Store.GetBotBudgetPause(ctx, botID)
+			if now != nil || err != nil {
+				e.setState(ctx, bp.PodID, botID, model.BotStatePausedBudget, "Paused: model budget reached")
 				// Look again under the engine mutex: wake() does nothing while this loop
 				// counts as running, so a resume just before would leave its events queued.
 				e.mu.Lock()
-				if _, stillPaused = e.isBotBudgetPaused(ctx, botID); stillPaused {
+				if now, err = e.deps.Store.GetBotBudgetPause(ctx, botID); now != nil || err != nil {
 					e.clearRunningLocked(botID)
 					e.mu.Unlock()
+					if err != nil { // it may have ended
+						e.retryLater(botID)
+					}
 					return
 				}
 				e.mu.Unlock()
@@ -249,14 +265,19 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		}
 
 		if stop := e.runTurn(ctx, botID, ev); stop {
-			e.mu.Lock()
-			seq := e.clearRunningLocked(botID)
-			e.mu.Unlock()
-			e.setIdleState(ctx, seq, botID)
-			e.retryLater(botID)
+			e.endLoopForNow(ctx, botID)
 			return
 		}
 	}
+}
+
+// endLoopForNow ends a loop because the store fails. The next wake or sweep begins one.
+func (e *Engine) endLoopForNow(ctx context.Context, botID string) {
+	e.mu.Lock()
+	seq := e.clearRunningLocked(botID)
+	e.mu.Unlock()
+	e.setIdleState(ctx, seq, botID)
+	e.retryLater(botID)
 }
 
 // setIdleState writes the state of a bot that has nothing to do now, for a loop that has
@@ -348,7 +369,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// Materialize the event if it was not already appended (paused/resumed path).
 	if !payloadAlreadyAppended(ev) {
 		if err := e.materializeEvent(ctx, pod, bot, ev); err != nil {
-			return
+			e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", err, ev.ID)
+			return true
 		}
 	}
 
@@ -368,14 +390,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// below are claimed and completed in this turn rather than triggering an
 	// empty follow-up turn.
 	priority := priorityForEventType(ev.EventType)
-	preDrained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
-	for i := range preDrained {
-		if !payloadAlreadyAppended(&preDrained[i]) {
-			if merr := e.materializeEvent(ctx, pod, bot, &preDrained[i]); merr != nil {
+	drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
+	var preDrained []model.MailboxEvent
+	for _, mev := range drained {
+		if !payloadAlreadyAppended(&mev) {
+			if merr := e.materializeEvent(ctx, pod, bot, &mev); merr != nil {
+				e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", merr, mev.ID)
 				continue
 			}
 		}
-		if p := priorityForEventType(preDrained[i].EventType); p < priority {
+		preDrained = append(preDrained, mev)
+		if p := priorityForEventType(mev.EventType); p < priority {
 			priority = p
 		}
 	}
@@ -390,6 +415,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// did not: if EndBot cut it short, its events go back to the queue.
 	endTurn := func(status string) {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)
+		e.forgetFailedEvents(turnEventIDs())
 		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
 		for i := range preDrained {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
@@ -404,7 +430,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	// Execute any approved bash/monitor command(s) claimed by this turn under
 	// BeginTurn/EndTurn and turnCtx BEFORE loading the transcript for the LLM.
-	proceedWithLLM, ranApproved := e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained)
+	proceedWithLLM, ranApproved, err := e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained)
+	if err != nil {
+		e.requeue(ctx, pod, bot, "Failed to start an approved command or to store its output", err, turnEventIDs()...)
+		return true
+	}
 	if !proceedWithLLM {
 		finishTurnEvents(model.MailboxDone)
 		return
@@ -420,8 +450,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// WakeSource is tracked for both real bots and child tasks using
 	// isHumanUserEvent (never userOwned).
 	turnEv := turnEventContext{
-		chainID: ev.ChainID,
-		hop:     ev.HopCount,
+		chainID:       ev.ChainID,
+		hop:           ev.HopCount,
+		budgetChanges: e.budgetChanges.Load(),
 	}
 	e.updateWakeSource(&turnEv, pod, ev)
 	for i := range preDrained {
@@ -1240,14 +1271,22 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// Mid-turn tool-boundary injection.
 		// These end with the turn, like the event that started it.
 		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
-		preDrained = append(preDrained, drained...)
 		for _, mev := range drained {
 			p := parseInboxPayload(mev.Payload)
+			if mev.EventType == model.EventBashApprovalResponse && p.ApprovalDecision == model.BashApprovalStatusApproved {
+				// Commands run at the start of a turn, and this one was missed there.
+				_ = retryStore(ctx, func(ctx context.Context) error {
+					return e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxPending)
+				})
+				continue
+			}
 			if !p.AlreadyAppended {
 				if err := e.materializeEvent(ctx, pod, bot, &mev); err != nil {
+					e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", err, mev.ID)
 					continue
 				}
 			}
+			preDrained = append(preDrained, mev)
 			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
 				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Tool execution complete; reading new event."})
 			}
@@ -1733,6 +1772,37 @@ func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavail
 	)
 }
 
+// requeue puts claimed events back in the queue, to be tried again, because of err. If that
+// fails too, the bot's next loop recovers them.
+// The log has a failure once for an event, however often that is tried.
+func (e *Engine) requeue(ctx context.Context, pod model.Pod, bot model.Bot, what string, err error, eventIDs ...string) {
+	if !errors.Is(err, model.ErrPodLocked) && !errors.Is(err, model.ErrBotArchived) {
+		e.mu.Lock()
+		logged := true
+		for _, id := range eventIDs {
+			logged = logged && e.failedEvents[id] != ""
+			e.failedEvents[id] = bot.ID
+		}
+		e.mu.Unlock()
+		if !logged {
+			e.recordLog("error", "actor", pod, bot, what+"; it is tried again", err.Error())
+		}
+	}
+	for _, id := range eventIDs {
+		_ = retryStore(ctx, func(ctx context.Context) error {
+			return e.deps.Store.UpdateMailboxStatus(ctx, id, model.MailboxPending)
+		})
+	}
+}
+
+func (e *Engine) forgetFailedEvents(eventIDs []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range eventIDs {
+		delete(e.failedEvents, id)
+	}
+}
+
 // materializeEvent appends a user-role Message for a not-yet-appended mailbox
 // event (the paused/resumed path) and broadcasts message_created. The event counts as
 // appended from then on, also if its turn is cut short and it is taken again.
@@ -2216,6 +2286,7 @@ type turnEventContext struct {
 	wakeInitialized  bool
 	hasHumanWake     bool
 	nonHumanTainted  bool
+	budgetChanges    uint64 // Engine.budgetChanges as the turn began
 }
 
 // isHumanUserEvent reports whether eventType represents direct human user input

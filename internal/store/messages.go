@@ -134,7 +134,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		return model.Message{}, err
 	}
 	defer vault.ZeroBytes(dek)
-	if len(msg.EndsEvents) == 0 && msg.OfEvent == "" {
+	if len(msg.EndsEvents) == 0 && msg.OfEvent == "" && msg.OutputOf == "" {
 		return insertMessage(ctx, s.db, msg, encFlag, dek)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -149,7 +149,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 	return saved, tx.Commit()
 }
 
-// storeWithEvents stores msg in tx and does what its EndsEvents and OfEvent say.
+// storeWithEvents stores msg in tx and does what its EndsEvents, OfEvent and OutputOf say.
 func storeWithEvents(ctx context.Context, tx *sql.Tx, msg model.Message, encFlag bool, dek []byte) (model.Message, error) {
 	saved, err := insertMessage(ctx, tx, msg, encFlag, dek)
 	if err != nil {
@@ -164,6 +164,18 @@ func storeWithEvents(ctx context.Context, tx *sql.Tx, msg model.Message, encFlag
 	if msg.OfEvent != "" {
 		if err := markEventAppended(ctx, tx, msg.OfEvent, saved.Seq, encFlag, dek); err != nil {
 			return model.Message{}, err
+		}
+	}
+	if msg.OutputOf != "" {
+		res, err := tx.ExecContext(ctx, `UPDATE bash_approvals SET status = ? WHERE id = ? AND status = ?`,
+			model.BashApprovalStatusExecuted, msg.OutputOf, model.BashApprovalStatusRunning)
+		if err != nil {
+			return model.Message{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return model.Message{}, err
+		} else if n == 0 {
+			return model.Message{}, model.ErrBashApprovalNotApproved
 		}
 	}
 	return saved, nil
@@ -221,7 +233,7 @@ func insertMessage(ctx context.Context, exe dbExecer, msg model.Message, encFlag
 		return model.Message{}, err
 	}
 	msg.Seq = seq
-	msg.EndsEvents, msg.OfEvent = nil, ""
+	msg.EndsEvents, msg.OfEvent, msg.OutputOf = nil, "", ""
 	return msg, nil
 }
 

@@ -316,6 +316,25 @@ type BashApproval struct {
 	CreatedAt     time.Time           `json:"created_at"`
 }
 
+// ApprovalCancelledByLock is the DecidedBy of an approved command that did not start before
+// its Pod was locked. All that begin with ApprovalCancelledByLockPrefix mean so.
+const (
+	ApprovalCancelledByLockPrefix = "system:pod_"
+	ApprovalCancelledByLock       = ApprovalCancelledByLockPrefix + "locked"
+)
+
+// BashApprovalRecord is what a decision on an approval leaves: rows for the bot's log, and
+// the event that tells the bot. Messages with OfEvent set to the event's ID are its text.
+type BashApprovalRecord struct {
+	Messages []Message // the store fills in what it assigns, such as Seq
+	Event    *MailboxEvent
+}
+
+// BashApprovalRecorder makes the record of an approval that has just been decided. The
+// store writes it together with the decision, or neither. It runs inside a transaction, so
+// it must not use the store. It may be nil, and may return nil.
+type BashApprovalRecorder func(BashApproval) *BashApprovalRecord
+
 // BashApprovalRef is a lock-safe lightweight pointer to a bash_approvals row
 // containing zero sensitive command content.
 type BashApprovalRef struct {
@@ -557,12 +576,18 @@ type BashApprovalStore interface {
 	HasPendingBashApproval(ctx context.Context, botID string, now time.Time) (bool, error)
 	CountPendingBashApprovalsByPod(ctx context.Context, podID string, now time.Time) (int, error)
 	CountPendingBashApprovalsByPodMap(ctx context.Context, now time.Time) (map[string]int, error)
-	ApproveBashApproval(ctx context.Context, id, botID, decidedBy, expectedHash, alwaysAllowPattern string, now time.Time) (BashApproval, error)
-	DenyBashApproval(ctx context.Context, id, botID, decidedBy, reason string, now time.Time) (BashApproval, error)
+	ApproveBashApproval(ctx context.Context, id, botID, decidedBy, expectedHash, alwaysAllowPattern string, now time.Time, record BashApprovalRecorder) (BashApproval, error)
+	DenyBashApproval(ctx context.Context, id, botID, decidedBy, reason string, now time.Time, record BashApprovalRecorder) (BashApproval, error)
 	ClaimApprovedBashApprovalForRun(ctx context.Context, id, botID string) (BashApproval, error)
 	MarkBashApprovalExecuted(ctx context.Context, id string) error
-	MarkBashApprovalInterrupted(ctx context.Context, id string) error
-	ExpireBashApproval(ctx context.Context, id string, now time.Time) (BashApproval, bool, error)
+	// MarkBashApprovalInterrupted fails with ErrBashApprovalNotApproved if it is not running.
+	MarkBashApprovalInterrupted(ctx context.Context, id string, record BashApprovalRecorder) error
+	// CancelUnstartedBashApproval ends an approved command that will not run. The recorded
+	// event is ev, which is stored already, with the payload it gets. The approval that
+	// record gets has only an ID if it cannot be read. Fails with
+	// ErrBashApprovalNotApproved if it is neither approved nor cancelled.
+	CancelUnstartedBashApproval(ctx context.Context, id string, ev MailboxEvent, cancelledBy string, now time.Time, record BashApprovalRecorder) error
+	ExpireBashApproval(ctx context.Context, id string, now time.Time, record BashApprovalRecorder) (BashApproval, bool, error)
 	ListExpiredPendingBashApprovalRefs(ctx context.Context, podID string, now time.Time) ([]BashApprovalRef, error)
 	ListRunningBashApprovalRefs(ctx context.Context, podID string) ([]BashApprovalRef, error)
 	CancelPendingBashApprovalsByBot(ctx context.Context, botID, cancelledBy string, now time.Time) (int, error)

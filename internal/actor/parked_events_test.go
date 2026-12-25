@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,8 +16,8 @@ import (
 
 var errBrokenStore = errors.New("disk I/O error")
 
-// markStore calls onMark before an approval is marked executed, with the number of the
-// attempt, and fails with its error. It refuses the first failClaims claims.
+// markStore calls onMark before the output of a command is stored, and its approval marked
+// executed, with the number of the attempt, and fails with its error. It refuses the first failClaims claims.
 type markStore struct {
 	*store.SQLiteStore
 	onMark     func(call int) error
@@ -24,11 +25,13 @@ type markStore struct {
 	failClaims atomic.Int32
 }
 
-func (s *markStore) MarkBashApprovalExecuted(ctx context.Context, id string) error {
-	if err := s.onMark(int(s.marks.Add(1))); err != nil {
-		return err
+func (s *markStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	if m.OutputOf != "" {
+		if err := s.onMark(int(s.marks.Add(1))); err != nil {
+			return model.Message{}, err
+		}
 	}
-	return s.SQLiteStore.MarkBashApprovalExecuted(ctx, id)
+	return s.SQLiteStore.AppendMessage(ctx, m)
 }
 
 func (s *markStore) ClaimApprovedBashApprovalForRun(ctx context.Context, id, botID string) (model.BashApproval, error) {
@@ -91,19 +94,17 @@ func waitIdle(t *testing.T, h *realRecoveryHarness, eng *Engine, botID string) {
 
 // An approved command has ended, and its Pod is unlocked again before the approval is
 // marked executed, or that fails: the command is not called interrupted and does not run
-// again. If it was never marked, the bot is told after a restart.
+// again.
 func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		failed int // the first attempts to mark that fail
 		marks  int32
-		status string
 		again  bool // an archive that fails has the event run again
 	}{
-		{"unlock while it is marked", 0, 1, model.BashApprovalStatusExecuted, false},
-		{"marked at the third attempt", 2, 3, model.BashApprovalStatusExecuted, false},
-		{"never marked", 1 << 30, 3, model.BashApprovalStatusRunning, false},
-		{"never marked, event run again", 1 << 30, 3, model.BashApprovalStatusRunning, true},
+		{"unlock while it is marked", 0, 1, false},
+		{"marked at the third attempt", 2, 3, false},
+		{"event run again", 2, 3, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -128,30 +129,86 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 			if n := len(h.sandbox.bashCalls); n != 1 || told() != 0 {
 				t.Errorf("the command ran %d times, told of an interruption %d times; want 1 and 0", n, told())
 			}
-			if got, err := h.st.GetBashApproval(ctx, id); err != nil || got.Status != c.status {
-				t.Errorf("approval %q, %v; want %s", got.Status, err, c.status)
+			if got, err := h.st.GetBashApproval(ctx, id); err != nil || got.Status != model.BashApprovalStatusExecuted {
+				t.Errorf("approval %q, %v; want executed", got.Status, err)
 			}
 			if n := st.marks.Load(); n != c.marks {
 				t.Errorf("%d attempts to mark it, want %d", n, c.marks)
 			}
-			never := c.status == model.BashApprovalStatusRunning
-			if eng.isExecuting(id) != never {
-				t.Errorf("remembered as running = %v", !never)
+			if eng.isExecuting(id) {
+				t.Error("still remembered as running")
 			}
-			if logged := hasErrorLog(h, errBrokenStore); logged != never {
-				t.Errorf("logged = %v, want %v", logged, never)
+			log := h.log(t, "b")
+			if log[len(log)-1].Role != "assistant" {
+				t.Errorf("the last message is %q, want an answer to the output", log[len(log)-1].Content)
 			}
-			if !never {
-				return
-			}
-			h.llm.respond = nil
-			next := h.newEngine()
-			startEngine(t, next)
-			waitIdle(t, h, next, "b")
-			if n := len(h.sandbox.bashCalls); n != 1 || told() != 1 {
-				t.Errorf("after a restart: ran %d times, told %d times; want 1 and 1", n, told())
+			for _, m := range log {
+				if strings.Contains(m.Content, "did NOT run") {
+					t.Errorf("told that the command did not run: %q", m.Content)
+				}
 			}
 		})
+	}
+}
+
+// endingStore ends the engine right before or right after the output of a command is stored.
+type endingStore struct {
+	*store.SQLiteStore
+	before bool
+	stop   func()
+}
+
+func (s *endingStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	end := func(now bool) {
+		if now && strings.Contains(m.Content, "approved by u1") {
+			go s.stop()
+			<-ctx.Done()
+		}
+	}
+	end(s.before)
+	saved, err := s.SQLiteStore.AppendMessage(ctx, m)
+	end(!s.before)
+	return saved, err
+}
+
+// Ratchet ends as the output of an approved command is stored. After the restart the bot
+// has either the output or the notice that the command was interrupted, not both.
+func TestRestartAsOutputIsStored(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		ctx := context.Background()
+		h := newRealRecoveryHarness(t)
+		eng := h.newEngine()
+		st := &endingStore{SQLiteStore: h.st, before: before}
+		eng.deps.Store = st
+		pod, id := openCard(t, h, eng)
+		ended := make(chan struct{})
+		st.stop = func() { h.stop(); close(ended) }
+		h.approved(t, id)
+		eng.wake("b")
+		<-ended
+
+		next := h.newEngine()
+		startEngine(t, next)
+		h.unlock(pod, next)
+		waitFor(t, func() bool { return h.llm.requestCount() >= 2 }, "the bot to go on")
+		waitIdle(t, h, next, "b")
+		output, told := 0, 0
+		for _, m := range h.log(t, "b") {
+			if m.Role == "user" {
+				output += strings.Count(m.Content, "approved by u1")
+				told += strings.Count(m.Content, testInterruptedCommand)
+			}
+		}
+		want := [3]int{1, 1, 0}
+		if before {
+			want = [3]int{1, 0, 1}
+		}
+		if got := [3]int{len(h.sandbox.bashCalls), output, told}; got != want {
+			t.Errorf("ended before = %v: ran, output, told of an interruption = %v; want %v", before, got, want)
+		}
+		if apr, err := h.st.GetBashApproval(ctx, id); err != nil || (apr.Status == model.BashApprovalStatusExecuted) == before {
+			t.Errorf("ended before = %v: approval %q, %v", before, apr.Status, err)
+		}
 	}
 }
 
@@ -169,7 +226,7 @@ func TestFailedClaimIsForgotten(t *testing.T) {
 	h := newRealRecoveryHarness(t)
 	eng := h.newEngine()
 	st := &markStore{SQLiteStore: h.st, onMark: func(int) error { return nil }}
-	st.failClaims.Store(1)
+	st.failClaims.Store(3)
 	eng.deps.Store = st
 	_, id, _ := approveCommand(t, h, eng)
 	if n := len(h.sandbox.bashCalls); n != 0 || st.failClaims.Load() != 0 {
@@ -605,15 +662,21 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 // pauseStore calls its hooks around accesses to budget pauses.
 type pauseStore struct {
 	*store.SQLiteStore
+	onRead      func(ctx context.Context) error
 	afterRead   func()       // a pause that is there was read
 	onUpsert    func() error // before a pause is stored
 	afterUpsert func()
-	afterDelete func()
+	afterEnd    func()       // of a pause
 	failResume  atomic.Int32 // the first calls that fail
 	failGetBot  atomic.Int32
 }
 
 func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	if s.onRead != nil {
+		if err := s.onRead(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p, err := s.SQLiteStore.GetBotBudgetPause(ctx, botID)
 	if p != nil && s.afterRead != nil {
 		s.afterRead()
@@ -634,12 +697,15 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 	return err
 }
 
-func (s *pauseStore) DeleteBotBudgetPause(ctx context.Context, botID string) error {
-	err := s.SQLiteStore.DeleteBotBudgetPause(ctx, botID)
-	if s.afterDelete != nil {
-		s.afterDelete()
+func (s *pauseStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+	if s.failResume.Add(-1) >= 0 {
+		return 0, errBrokenStore
 	}
-	return err
+	n, err := s.SQLiteStore.EndBudgetPause(ctx, botID)
+	if s.afterEnd != nil {
+		s.afterEnd()
+	}
+	return n, err
 }
 
 func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
@@ -851,17 +917,12 @@ func TestFailedResumeIsRepeated(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		resumed int // at once
-		row     bool
 		prepare func(st *pauseStore, cancel func())
 	}{
-		{"bot not read", 0, true, func(st *pauseStore, _ func()) { st.failGetBot.Store(1) }},
-		{"request cut off", 1, false, func(st *pauseStore, cancel func()) { st.afterDelete = cancel }},
-		{"events not resumed twice", 1, false, func(st *pauseStore, _ func()) { st.failResume.Store(2) }},
-		{"events not resumed", 0, true, func(st *pauseStore, _ func()) { st.failResume.Store(3) }},
-		{"pause not put back", 0, false, func(st *pauseStore, _ func()) {
-			st.failResume.Store(3)
-			st.onUpsert = func() error { return errBrokenStore }
-		}},
+		{"bot not read", 0, func(st *pauseStore, _ func()) { st.failGetBot.Store(1) }},
+		{"request cut off", 1, func(st *pauseStore, cancel func()) { st.afterEnd = cancel }},
+		{"events not resumed twice", 1, func(st *pauseStore, _ func()) { st.failResume.Store(2) }},
+		{"events not resumed", 0, func(st *pauseStore, _ func()) { st.failResume.Store(3) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -882,7 +943,7 @@ func TestFailedResumeIsRepeated(t *testing.T) {
 				t.Errorf("%d bots resumed, want %d", n, c.resumed)
 			}
 			if c.resumed == 0 {
-				f.queued(t, 0, 1, c.row)
+				f.queued(t, 0, 1, true)
 				f.eng.SweepBudgetPauses(ctx)
 			}
 			waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
@@ -926,5 +987,148 @@ func TestParkedEventResumedBySweep(t *testing.T) {
 			f.waitLoopEnd(t)
 			f.queued(t, 0, 0, false)
 		})
+	}
+}
+
+// The budget is raised while a bot's turn, which found it used up, has not stored the pause
+// yet: the bot goes on without waiting for a sweep.
+func TestBudgetRaisedBeforePauseIsStored(t *testing.T) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	st.onUpsert = func() error {
+		if raise() != 0 {
+			t.Error("resumed before there is a pause")
+		}
+		return nil
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+	if n := f.hits.Load(); n != 1 {
+		t.Errorf("%d model calls, want 1", n)
+	}
+}
+
+// While it cannot be read whether a bot is paused, its newer events do not overtake those
+// that the pause has parked.
+func TestPauseThatCannotBeRead(t *testing.T) {
+	for _, readable := range []int32{0, 1, 2} { // how often it can be read before that
+		t.Run(fmt.Sprint(readable), func(t *testing.T) { testPauseThatCannotBeRead(t, readable) })
+	}
+}
+
+func testPauseThatCannotBeRead(t *testing.T, readable int32) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	var broken atomic.Bool
+	var reads atomic.Int32
+	st.onRead = func(context.Context) error {
+		if broken.Load() && reads.Add(1) > readable {
+			return errBrokenStore
+		}
+		return nil
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 1, true)
+	if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: f.bot.ID, PodID: f.pod.ID, EventType: model.EventUserMessage, Payload: []byte(`{"content":"second"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	f.eng.wake(f.bot.ID)
+	f.waitLoopEnd(t)
+	broken.Store(false)
+	f.queued(t, 1, 1, true)
+	if n := f.hits.Load(); n != 0 {
+		t.Errorf("%d model calls while it is not known whether the bot is paused", n)
+	}
+	if raise() != 1 {
+		t.Error("not resumed")
+	}
+	waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+	if n := f.hits.Load(); n != 1 {
+		t.Errorf("%d model calls, want one with both messages", n)
+	}
+}
+
+// A sweep that hangs on the store for a bot to be tried again ends with the engine.
+func TestSweepEndsWithEngine(t *testing.T) {
+	f, st, _ := newSpentBudget(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var reads atomic.Int32
+	st.onRead = func(ctx context.Context) error {
+		reads.Add(1)
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for _, id := range []string{"x", "y", "z"} {
+		f.eng.retryLater(id)
+	}
+	ended := make(chan struct{})
+	go func() { f.eng.SweepBudgetPauses(ctx); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep goes on")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("%d reads, want 1", n)
+	}
+}
+
+// Of a deleted bot no state is remembered.
+func TestStateOfDeletedBotIsForgotten(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	task, err := h.st.CreateTask(ctx, model.Bot{PodID: bot.PodID, Name: "helper--t1", ParentBotID: bot.ID, TaskTitle: "work", TaskStatus: model.TaskStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inTurn := make(chan struct{}, 2)
+	h.llm.respond = func(model.ChatRequest) (model.ChatResponse, bool) {
+		inTurn <- struct{}{}
+		time.Sleep(20 * time.Millisecond)
+		return model.ChatResponse{Content: "done"}, true
+	}
+	for _, id := range []string{bot.ID, task.ID} {
+		if _, err := eng.SendUserMessage(ctx, id, "u1", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		<-inTurn
+	}
+	known := func(id string) bool {
+		_, ordered := eng.stateOrders.Load(id)
+		eng.liveMu.Lock()
+		defer eng.liveMu.Unlock()
+		return ordered || eng.live[id] != nil
+	}
+	if !known(bot.ID) || !known(task.ID) {
+		t.Fatal("no state yet")
+	}
+	release := eng.EndBot(bot.ID)
+	if err := h.st.DeleteBot(ctx, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	for _, id := range []string{bot.ID, task.ID} {
+		waitFor(t, func() bool { return !h.isRunning(eng, id) && !known(id) }, "the state to be forgotten")
+	}
+	eng.setState(ctx, bot.PodID, bot.ID, model.BotStateSleeping, "") // as by a loop that ends late
+	if known(bot.ID) {
+		t.Error("remembered again")
 	}
 }

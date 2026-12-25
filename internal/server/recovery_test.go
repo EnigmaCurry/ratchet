@@ -227,6 +227,13 @@ func TestUnlockEncryptedPodTriggersDeferredRestartRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Approved, but not started when the daemon ended.
+	approval, err := st.CreateBashApproval(ctx, model.BashApproval{BotID: bot.ID, PodID: pod.ID, Status: model.BashApprovalStatusApproved,
+		Payload: model.BashApprovalPayload{Tool: model.BashApprovalToolBash, Command: "./deploy.sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	// 4. Simulate daemon restart: wipe Pod DEK from RAM and start Engine.
 	vt.LockPod(pod.ID)
 	if err := eng.Start(runCtx); err != nil {
@@ -269,6 +276,10 @@ func TestUnlockEncryptedPodTriggersDeferredRestartRecovery(t *testing.T) {
 	unlockedProc, err := st.ListProcessingMailboxEventsByPod(ctx, pod.ID)
 	if err != nil || len(unlockedProc) != 0 {
 		t.Fatalf("expected 0 processing rows after unlock recovery, got %+v, %v", unlockedProc, err)
+	}
+
+	if got, err := st.GetBashApproval(ctx, approval.ID); err != nil || got.Status != model.BashApprovalStatusCancelled || got.DecidedBy != model.ApprovalCancelledByLock {
+		t.Fatalf("approval %q by %q after the unlock, %v; want it cancelled", got.Status, got.DecidedBy, err)
 	}
 
 	// Verify HTTP messages endpoint returns the synthetic tool error, recovery notice, and assistant reply.

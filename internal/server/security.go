@@ -1073,6 +1073,10 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	defer vault.ZeroBytes(vaultPriv)
 
 	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, method, usedCredIDB64)
+	if errors.Is(err, vault.ErrStaysLocked) {
+		s.writeStoreError(w, err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "Failed to decrypt Pod volume key: "+err.Error())
 		return
@@ -1155,12 +1159,17 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 	// Pod DEK so stale approvals never auto-run on a future unlock and their
 	// cancelled decision rows can still be written sealed to the timeline
 	// (pending rows remain sealed intact).
-	if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
-		aprActor.CancelApprovedBashApprovalsForPod(r.Context(), pod.ID, "system:pod_locked")
-	} else if aprStore := s.bashApprovalStore(); aprStore != nil {
-		_, _ = aprStore.CancelApprovedBashApprovalsByPod(r.Context(), pod.ID, "system:pod_locked", time.Now().UTC())
+	cancelApproved := func() {
+		ctx := context.WithoutCancel(r.Context())
+		if aprActor, ok := s.deps.Actor.(bashApprovalActor); ok {
+			aprActor.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_locked")
+		} else if aprStore := s.bashApprovalStore(); aprStore != nil {
+			_, _ = aprStore.CancelApprovedBashApprovalsByPod(ctx, pod.ID, "system:pod_locked", time.Now().UTC())
+		}
 	}
+	cancelApproved()
 	s.deps.Vault.LockPod(pod.ID)
+	cancelApproved() // those approved between the two
 	// Unmount the plaintext workspace at once, before anything that may
 	// wait (ResetPodVM waits for the Pod's lock).
 	if d, ok := s.deps.Sandbox.(encryptedWorkspaceDetacher); ok {

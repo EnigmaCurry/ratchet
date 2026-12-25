@@ -937,6 +937,24 @@ func (s *SQLiteStore) DeleteBotBudgetPause(ctx context.Context, botID string) er
 	return err
 }
 
+// EndBudgetPause removes botID's budget pause row and moves its paused_budget events back
+// to pending, both or neither, and returns the number of events.
+func (s *SQLiteStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM bot_budget_pauses WHERE bot_id = ?`, botID); err != nil {
+		return 0, err
+	}
+	n, err := resumeBudgetPaused(ctx, tx, botID)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
 func (s *SQLiteStore) queryBotBudgetPauses(ctx context.Context, query string, args ...any) ([]model.BotBudgetPause, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

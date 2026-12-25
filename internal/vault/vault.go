@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,9 @@ type unlockedPodEntry struct {
 // Offline Recovery Key, and unlocked Pod DEKs are wiped automatically when the
 // FIDO authentication auto-lockout window expires or on daemon restart.
 type Vault struct {
+	unlockMu     sync.Mutex // held for a whole unlock, taken before mu
+	beforeUnlock func(podID string) error
+
 	mu             sync.Mutex
 	unlocked       map[string]*unlockedPodEntry
 	expired        map[string]struct{}
@@ -141,18 +145,47 @@ func effectiveAutoLockS(seconds int) int {
 	return seconds
 }
 
-// UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod.
-func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
-	return v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+// ErrStaysLocked is returned by an unlock that BeforeUnlock's function has refused.
+var ErrStaysLocked = errors.New("the Pod stays locked")
+
+// BeforeUnlock has fn called at each unlock of a locked Pod, before its key can be used,
+// however the Pod came to be locked: by LockPod, by the end of its time, or because this
+// process has not unlocked it yet. If fn fails the Pod stays locked. fn must not unlock
+// a Pod.
+func (v *Vault) BeforeUnlock(fn func(podID string) error) {
+	v.unlockMu.Lock()
+	defer v.unlockMu.Unlock()
+	v.beforeUnlock = fn
 }
 
-func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, credIDB64 string) time.Time {
-	now := v.now().UTC()
+// UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod. It returns the zero
+// time if the Pod stays locked (see BeforeUnlock).
+func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
+	until, _ := v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+	return until
+}
+
+func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, credIDB64 string) (time.Time, error) {
 	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
 	cp := make([]byte, len(dek))
 	copy(cp, dek)
 
+	// One unlock at a time: a Pod found locked here is still locked when its key is set.
+	v.unlockMu.Lock()
+	defer v.unlockMu.Unlock()
 	v.mu.Lock()
+	if e, ok := v.unlocked[pod.ID]; v.beforeUnlock != nil && (!ok || entryExpired(e, v.now().UTC())) {
+		if ok {
+			v.markExpiredLocked(pod.ID, e)
+		}
+		v.mu.Unlock()
+		if err := v.beforeUnlock(pod.ID); err != nil {
+			ZeroBytes(cp)
+			return time.Time{}, fmt.Errorf("%w: %w", ErrStaysLocked, err)
+		}
+		v.mu.Lock()
+	}
+	now := v.now().UTC()
 	if prev, ok := v.unlocked[pod.ID]; ok {
 		ZeroBytes(prev.dek)
 	}
@@ -165,7 +198,7 @@ func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, cre
 		unlockCredID:    credIDB64,
 	}
 	v.mu.Unlock()
-	return now.Add(time.Duration(autoS) * time.Second)
+	return now.Add(time.Duration(autoS) * time.Second), nil
 }
 
 // UnlockPodWithVaultKey decrypts pod.EncryptedDEK using the transiently
@@ -187,7 +220,7 @@ func (v *Vault) UnlockPodWithVaultKeyOrigin(pod model.Pod, vaultPriv []byte, met
 		return time.Time{}, err
 	}
 	defer ZeroBytes(dek)
-	return v.unlockPodWithDEKAndOrigin(pod, dek, method, credIDB64), nil
+	return v.unlockPodWithDEKAndOrigin(pod, dek, method, credIDB64)
 }
 
 // PodUnlockOrigin reports how the Pod is currently unlocked in RAM: its

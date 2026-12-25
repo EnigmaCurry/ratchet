@@ -362,3 +362,27 @@ func TestFileApprovalPreview(t *testing.T) {
 		t.Errorf("%d bytes written, want %d", len(s), len(long))
 	}
 }
+
+// TestFileApprovalLockAfterApproval: a write that was approved and has not started when
+// the Pod is locked never happens.
+func TestFileApprovalLockAfterApproval(t *testing.T) {
+	g := newFileGate(t, model.Pod{Encrypted: true, BashApprovalPolicy: rulesPolicy()}, nil)
+	g.say(t, model.BotStateWaitingInput, writeCall(sshConfig, "Host a\n", false))
+	apr := g.one(t)
+	ctx := context.Background()
+	if _, err := g.st.ApproveBashApproval(ctx, apr.ID, g.bot.ID, "alice", apr.CommandSHA256, "", g.curNow(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := g.engine.CancelApprovedBashApprovalsForPod(ctx, g.pod.ID, "system:pod_locked"); n != 1 {
+		t.Fatalf("%d cancelled", n)
+	}
+	g.kr.lock(g.pod.ID)
+	g.kr.unlock(g.pod.ID, bytes.Repeat([]byte{7}, 32))
+	g.engine.WakePendingForPod(ctx, g.pod.ID)
+	if _, err := g.st.ClaimApprovedBashApprovalForRun(ctx, apr.ID, g.bot.ID); err == nil {
+		t.Error("it can still run")
+	}
+	if _, ok := g.file(sshConfig); ok {
+		t.Error("written after a lock")
+	}
+}

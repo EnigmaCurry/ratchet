@@ -1953,6 +1953,11 @@ func (s *fakeStore) DeleteBotBudgetPause(ctx context.Context, botID string) erro
 	return nil
 }
 
+func (s *fakeStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+	_ = s.DeleteBotBudgetPause(ctx, botID)
+	return s.ResumeBudgetPausedMailbox(ctx, botID)
+}
+
 func (s *fakeStore) ListBotBudgetPauses(ctx context.Context) ([]model.BotBudgetPause, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

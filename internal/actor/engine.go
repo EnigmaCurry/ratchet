@@ -110,7 +110,10 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	executing map[string]bool               // approval ID -> this process runs its command, or ran it and has not marked it
+	executing map[string]bool               // approval ID -> this process runs its command, or stores its output
+	// failedEvents has the queued events of which a failure is logged (see requeue), and
+	// the bot of each.
+	failedEvents map[string]string
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
 	// ending has the bots among them that EndBot holds.
@@ -147,6 +150,9 @@ type Engine struct {
 
 	stateSeqs   atomic.Uint64
 	stateOrders sync.Map // bot ID -> *stateOrder
+
+	// budgetChanges counts the changes of budgets and models that can end a budget pause.
+	budgetChanges atomic.Uint64
 
 	// reqMu serializes concurrent deliver() admissions for the same
 	// (botID, requestID) pair so duplicate retries never race AppendMessage.
@@ -206,6 +212,7 @@ func NewEngine(deps Deps) *Engine {
 		running:               make(map[string]bool),
 		cancels:               make(map[string]context.CancelFunc),
 		executing:             make(map[string]bool),
+		failedEvents:          make(map[string]string),
 		holds:                 make(map[string]int),
 		ending:                make(map[string]bool),
 		compactCancels:        make(map[string]context.CancelFunc),
@@ -1538,6 +1545,14 @@ func (e *Engine) setState(ctx context.Context, podID, botID, state, activity str
 	e.setStateAt(ctx, e.nextStateSeq(), podID, botID, state, activity)
 }
 
+// forgetBotState drops what is remembered of the state of a bot that is deleted.
+func (e *Engine) forgetBotState(botID string) {
+	e.stateOrders.Delete(botID)
+	e.liveMu.Lock()
+	delete(e.live, botID)
+	e.liveMu.Unlock()
+}
+
 // setStateAt writes a bot's state, unless one of a later place has been written. The writes
 // for one bot wait for each other, so that the latest is also the last in the store. Do not
 // hold e.mu: a write can wait for another process.
@@ -1550,7 +1565,11 @@ func (e *Engine) setStateAt(ctx context.Context, at stateSeq, podID, botID, stat
 		return
 	}
 	order.last = at
-	_ = e.deps.Store.UpdateBotState(ctx, botID, state)
+	if err := e.deps.Store.UpdateBotState(ctx, botID, state); errors.Is(err, model.ErrNotFound) {
+		order.mu.Unlock()
+		e.forgetBotState(botID)
+		return
+	}
 
 	e.liveMu.Lock()
 	e.liveSeq++

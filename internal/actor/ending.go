@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -119,12 +120,23 @@ func (e *Engine) clearRunningLocked(botID string) stateSeq {
 // wakeIfPending wakes botID if it has queued events and may still run turns. If that
 // cannot be read, the next sweep tries again.
 func (e *Engine) wakeIfPending(botID string) {
-	ctx := context.Background()
+	e.wakeQueued(context.Background(), botID)
+}
+
+func (e *Engine) wakeQueued(ctx context.Context, botID string) {
+	ctx, cancel := context.WithTimeout(ctx, model.StoreWriteTimeout)
+	defer cancel()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
-	if err != nil {
-		if !errors.Is(err, model.ErrNotFound) {
-			e.retryLater(botID)
-		}
+	if err == nil && bot.Archived || errors.Is(err, model.ErrNotFound) { // its events are dropped
+		e.mu.Lock()
+		maps.DeleteFunc(e.failedEvents, func(_, b string) bool { return b == botID })
+		e.mu.Unlock()
+	}
+	if errors.Is(err, model.ErrNotFound) { // deleted: this is called at the end of its hold
+		e.forgetBotState(botID)
+		return
+	} else if err != nil {
+		e.retryLater(botID)
 		return
 	}
 	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {

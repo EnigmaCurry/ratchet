@@ -377,13 +377,13 @@ func TestR4_NoticeDedupAndModelSwitchProbes(t *testing.T) {
 		bot2, _ := f.st.CreateBot(ctx, model.Bot{PodID: f.pod.ID, Name: "bot-if-ex", DisplayName: "Bot IF->EX", LLMModelID: f.modelA.ID})
 		pod, _ := f.st.GetPod(ctx, f.pod.ID)
 		ev := &model.MailboxEvent{ID: "ev-1001", BotID: bot2.ID, PodID: pod.ID, EventType: model.EventUserMessage}
-		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{}, &model.GrantBudgetExceededError{
+		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{budgetChanges: f.eng.budgetChanges.Load()}, &model.GrantBudgetExceededError{
 			BotID: bot2.ID, ModelRowID: f.modelA.ID, BudgetPeriod: model.BudgetPeriodDay,
 			TokenLimit: 2000, TokensUsed: 1000, ResetAt: now.Add(time.Hour),
 			PauseReason: model.BudgetPauseReasonInFlight, ReserveNeeded: 1500,
 			Reason: "in-flight calls are holding remaining budget headroom",
 		})
-		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{}, &model.GrantBudgetExceededError{
+		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{budgetChanges: f.eng.budgetChanges.Load()}, &model.GrantBudgetExceededError{
 			BotID: bot2.ID, ModelRowID: f.modelA.ID, BudgetPeriod: model.BudgetPeriodDay,
 			TokenLimit: 2000, TokensUsed: 2200, ResetAt: now.Add(time.Hour),
 			PauseReason: model.BudgetPauseReasonExhausted,

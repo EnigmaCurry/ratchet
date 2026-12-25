@@ -29,6 +29,7 @@ type realRecoveryHarness struct {
 	compactor *compaction.Compactor
 	hub       *EventHub
 	logs      *LogBuffer
+	stop      func() // of the engine that openCard has started
 }
 
 func newRealRecoveryHarness(t *testing.T) *realRecoveryHarness {

@@ -205,6 +205,21 @@ func insertEvent(ctx context.Context, exe dbExecer, ev model.MailboxEvent, paylo
 	return nil
 }
 
+// updateEventPayload gives a stored event that a turn works on another payload (sealed if
+// need be), or refuses with model.ErrBotArchived.
+func updateEventPayload(ctx context.Context, exe dbExecer, ev model.MailboxEvent, payload string) error {
+	res, err := exe.ExecContext(ctx, `UPDATE mailbox_events SET payload_json = ? WHERE id = ? AND status <> ?`, payload, ev.ID, model.MailboxDropped)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return model.ErrBotArchived
+	}
+	return nil
+}
+
 // markEventAppended notes in an event's payload that its message is in the log, under
 // seq, so that whoever takes the event again does not store the message again.
 func markEventAppended(ctx context.Context, tx *sql.Tx, id string, seq int64, encFlag bool, dek []byte) error {
@@ -498,7 +513,11 @@ func (s *SQLiteStore) ListBudgetPausedMailbox(ctx context.Context, botID string)
 // (preserving hop_count so budget pauses cannot bypass hop limits), returning
 // the number updated.
 func (s *SQLiteStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
-	res, err := s.db.ExecContext(ctx,
+	return resumeBudgetPaused(ctx, s.db, botID)
+}
+
+func resumeBudgetPaused(ctx context.Context, exe dbExecer, botID string) (int, error) {
+	res, err := exe.ExecContext(ctx,
 		`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status = ?`,
 		model.MailboxPending, botID, model.MailboxPausedBudget,
 	)
@@ -510,6 +529,17 @@ func (s *SQLiteStore) ResumeBudgetPausedMailbox(ctx context.Context, botID strin
 		return 0, err
 	}
 	return int(n), nil
+}
+
+// CountStrandedBudgetEvents counts the events that wait for the end of a budget pause of a
+// bot that has none, so that nothing resumes them, and those bots. It leaves out bots that
+// are gone.
+func (s *SQLiteStore) CountStrandedBudgetEvents(ctx context.Context) (events, bots int, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT count(*), count(DISTINCT bot_id) FROM mailbox_events
+		 WHERE status = ? AND bot_id IN (SELECT id FROM bots) AND bot_id NOT IN (SELECT bot_id FROM bot_budget_pauses)`,
+		model.MailboxPausedBudget).Scan(&events, &bots)
+	return events, bots, err
 }
 
 // ListBotsWithPendingMailbox returns distinct bot IDs with pending events.

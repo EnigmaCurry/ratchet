@@ -13,7 +13,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
-const testInterruptedCommand = "was interrupted by a Ratchet daemon restart while running"
+const testInterruptedCommand = "was interrupted by a Ratchet daemon restart, a lock of its Pod or a database error while running"
 
 // runningListStore calls onList between the reading and the return of a list of running
 // approvals that is not empty.

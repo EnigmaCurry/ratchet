@@ -773,6 +773,10 @@ type Message struct {
 	// OfEvent is the ID of a mailbox event whose payload AppendMessage marks as
 	// already_appended, with the seq, together with storing the message.
 	OfEvent string `json:"-"`
+	// OutputOf is the ID of an approval, running, that AppendMessage marks as executed
+	// together with storing the message. It fails with ErrBashApprovalNotApproved, and
+	// stores nothing, if the approval is not running.
+	OutputOf string `json:"-"`
 }
 
 // TaskCompletion is a task that ends by itself, and the report to its parent.
@@ -1892,6 +1896,9 @@ type Store interface {
 	UpsertBotBudgetPause(ctx context.Context, pause BotBudgetPause) error
 	GetBotBudgetPause(ctx context.Context, botID string) (*BotBudgetPause, error)
 	DeleteBotBudgetPause(ctx context.Context, botID string) error
+	// EndBudgetPause deletes a bot's pause and queues the events parked for it, together,
+	// and returns how many those are.
+	EndBudgetPause(ctx context.Context, botID string) (int, error)
 	ListBotBudgetPauses(ctx context.Context) ([]BotBudgetPause, error)
 	ListBotBudgetPausesByGrant(ctx context.Context, spenderUserID, llmModelID string) ([]BotBudgetPause, error)
 	ListBotBudgetPausesByPod(ctx context.Context, podID string) ([]BotBudgetPause, error)

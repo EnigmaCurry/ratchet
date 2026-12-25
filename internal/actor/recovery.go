@@ -222,6 +222,10 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 		return false, false
 	}
 
+	if evs = e.requeueCancelledCommands(ctx, evs); len(evs) == 0 {
+		return true, false
+	}
+
 	e.healBotTransientState(ctx, bot)
 
 	checkpoint := e.loadCheckpoint(ctx, bot)
@@ -414,6 +418,22 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 	e.recordLog("warn", "actor", pod, bot, "Recovered interrupted turn after daemon restart",
 		fmt.Sprintf("synthesized_tool_results=%d, mailbox_events=%d", len(dangling), len(evs)))
 	return true, false
+}
+
+// requeueCancelledCommands puts the events of approved commands that a lock has cancelled
+// back in the queue, for the bot to be told, and returns the others.
+func (e *Engine) requeueCancelledCommands(ctx context.Context, evs []model.MailboxEvent) (others []model.MailboxEvent) {
+	aprStore := e.bashApprovalStore()
+	for _, ev := range evs {
+		if p := parseInboxPayload(ev.Payload); aprStore != nil && ev.EventType == model.EventBashApprovalResponse && p.ApprovalDecision == model.BashApprovalStatusApproved {
+			if apr, err := aprStore.GetBashApproval(ctx, p.ApprovalID); err == nil && cancelledByLock(apr) &&
+				e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxPending) == nil {
+				continue
+			}
+		}
+		others = append(others, ev)
+	}
+	return others
 }
 
 // recoveryReadFailed gives the events up if their bot or Pod is gone, and leaves them for
