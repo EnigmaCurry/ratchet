@@ -21,6 +21,7 @@ const formOf = (...els) => ({
   querySelectorAll: (sel) => (sel === 'input[name="skill"]' ? els.filter((el) => el.name === "skill") : sel === "input, select, textarea" ? els : []),
   querySelector: (sel) => els.find((el) => sel === `[name="${el.name}"]` || (el.id && sel === `#${el.id}`)) || null,
   get(name) { return els.find((el) => el.name === name); },
+  title: { textContent: "" }, closest() { return { querySelector: () => this.title }; },
 });
 
 test("a record is taken whole, but for its live state", () => {
@@ -98,6 +99,7 @@ function tab(known) {
     },
   };
   vm.runInNewContext(`${section("const BOT_AUTOSAVE_TYPING_MS", "// Called before the modal's contents")}\n${fn("sameEnv")}
+${fn("showDialogName")}
 Object.assign(globalThis, { wire: wireBotAutosave, save: () => runBotAutosave(botAutosave), follow: followOpenBotDialog, settle: settleBotForm });`, p);
   p.form = render(known);
   p.wire(p.form, known);
@@ -167,6 +169,16 @@ test("what the dialog loads into a field is not sent, what the user changed mean
   p.settle(p.form, () => { p.form.get("system_prompt").value = "filled in"; });
   await p.save();
   assert.deepEqual(p.sent, [{ description: "mine" }]);
+});
+
+test("the heading of a Pod's dialog follows its name, also of a locked Pod", () => {
+  const form = formOf();
+  form.dataset.podId = "p1";
+  form._podSeen = {};
+  const p = { ...settingsForm, $: () => ({ querySelector: () => form }), state: { pods: [{ id: "p1", slug: "look", display_name: "A & <b>" }] }, isPodLocked: () => true };
+  vm.runInNewContext(`${fn("showDialogName")}\n${fn("followOpenPodDialog")}\nfollowOpenPodDialog();`, p);
+  assert.equal(form.title.textContent, "Pod · A & <b>");
+  assert.doesNotMatch(app, /openModal\([^\n]*`(?:Pod|Bot) · \$\{esc\(/, "openModal escapes the title itself");
 });
 
 // opener is a page whose dialogs open on what api answers.

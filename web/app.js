@@ -19236,7 +19236,9 @@ function followOpenPodDialog() {
   const root = $("#modal-root");
   const form = root && root.querySelector ? root.querySelector('form[data-form="pod"]') : null;
   const pod = form && form._podSeen && state.pods.find((x) => x.id === form.dataset.podId);
-  if (!pod || isPodLocked(pod) || isPodLocked(form._podSeen)) return;
+  if (!pod) return;
+  showDialogName(form, "Pod", pod.display_name || pod.slug);
+  if (isPodLocked(pod) || isPodLocked(form._podSeen)) return;
   if (!form._podWaits && settingsJSON(pod, POD_FIELDS) === settingsJSON(form._podSeen, POD_FIELDS)) return;
   const fresh = document.createElement("template");
   fresh.innerHTML = openPodModal(pod, { htmlOnly: true });
@@ -19273,6 +19275,13 @@ function followOpenPodDialog() {
   followSkills(root, form._podSeen.disabled_skills, pod.disabled_skills);
   form._podSeen = structuredClone({ ...pod, bots: [], vm_status: null });
   form._podWaits = waits;
+}
+
+// showDialogName gives the open dialog of a bot or a Pod the name that it has now.
+function showDialogName(form, kind, name) {
+  const modal = form.closest(".modal");
+  const title = modal && modal.querySelector(".modal-head h2");
+  if (title) title.textContent = `${kind} · ${name}`;
 }
 
 // sameEnv says whether two Env textareas hold the same variables.
@@ -19520,7 +19529,7 @@ function openPodModal(existing, opts = {}) {
     }`;
 
   if (opts.htmlOnly) return body; // for followOpenPodDialog
-  openModal(isNew ? "New Pod" : `Pod · ${esc(p.display_name || p.slug)}`, body, {
+  openModal(isNew ? "New Pod" : `Pod · ${p.display_name || p.slug}`, body, {
     wide: !isNew,
     className: isNew ? "" : "pod-modal",
     footerHTML: `<button type="submit" form="pod-settings-form" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>`,
@@ -23304,7 +23313,7 @@ function openBotModal(existing, podId, opts = {}) {
     <div class="modal-foot-group right">${botFooterRight}</div>`;
 
   if (opts.htmlOnly) return body; // for followOpenBotDialog
-  openModal(isNew ? "New Bot" : `Bot · ${esc(b.display_name || b.name)}`, body, {
+  openModal(isNew ? "New Bot" : `Bot · ${b.display_name || b.name}`, body, {
     footerHTML: botFooterHTML,
     footerClass: "modal-foot-split",
     onMount: async (root) => {
@@ -27842,6 +27851,7 @@ function followOpenBotDialog() {
   const bot = st && st.form.isConnected ? findBot(st.botId) : null;
   const pod = bot && findPodForBot(st.botId);
   if (!bot || !pod || isPodLocked(pod)) return;
+  showDialogName(st.form, "Bot", bot.display_name || bot.name);
   const seen = st.form._botRecord;
   if (!st.waits && settingsJSON(bot, BOT_FIELDS) === settingsJSON(seen, BOT_FIELDS)) return;
   settleBotForm(st.form, () => {
