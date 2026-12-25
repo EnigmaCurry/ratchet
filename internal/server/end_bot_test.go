@@ -176,7 +176,7 @@ func TestPodDeleteAndResetHoldBots(t *testing.T) {
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           stepStore{st, step, &failDelete},
-		Sandbox:         stepSandbox{newFakeSandbox(), step, func() { onRemove() }, false},
+		Sandbox:         &stepSandbox{newFakeSandbox(), step, func() { onRemove() }, false},
 		Actor:           stepActor{&fakeActor{st: st}, step},
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
@@ -229,7 +229,7 @@ func TestPodInUseIsNotDeleted(t *testing.T) {
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
-		Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}, true},
+		Sandbox:         &stepSandbox{newFakeSandbox(), step, func() {}, true},
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
 		UIHandler:       ui.Handler(),
@@ -307,7 +307,7 @@ func TestPodRemovalIsUndoneUnlessGone(t *testing.T) {
 			srv := server.New(server.Deps{
 				Cfg:             cfg,
 				Store:           st,
-				Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}, false},
+				Sandbox:         &stepSandbox{newFakeSandbox(), step, func() {}, false},
 				AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 				UserFromContext: auth.UserFromContext,
 				UIHandler:       ui.Handler(),
