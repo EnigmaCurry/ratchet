@@ -123,3 +123,26 @@ export function leaveOutUnchanged(body, form, names = {}) {
   }
   return body;
 }
+
+// showStaleSave says at the top of a form, until it is closed or saved, that a save was
+// refused because someone else had changed the settings. text "" removes that.
+export function showStaleSave(form, text) {
+  let box = form.querySelector("[data-stale-save]");
+  if (!text) {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = form.ownerDocument.createElement("div");
+    box.className = "vault-warn-inline";
+    box.dataset.staleSave = "1";
+    box.setAttribute("role", "alert");
+    box.style.marginBottom = "12px";
+    form.prepend(box);
+  }
+  const line = form.ownerDocument.createElement("span");
+  line.style.cssText = "min-width:0;overflow-wrap:anywhere";
+  line.textContent = `⚠ ${text}`;
+  box.replaceChildren(line);
+  if (box.scrollIntoView) box.scrollIntoView({ block: "nearest" });
+}

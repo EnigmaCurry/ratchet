@@ -24,7 +24,7 @@ const byName = (form, name) => form.querySelector(`[name="${name}"]`);
 // stored has.
 function page(form, answer, stored = {}) {
   const p = {
-    ...settingsForm, btn: { disabled: false },
+    ...settingsForm, showStaleSave: (_form, text) => { p.said = text; }, said: "", btn: { disabled: false },
     document: { createElement: () => ({ set innerHTML(_html) { this.content = fakeForm(stored, {}); } }) }, accountImageSettingsFormHTML: () => "", refreshAccountImageModels() {},
     sent: [], toasts: [], closed: 0,
     FormData: class { get(name) { return byName(form, name).value; } },
@@ -80,6 +80,61 @@ const conflict = () => Object.assign(new Error(MEANWHILE), { status: 409 });
 test("the server's words for a save that came between are what this page shows", () => {
   const go = fs.readFileSync(new URL("../internal/server/bot_change.go", import.meta.url), "utf8");
   assert.ok(go.includes(`errChangedMeanwhile = errors.New("${MEANWHILE}")`));
+});
+
+const THEIRS = { image_base_url: "http://theirs.example/v1", image_model: "theirs", image_api_key: "" };
+
+test("a save or a cleared key refused with 409 shows the stored values and says so in the form", async () => {
+  for (const what of ["save", "clear"]) {
+    const form = fakeForm(FIELDS, { image_api_key: "k" });
+    const p = page(form, conflict(), THEIRS);
+    await p[what]();
+    assert.match(p.said, /changed meanwhile.*nothing was saved.*The address is now http:\/\/theirs\.example\/v1.*save again/);
+    assert.deepEqual(form.els.map((el) => el.value), [THEIRS.image_base_url, THEIRS.image_model, "k"], "what was typed stays");
+    assert.equal(p.closed, 0);
+    assert.deepEqual(p.toasts, []);
+    assert.equal(p.btn.disabled, false);
+  }
+});
+
+test("a save cannot be sent again unless the stored values came", async () => {
+  const p = page(fakeForm(FIELDS, { image_api_key: "k" }), conflict(), THEIRS);
+  p.offline = true;
+  await p.save();
+  assert.match(p.said, /could not be loaded \(offline\)/);
+  assert.equal(p.btn.disabled, true);
+  assert.equal(p.closed, 0);
+});
+
+test("so does an endpoint", async () => {
+  const fields = { name: "e", base_url: "http://llm.example/v1", api_key: "" };
+  const form = fakeForm(fields, { api_key: "k" });
+  form.dataset.endpointId = "e1";
+  const gone = { yes: false };
+  const p = {
+    ...settingsForm, showStaleSave: (_form, text) => { p.said = text; }, sent: [], opened: 0, btn: { disabled: false },
+    FormData: class { get(name) { return (byName(form, name) || {}).value ?? null; } }, document: { createElement: () => ({ set innerHTML(_html) { this.content = fakeForm({ ...fields, base_url: "http://theirs.example" }, {}); } }) },
+    findFormSubmitButton: () => p.btn, parseHeadersText: () => ({}), toast: assert.fail, accountLLMCache: {}, openLLMEndpointFormModal: () => "", openAccountLLMModal: async () => { p.opened++; },
+    api: async (_url, opts) => {
+      if (!opts) return { endpoints: gone.yes ? [] : [{ id: "e1" }] };
+      p.sent.push(JSON.parse(JSON.stringify(opts.body)));
+      throw conflict();
+    },
+  };
+  vm.runInNewContext(`${/^async function saveAccountLLMEndpoint\([\s\S]*?^}/m.exec(app)[0]}\n${/^async function staleSave\([\s\S]*?^}/m.exec(app)[0]}\nglobalThis.save = saveAccountLLMEndpoint;`, p);
+  await p.save(form);
+  assert.equal(p.sent[0].api_key, "k");
+  assert.equal(p.sent[0].base_url, fields.base_url, "the key is for the address that was shown");
+  assert.equal("name" in p.sent[0], false);
+  assert.match(p.said, /The address is now http:\/\/theirs\.example/);
+  assert.equal(byName(form, "base_url").value, "http://theirs.example");
+  assert.equal(byName(form, "api_key").value, "k");
+  assert.equal(p.btn.disabled, false);
+  gone.yes = true;
+  await p.save(form);
+  assert.match(p.said, /the endpoint was deleted/);
+  assert.equal(p.btn.disabled, true);
+  assert.equal(p.opened, 0);
 });
 
 test("a refused save shows the error and leaves the form open", async () => {

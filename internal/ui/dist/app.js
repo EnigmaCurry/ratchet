@@ -34,7 +34,7 @@ import {
 } from "/bash-approval.js";
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
-  leaveOutUnchanged,
+  leaveOutUnchanged, showStaleSave,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -29120,7 +29120,7 @@ async function setAccountLLMVisionDefault(modelRowID) {
   }
 }
 
-function openLLMEndpointFormModal(endpointId) {
+function openLLMEndpointFormModal(endpointId, opts = {}) {
   const endpoints = (accountLLMCache && accountLLMCache.endpoints) || [];
   const ep = endpointId ? endpoints.find((x) => x.id === endpointId) || null : null;
   const isEdit = Boolean(ep);
@@ -29173,6 +29173,7 @@ function openLLMEndpointFormModal(endpointId) {
       </div>
     </form>`;
 
+  if (opts.htmlOnly) return body; // for staleSave
   openModal(isEdit ? `Edit Endpoint · ${ep.name}` : "Add LLM Endpoint", body, {
     footerHTML: `
       <button type="button" class="btn ghost" data-action="open-account-llm">Back</button>
@@ -29279,6 +29280,15 @@ async function saveAccountLLMEndpoint(form) {
     } catch { /* ignore */ }
     await openAccountLLMModal();
   } catch (e) {
+    if (isEdit && e.status === 409) {
+      await staleSave(form, async () => {
+        const data = await api("/api/account/llm");
+        if (!(data.endpoints || []).some((x) => x.id === endpointId)) throw new Error("the endpoint was deleted");
+        accountLLMCache = data;
+        return { html: openLLMEndpointFormModal(endpointId, { htmlOnly: true }) };
+      });
+      return;
+    }
     toast(e.message || String(e), "error");
     if (btn) btn.disabled = false;
   }
@@ -31415,6 +31425,10 @@ async function saveAccountImageSettings(form) {
     toastImageSettings("Account image generation settings saved", saved);
     closeModal();
   } catch (e) {
+    if (e.status === 409) {
+      await staleSave(form, latestImageSettingsForm);
+      return;
+    }
     toast(e.message, "error");
     if (btn) btn.disabled = false;
   }
@@ -31425,6 +31439,40 @@ function leaveOutUnchangedImageSettings(body, form) {
   const model = body.image_model;
   leaveOutUnchanged(body, form);
   if ("image_base_url" in body) body.image_model = model;
+}
+
+async function latestImageSettingsForm(form) {
+  const cfg = await api("/api/account/image-settings");
+  form.dataset.hasKey = cfg && cfg.has_api_key ? "1" : "0";
+  form.dataset.savedModel = (cfg && cfg.image_model) || "";
+  return { html: accountImageSettingsFormHTML(cfg), followed: () => void refreshAccountImageModels(form) };
+}
+
+// staleSave is for a save that the server refused because someone else had changed the
+// settings meanwhile (409). The fields that the user did not change get the stored values,
+// what was typed stays, and the dialog says so until it is closed. If the stored values do
+// not come, nothing can be saved from this dialog any more. latest(form) returns the same
+// form as the server's values make it.
+async function staleSave(form, latest) {
+  const said = "The settings were changed meanwhile, by someone else or in another window, so nothing was saved.";
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
+  const address = () => String((form.querySelector('[name$="base_url"]') || {}).value || "");
+  const before = address();
+  try {
+    const { html, followed } = await latest(form);
+    if (form.isConnected === false) return;
+    const fresh = document.createElement("template");
+    fresh.innerHTML = html;
+    followRecord(form, fresh.content);
+    if (followed) followed();
+  } catch (e) {
+    showStaleSave(form, `${said} The stored values could not be loaded (${e.message}): close this dialog and open it again.`);
+    return;
+  }
+  const moved = address() !== before ? ` The address is now ${address() || "the default one"}: a key or header that you save goes there.` : "";
+  showStaleSave(form, `${said} The fields that you had not changed now show the stored values, and what you typed is still here.${moved} Look at them, then save again.`);
+  if (btn) btn.disabled = false;
 }
 
 async function clearAccountImageKey() {
@@ -31450,7 +31498,8 @@ async function clearAccountImageKey() {
       await reloadAccountImageSettingsModalBody(expectedModal);
     }
   } catch (e) {
-    toast(e.message, "error");
+    if (form && e.status === 409) await staleSave(form, latestImageSettingsForm);
+    else toast(e.message, "error");
   }
 }
 

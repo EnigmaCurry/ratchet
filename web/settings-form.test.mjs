@@ -7,7 +7,7 @@ import vm from "node:vm";
 import * as settingsForm from "./settings-form.js";
 import { syncBashWritesNote } from "./bash-approval.js";
 
-const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged } = settingsForm;
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave } = settingsForm;
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
@@ -223,4 +223,17 @@ test("a click on a Pod's skill starts from the list of the server", async () => 
   vm.runInNewContext(`${fn("togglePodSkill")}\nglobalThis.toggle = togglePodSkill;`, p);
   await Promise.all([p.toggle("p1", { value: "b", checked: false }), p.toggle("p1", { value: "c", checked: false })]);
   assert.deepEqual(sent, [["a", "b"], ["a", "b", "c"]]);
+});
+
+test("a refused save is said in the form until it is taken away", () => {
+  const made = () => ({ dataset: {}, style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, replaceChildren(...c) { this.children = c; }, remove() { form.box = null; } });
+  const form = { box: null, ownerDocument: { createElement: made }, querySelector: () => form.box, prepend(el) { form.box = el; } };
+  showStaleSave(form, "one <b>");
+  assert.equal(form.box.attrs.role, "alert");
+  assert.equal(form.box.children[0].textContent, "⚠ one <b>");
+  const first = form.box;
+  showStaleSave(form, "two");
+  assert.equal(form.box, first);
+  showStaleSave(form, "");
+  assert.equal(form.box, null);
 });
