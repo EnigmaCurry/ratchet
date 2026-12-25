@@ -100,7 +100,7 @@ type Vault struct {
 	readPod        func(ctx context.Context, podID string) (model.Pod, error)
 	onLock         func(podID string) error // see OnLock
 	unlocked       map[string]*unlockedPodEntry
-	expired        map[string]struct{} // locked by the end of their time, and onLock is still to be done
+	due            map[string]struct{} // locked by the end of their time or LockPodAndFinish, and onLock is still to be done
 	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
 	locking        map[string]struct{} // the Pods that lockExpired has begun with
 	lockSlots      chan struct{}       // of maxLockWork
@@ -122,6 +122,7 @@ type podHold struct {
 	done            chan struct{} // closed at the end
 	autoLockSeconds int           // set by UpdatePodAutoLock
 	forgotten       bool          // set by ForgetPod
+	locked          bool          // set by LockPodAndFinish
 }
 
 // New creates an empty zero-knowledge in-memory Vault keyring. Every encrypted
@@ -129,7 +130,7 @@ type podHold struct {
 func New() *Vault {
 	return &Vault{
 		unlocked:       map[string]*unlockedPodEntry{},
-		expired:        map[string]struct{}{},
+		due:            map[string]struct{}{},
 		held:           map[string]*podHold{},
 		locking:        map[string]struct{}{},
 		lockSlots:      make(chan struct{}, maxLockWork),
@@ -145,10 +146,10 @@ func New() *Vault {
 func (v *Vault) markExpiredLocked(podID string, e *unlockedPodEntry) {
 	ZeroBytes(e.dek)
 	delete(v.unlocked, podID)
-	if v.expired == nil {
-		v.expired = map[string]struct{}{}
+	if v.due == nil {
+		v.due = map[string]struct{}{}
 	}
-	v.expired[podID] = struct{}{}
+	v.due[podID] = struct{}{}
 }
 
 func (v *Vault) now() time.Time { return v.nowFn() }
@@ -200,11 +201,11 @@ func (v *Vault) release(podID string) {
 	delete(v.held, podID)
 }
 
-// finishLock does what is still to be done of the lock of a Pod whose time is over. The
+// finishLock does what is still to be done of the lock of a Pod, see OnLock. The
 // caller holds the Pod. If it fails, it is still to be done.
 func (v *Vault) finishLock(podID string) error {
 	v.mu.Lock()
-	_, due := v.expired[podID]
+	_, due := v.due[podID]
 	onLock := v.onLock
 	v.mu.Unlock()
 	if !due {
@@ -216,7 +217,7 @@ func (v *Vault) finishLock(podID string) error {
 		}
 	}
 	v.mu.Lock()
-	delete(v.expired, podID)
+	delete(v.due, podID)
 	v.mu.Unlock()
 	return nil
 }
@@ -270,6 +271,9 @@ func (v *Vault) unlockPodWithDEKAndOrigin(ctx context.Context, pod model.Pod, de
 	hold := v.held[pod.ID]
 	if hold.forgotten {
 		return time.Time{}, fmt.Errorf("%w: it was deleted: %w", ErrStaysLocked, model.ErrNotFound)
+	}
+	if hold.locked {
+		return time.Time{}, fmt.Errorf("%w: it was locked meanwhile", ErrStaysLocked)
 	}
 	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
 	if hold.autoLockSeconds > 0 {
@@ -349,7 +353,7 @@ func (v *Vault) SetPodUnlockOrigin(podID, method, credIDB64 string) {
 func (v *Vault) LockPod(podID string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	delete(v.expired, podID)
+	delete(v.due, podID)
 	e, ok := v.unlocked[podID]
 	if !ok {
 		return false
@@ -357,6 +361,28 @@ func (v *Vault) LockPod(podID string) bool {
 	ZeroBytes(e.dek)
 	delete(v.unlocked, podID)
 	return true
+}
+
+// LockPodAndFinish is LockPod for a Pod that is not about to be deleted: it also ends what
+// still runs in the Pod, with the function given to OnLock. An unlock that is under way
+// fails; this waits for its end, or that of an onLock. If it returns an error, the Pod is
+// locked, but the rest is still to be done, as after its time is over.
+func (v *Vault) LockPodAndFinish(podID string) error {
+	v.mu.Lock()
+	if e, ok := v.unlocked[podID]; ok {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
+	}
+	v.due[podID] = struct{}{}
+	if h, ok := v.held[podID]; ok {
+		h.locked = true
+	}
+	v.mu.Unlock()
+	for busy := v.tryHold(podID); busy != nil; busy = v.tryHold(podID) {
+		<-busy
+	}
+	defer v.release(podID)
+	return v.finishLock(podID)
 }
 
 // ForgetPod is LockPod for a Pod that has been deleted: an unlock that is under way fails.
@@ -518,9 +544,9 @@ func (v *Vault) SweepExpired() []string {
 		}
 	}
 	var lockedIDs []string
-	if len(v.expired) > 0 {
-		lockedIDs = make([]string, 0, len(v.expired))
-		for podID := range v.expired {
+	if len(v.due) > 0 {
+		lockedIDs = make([]string, 0, len(v.due))
+		for podID := range v.due {
 			lockedIDs = append(lockedIDs, podID)
 		}
 	}
@@ -563,10 +589,11 @@ func (v *Vault) SweepExpired() []string {
 	return lockedIDs
 }
 
-// OnLock has fn called for each Pod whose time is over, to end what still runs in it, for
-// several Pods at once. The Pod is not unlocked before fn is done: an unlock waits for it,
-// or calls it if the auto-locker has not come to the Pod yet. If fn fails, the Pod stays
-// locked until a later call, at the next unlock or sweep, succeeds. fn must not unlock a Pod.
+// OnLock has fn called for each Pod whose time is over or that LockPodAndFinish locks, to
+// end what still runs in it, for several Pods at once. The Pod is not unlocked before fn is
+// done: an unlock waits for it, or calls it if the auto-locker has not come to the Pod yet.
+// If fn fails, the Pod stays locked until a later call, at the next unlock or sweep,
+// succeeds. fn must not unlock a Pod.
 func (v *Vault) OnLock(fn func(podID string) error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()

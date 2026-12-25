@@ -346,7 +346,7 @@ func TestHungLockHoldsUpNoOther(t *testing.T) {
 	left := func() []string {
 		h.Vault.mu.Lock()
 		defer h.Vault.mu.Unlock()
-		return slices.Collect(maps.Keys(h.expired))
+		return slices.Collect(maps.Keys(h.due))
 	}
 	for end := time.Now().Add(10 * time.Second); len(left()) > 1 && time.Now().Before(end); {
 		time.Sleep(time.Millisecond)
@@ -363,4 +363,73 @@ func TestHungLockHoldsUpNoOther(t *testing.T) {
 	if n := most.Load(); n < 2 || n > maxLockWork {
 		t.Errorf("%d locks at once, want at most %d", n, maxLockWork)
 	}
+}
+
+// A lock that is asked for while the Pod is unlocked again, or its last lock is finished,
+// waits for that. The unlock fails, and what is left to do is done once.
+func TestLockDuringUnlock(t *testing.T) {
+	for _, at := range []string{"before the key is set", "finishing the last lock"} {
+		h := newAutoLockHarness(t)
+		h.start(time.Hour)
+		h.open("p")
+		h.expire()
+		inside, goOn := make(chan struct{}, 1), make(chan struct{})
+		stop := func() { inside <- struct{}{}; <-goOn }
+		if at == "before the key is set" {
+			h.BeforeUnlock(func(context.Context, string) error { stop(); return nil })
+		} else {
+			var once atomic.Bool
+			h.lock = func(string) error {
+				if once.CompareAndSwap(false, true) {
+					stop()
+				}
+				return nil
+			}
+		}
+		unlock := async(func() error { return h.unlock(t.Context(), "p") })
+		<-inside
+		lock := async(func() error { return h.LockPodAndFinish("p") })
+		for asked := false; !asked; time.Sleep(time.Millisecond) {
+			h.Vault.mu.Lock()
+			asked = h.held["p"].locked
+			h.Vault.mu.Unlock()
+		}
+		close(goOn)
+		if err := soon(t, "unlock", unlock); !errors.Is(err, ErrStaysLocked) {
+			t.Errorf("%s: unlocked: %v", at, err)
+		}
+		if err := soon(t, "lock", lock); err != nil || h.usable("p") {
+			t.Errorf("%s: %v, usable %v", at, err, h.usable("p"))
+		}
+		if len(h.SweepExpired()) != 0 {
+			t.Errorf("%s: something is left to do", at)
+		}
+		if err := h.unlock(t.Context(), "p"); err != nil {
+			t.Errorf("%s: %v", at, err)
+		}
+	}
+}
+
+// An unlock that is asked for during a lock waits for its end, and is not touched by it.
+func TestUnlockDuringLock(t *testing.T) {
+	h := newAutoLockHarness(t)
+	inside, goOn := make(chan struct{}), make(chan struct{})
+	h.lock = func(string) error { close(inside); <-goOn; return nil }
+	h.start(time.Hour)
+	h.open("p")
+	lock := async(func() error { return h.LockPodAndFinish("p") })
+	<-inside
+	if h.usable("p") {
+		t.Error("the key is still there")
+	}
+	unlock := async(func() error { return h.unlock(t.Context(), "p") })
+	time.Sleep(20 * time.Millisecond)
+	if h.usable("p") {
+		t.Error("unlocked in the middle of the lock")
+	}
+	close(goOn)
+	if err := errors.Join(soon(t, "lock", lock), soon(t, "unlock", unlock)); err != nil || !h.usable("p") {
+		t.Errorf("%v, usable %v", err, h.usable("p"))
+	}
+	h.want("in all", "lock p", "cancel p")
 }

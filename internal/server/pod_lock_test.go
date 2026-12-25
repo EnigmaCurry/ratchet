@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -191,5 +193,45 @@ func TestAutoLockIsTriedAgain(t *testing.T) {
 				t.Error("the key is in the log")
 			}
 		})
+	}
+}
+
+func (h *lockHarness) do(method, path, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(method, "/api/pods/p"+path, strings.NewReader(body))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	h.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+// What a lock by its owner could not finish is still to be done, and until then the Pod is
+// not unlocked. An unlock during it waits, and is not hit by the reset.
+func TestLockByOwner(t *testing.T) {
+	h := newLockHarness(t)
+	for _, step := range []string{"unmount", "reset"} {
+		h.set(step, errors.New("engine is down"))
+		if rec := h.do(http.MethodPost, "/lock", ""); rec.Code != http.StatusOK {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if _, usable := h.vt.PeekPodDEK("p"); usable || !h.due() || !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() {
+			t.Errorf("%s fails: usable %v, still to be done %v, or unlocked all the same", step, usable, h.due())
+		}
+		h.set("", nil)
+		if h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() || h.due() {
+			t.Errorf("%s: not unlocked after it", step)
+		}
+	}
+
+	unlocked := make(chan bool, 1)
+	h.hook = func() {
+		go func() { unlocked <- !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() }()
+		time.Sleep(50 * time.Millisecond)
+		if _, usable := h.vt.PeekPodDEK("p"); usable {
+			t.Error("unlocked just before the reset")
+		}
+	}
+	h.do(http.MethodPost, "/lock", "")
+	if !<-unlocked {
+		t.Error("not unlocked after the lock")
 	}
 }
