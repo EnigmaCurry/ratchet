@@ -2299,7 +2299,7 @@ button.turn-live-status:hover {
   color: var(--text-dim);
 }
 .event-card-head { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-faint); }
-.event-card-body { margin-top: 4px; font-size: calc(13px * var(--chat-text-scale)); }
+.event-card-body { overflow-wrap: anywhere; margin-top: 4px; font-size: calc(13px * var(--chat-text-scale)); }
 .event-card.error { background: rgba(248, 81, 73, 0.08); border-color: rgba(248, 81, 73, 0.4); border-left: 3px solid var(--red); color: #ffd7d5; }
 
 /* Interview response message */
@@ -8023,6 +8023,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-wrap: anywhere; /* the bot picks the names */
 }
 .bash-approval-card.resolved {
   border-color: var(--border);
@@ -8052,6 +8053,15 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   gap: 12px;
   flex-wrap: wrap;
 }
+.bash-approval-meta > * {
+  min-width: 0;
+}
+/* Every space counts, also at the end of a line. */
+.bash-approval-meta .approval-text,
+.bash-approval-audit .approval-text {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
 .bash-approval-cmd,
 .bash-approval-card .code-block pre {
   margin: 0;
@@ -8076,7 +8086,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--bg-0);
-  white-space: pre-wrap;
+  white-space: break-spaces;
   overflow-wrap: anywhere;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;

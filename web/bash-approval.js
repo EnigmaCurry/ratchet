@@ -113,6 +113,19 @@ export function visibleHTML(text, esc = defaultEsc) {
   return out + esc(s.slice(last));
 }
 
+// oneLineHTML shows a path, or another text that is one line: a line break and a tab are
+// codes too, as the gate writes them in its reason, and so is a space at either end. Spaces
+// inside stay as they are; the style keeps each of them.
+export function oneLineHTML(text, esc = defaultEsc) {
+  const code = (s) => `<span class="hidden-char">${s}</span>`;
+  return String(text ?? "")
+    .split(/(\n|\t|^ +| +$)/)
+    .map((s) => (s === "\n" ? code("\\n") : s === "\t" ? code("\\t") : /^ +$/.test(s) ? code("\\u0020").repeat(s.length) : visibleHTML(s, esc)))
+    .join("");
+}
+
+const hidesInLine = (text) => hasHiddenChars(text) || /[\n\t]|^ | $/.test(String(text ?? ""));
+
 // renderRestoreWarningsHTML is the box with the warnings of a restored backup, in
 // the server's order: the one about the approval mode comes first. title is for a
 // box that says something else of a restore.
@@ -127,7 +140,7 @@ export function renderRestoreWarningsHTML(warnings, { esc = defaultEsc, title } 
 // the command, which stand in boxes. Without parts (an approval stored by an older
 // version) nobody can tell, so all of it stands in a box.
 export function reasonHTML(parts, text, esc = defaultEsc) {
-  const box = (s) => `<code class="mono approval-text reason-word" dir="ltr">${visibleHTML(s, esc)}</code>`;
+  const box = (s) => `<code class="mono approval-text reason-word" dir="ltr">${oneLineHTML(s, esc)}</code>`;
   if (!Array.isArray(parts) || !parts.length) return text ? box(text) : "";
   return parts.map((p) => (p && p.command ? box(p.text) : visibleHTML(p && p.text, esc))).join("");
 }
@@ -1409,6 +1422,27 @@ export function formatDecisionBadge(decision) {
 
 const isFilePrompt = (prompt) => FILE_TOOLS.includes(prompt && prompt.tool);
 
+// decisionToast is the short message after a click on the card. That a write was approved
+// does not say that it worked: writeFailedToast follows when it did not.
+export function decisionToast(decision, tool, ruleAdded) {
+  if (decision === "approve" && ruleAdded) return "Approved & allow rule added";
+  return `${FILE_TOOLS.includes(tool) ? "File write" : "Command"} ${decision === "approve" ? "approved" : "denied"}`;
+}
+
+export function writeFailedToast(decision) {
+  if (!decision || decision.verdict !== "failed") return "";
+  return `The approved ${FILE_TOOLS.includes(decision.tool) ? decision.tool : "file write"} failed: see the card`;
+}
+
+// approvedResultBadge heads the message with what became of an approved call, of which the
+// server names the kind and the tool at the start.
+export function approvedResultBadge(content) {
+  const [, tool] = /Approved file write \([^,()]*, tool=(write_file|edit_file),/.exec(content) || [];
+  if (!tool) return { label: "Approved command output", failed: false };
+  const failed = /^error: /.test(String(content).split(/ approved by [^\n]*:\n/)[1] || "");
+  return { label: failed ? `Approved ${tool} failed` : `Approved ${tool} result`, failed };
+}
+
 // alwaysAllowUnavailableNote says why the card has no always-allow button.
 export function alwaysAllowUnavailableNote(prompt) {
   if (isFilePrompt(prompt) && prompt.mode === "all") return "Always-allow is not offered: this Pod asks for all commands, and rules do not count then. Approve writes it once.";
@@ -1433,6 +1467,11 @@ function commandBlockHTML(command, esc, label = "command") {
     </div>`;
 }
 
+function cutNote(n, hidden) {
+  if (n === 1) return `The last character is NOT shown, and Approve covers it too.${hidden ? " It is a hidden character." : ""}`;
+  return `The last ${n} characters are NOT shown, and Approve covers them too.${hidden ? " Hidden characters are among them." : ""}`;
+}
+
 // fileChangeHTML shows what write_file or edit_file would do.
 function fileChangeHTML(prompt, esc) {
   const texts = Array.isArray(prompt.file_texts) ? prompt.file_texts : [];
@@ -1441,10 +1480,10 @@ function fileChangeHTML(prompt, esc) {
   const blocks = texts.map((t) => {
     const label = labels[t.kind] || "text";
     const text = String(t.text || "");
-    const count = `${t.lines === 1 ? "1 line" : `${Number(t.lines) || 0} lines`}, ${Number(t.chars) || 0} characters`;
+    const count = `${t.lines === 1 ? "1 line" : `${Number(t.lines) || 0} lines`}, ${t.chars === 1 ? "1 character" : `${Number(t.chars) || 0} characters`}`;
     let note = "";
     if (Number(t.cut) > 0) {
-      note = `<div class="bash-approval-hidden-warn small" role="note">⚠ The ${label} is longer than this box: ${count}. The last ${Number(t.cut)} characters are NOT shown, and Approve covers them too.${t.cut_hidden ? " Hidden characters are among them." : ""}</div>`;
+      note = `<div class="bash-approval-hidden-warn small" role="note">⚠ The ${label} is longer than this box: ${count}. ${cutNote(Number(t.cut), t.cut_hidden)}</div>`;
     } else if (text === "") {
       note = `<div class="bash-approval-length small muted">The ${label} is empty.</div>`;
     } else if (Number(t.lines) > 10 || Number(t.chars) > 700) {
@@ -1532,13 +1571,13 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
   const command = String(prompt.command || "");
   const lines = command.split("\n").length;
   const fileTexts = isFile && Array.isArray(prompt.file_texts) ? prompt.file_texts.map((t) => t.text) : [];
-  const cardHides = [command, prompt.cwd, prompt.description, reasonText, prompt.file_path, ...fileTexts].some(hasHiddenChars);
+  const cardHides = [command, prompt.description, reasonText, ...fileTexts].some(hasHiddenChars) || [prompt.cwd, prompt.file_path].some(hidesInLine);
   const bodyHTML = isFile
     ? fileChangeHTML(prompt, esc)
     : `${commandBlockHTML(command, esc)}
     ${lines > 10 || command.length > 700 ? `<div class="bash-approval-length small muted">The whole command is in the box: ${lines === 1 ? "1 line" : `${lines} lines`}, ${command.length} characters. Scroll to read all of it.</div>` : ""}`;
 
-  return `<div class="msg bash-approval-card ${active ? "active" : "resolved"}" data-approval-card="${escAttr(prompt.id)}">
+  return `<div class="msg bash-approval-card ${active ? "active" : "resolved"}" data-approval-card="${escAttr(prompt.id)}" data-approval-tool="${escAttr(tool)}">
     <div class="bash-approval-head">
       <div class="bash-approval-title">
         <span class="bash-approval-icon" aria-hidden="true">🛡</span>
@@ -1548,7 +1587,7 @@ export function renderBashApprovalCardHTML(prompt, opts = {}) {
       <div class="bash-approval-head-right">${expBadge}${statusPill}</div>
     </div>
     <div class="bash-approval-meta small muted">
-      <span>${isFile ? "file" : "cwd"}: <code class="mono approval-text" dir="ltr">${visibleHTML(isFile ? prompt.file_path || "" : prompt.cwd || "/workspace", esc)}</code></span>
+      <span>${isFile ? "file" : "cwd"}: <code class="mono approval-text" dir="ltr">${oneLineHTML(isFile ? prompt.file_path || "" : prompt.cwd || "/workspace", esc)}</code></span>
       ${prompt.description ? `<span>description: <bdi>${visibleHTML(prompt.description, esc)}</bdi></span>` : ""}
     </div>
     ${cardHides ? `<div class="bash-approval-hidden-warn small" role="note">${esc(HIDDEN_CHARS_WARNING)}</div>` : ""}

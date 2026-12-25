@@ -311,14 +311,14 @@ func (e *Engine) recoverClaimedBotLocked(ctx context.Context, botID string, evs 
 			e.markMailboxEventsDone(ctx, evs)
 			activity := "Awaiting user answer"
 			if last.EventType == model.EventBashApprovalPrompt {
-				activity = "Awaiting bash approval"
+				activity = e.approvalActivity(ctx, bot.ID)
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, activity)
 			return false, true
 		}
 		if e.hasPendingBashApproval(ctx, bot.ID) {
 			e.markMailboxEventsDone(ctx, evs)
-			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting bash approval")
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, e.approvalActivity(ctx, bot.ID))
 			return false, true
 		}
 	}

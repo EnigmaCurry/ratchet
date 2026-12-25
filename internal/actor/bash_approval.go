@@ -77,6 +77,16 @@ func (e *Engine) hasPendingBashApproval(ctx context.Context, botID string) bool 
 	return err == nil && has
 }
 
+// approvalActivity says in the list of bots what the bot waits for.
+func (e *Engine) approvalActivity(ctx context.Context, botID string) string {
+	if st := e.bashApprovalStore(); st != nil {
+		if list, err := st.ListPendingBashApprovalsByBot(ctx, botID); err == nil && len(list) > 0 && model.IsFileWriteTool(list[0].Payload.Tool) {
+			return "Awaiting " + list[0].Payload.Tool + " approval"
+		}
+	}
+	return "Awaiting bash approval"
+}
+
 // updateWakeSource updates turnEventContext's wake source for both real bots
 // and child tasks, reusing isHumanUserEvent as the single human-input
 // classifier.

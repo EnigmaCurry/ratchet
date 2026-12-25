@@ -14,6 +14,7 @@
 package cardtext
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -126,6 +127,14 @@ func Invisible(r rune) bool {
 const lookalikes = "\u02ba\u02dd\u02ee\u02f6\u05f4\u1cd3\u201c\u201d\u201e\u201f\u2033\u2034\u2036\u2037\u2057\u275d\u275e\u3003\u301d\u301e\u301f\uff02" +
 	"\u00b4\u02b9\u02bb\u02bc\u02bd\u02c8\u02ca\u02cb\u05f3\u2018\u2019\u201a\u201b\u2032\u2035\u275b\u275c\uff07\uff40"
 
+// code writes a character as the card does (hiddenCharName in web/bash-approval.js).
+func code(r rune) string {
+	if r > 0xffff {
+		return fmt.Sprintf(`\u{%X}`, r)
+	}
+	return fmt.Sprintf(`\u%04X`, r)
+}
+
 func quote(s string, limit int) string {
 	cut := false
 	if utf8.RuneCountInString(s) > limit {
@@ -143,9 +152,9 @@ func quote(s string, limit int) string {
 		}
 		if r == '\'' && last == '\'' {
 			b.WriteString(`\'`) // two of them look like a double quote
-		} else if Invisible(r) || marks > 2 || strings.ContainsRune(lookalikes, r) && n > 1 {
-			hex := strings.ToUpper(strconv.FormatInt(int64(r), 16))
-			b.WriteString(`\u{` + hex + `}`)
+		} else if Invisible(r) || marks > 2 || strings.ContainsRune(lookalikes, r) && n > 1 ||
+			r != '\n' && r != '\t' && (n > 1 || r < utf8.RuneSelf) && !unicode.IsPrint(r) {
+			b.WriteString(code(r))
 		} else {
 			q := strconv.Quote(s[:n])
 			b.WriteString(q[1 : len(q)-1])

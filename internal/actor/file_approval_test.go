@@ -595,3 +595,17 @@ func TestFileWriteOutsideWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// TestFileApprovalActivity: the list of bots names the tool that waits.
+func TestFileApprovalActivity(t *testing.T) {
+	for call, want := range map[*model.ToolCall]string{
+		new(writeCall(sshConfig, "x", false)): "Awaiting write_file approval", new(editCall(sshConfig, "a", "b")): "Awaiting edit_file approval",
+		new(toolCallJSON("b", "bash", map[string]any{"command": "npx x"})): "Awaiting bash approval",
+	} {
+		g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+		g.say(t, model.BotStateWaitingInput, *call)
+		if live, _ := g.engine.LiveState(g.bot.ID); live.CurrentActivity != want {
+			t.Errorf("%q, want %q", live.CurrentActivity, want)
+		}
+	}
+}

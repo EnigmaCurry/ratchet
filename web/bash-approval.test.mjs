@@ -14,6 +14,10 @@ import {
   parseBashApprovalDecision,
   computeBashApprovalState,
   formatDecisionBadge,
+  oneLineHTML,
+  decisionToast,
+  writeFailedToast,
+  approvedResultBadge,
   formatApprovalExpiry,
   formatWakeSourceBadge,
   renderBashApprovalCardHTML,
@@ -631,12 +635,17 @@ test("app.js computeInterviewStepMap handles bash_approval_prompt with tool_call
 
 test("app.js eventBadge renders clean badges for bash_approval_response (B4 regression)", () => {
   const fnSrc = extractAppFunction(appJS, "eventBadge");
-  const sandbox = { esc: (s) => String(s || "") };
+  const sandbox = { esc: (s) => String(s || ""), approvedResultBadge };
   vm.runInNewContext(`${fnSrc}; this.eventBadge = eventBadge;`, sandbox);
 
   const ok = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Approved command (apr-1): exit_code: 0" }, {});
   assert.match(ok.badge, /Approved command output/);
   assert.doesNotMatch(ok.badge, />owner</);
+  const file = (tool, output, kind = "file write") => sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: `<event type="x">\nApproved ${kind} (apr-1, tool=${tool}, cwd=/workspace) approved by owner:\n${output}` }, {});
+  assert.match(file("write_file", "Wrote 3 bytes to /workspace/.npmrc.").badge, /system">🛡 Approved write_file result</);
+  assert.match(file("edit_file", "error: sandbox: write failed").badge, /error">🛡 Approved edit_file failed</);
+  assert.match(file("bash", "error: x", "command").badge, /Approved command output/);
+  assert.match(sandbox.eventBadge({ event_type: "bash_approval_response", content: "Approved file write (a, tool=write_file, cwd=/) was interrupted by a Ratchet daemon restart" }, {}).badge, /File write interrupted/);
 
   const denied = sandbox.eventBadge({ event_type: "bash_approval_response", sender: "owner", content: "Command approval (apr-1) was refused by owner" }, {});
   assert.match(denied.badge, /Approval refused/);
@@ -880,6 +889,50 @@ test("an approved file write that failed says so, on the card and in the timelin
   const info = formatDecisionBadge(decisionsById.get("a1"));
   assert.deepEqual(info, { label: "Approved by alice, but the write failed", cls: "danger", detail: "Error: it leads to /workspace/<x>" });
   assert.match(renderBashApprovalCardHTML({ id: "a1", tool: "write_file", file_path: "/workspace/.npmrc", file_texts: [] }, { decision: decisionsById.get("a1") }), /but the write failed/);
+});
+
+test("a path on the card shows every space, tab and line break", () => {
+  const code = (s) => `<span class="hidden-char">${s}</span>`;
+  for (const [path, want] of [
+    ["/workspace/a  b", "/workspace/a  b"],
+    ["/workspace/ok.txt\nfile: /x", `/workspace/ok.txt${code("\\n")}file: /x`],
+    ["/a\tb\r\x1b", `/a${code("\\t")}b${code("\\u000D")}${code("\\u001B")}`],
+    [" /a  ", `${code("\\u0020")}/a${code("\\u0020")}${code("\\u0020")}`],
+    ["  ", code("\\u0020").repeat(2)],
+    ["/a\\n<b>", "/a\\n&lt;b&gt;"],
+    ["/a \n b", `/a ${code("\\n")} b`],
+    ["", ""],
+  ]) {
+    assert.equal(oneLineHTML(path), want, JSON.stringify(path));
+    const shown = `<code class="mono approval-text" dir="ltr">${want}</code>`;
+    const file = renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_path: path, file_texts: [] }, { active: true, isOwner: true });
+    assert.ok(file.includes(`file: ${shown}`), JSON.stringify(path));
+    assert.equal(file.includes("Contains hidden characters"), want.includes("hidden-char"), JSON.stringify(path));
+    if (path) assert.ok(renderBashApprovalCardHTML({ id: "p", tool: "bash", command: "ls", cwd: path }, {}).includes(`cwd: ${shown}`));
+  }
+  assert.match(reasonHTML([{ text: "Writes to " }, { text: "a  b ", command: true }], ""), /a  b<span class="hidden-char">\\u0020<\/span><\/code>/);
+});
+
+test("the styles keep a long path inside the card, with its spaces", () => {
+  const css = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const rule = (sel) => css.slice(css.indexOf(`\n${sel}`)).split("}")[0];
+  for (const sel of [".bash-approval-card {", ".bash-approval-audit .approval-text {", ".reason-word {", ".event-card-body {"]) assert.match(rule(sel), /overflow-wrap: anywhere/, sel);
+  assert.match(rule(".bash-approval-meta .approval-text,"), /white-space: break-spaces/);
+  assert.match(rule(".reason-word {"), /white-space: break-spaces/);
+});
+
+test("the messages after a click name a file write", () => {
+  assert.equal(decisionToast("approve", "write_file", false), "File write approved");
+  assert.equal(decisionToast("deny", "edit_file", false), "File write denied");
+  assert.equal(decisionToast("approve", "bash", false), "Command approved");
+  assert.equal(decisionToast("deny", undefined, false), "Command denied");
+  assert.equal(decisionToast("approve", "write_file", true), "Approved & allow rule added");
+  assert.equal(writeFailedToast({ verdict: "failed", tool: "edit_file" }), "The approved edit_file failed: see the card");
+  assert.equal(writeFailedToast({ verdict: "approved", tool: "edit_file" }), "");
+  assert.match(renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_texts: [] }, {}), /data-approval-tool="write_file"/);
+  const one = (hidden) => renderBashApprovalCardHTML({ id: "p", tool: "write_file", file_texts: [{ kind: "content", text: "a", chars: 8001, cut: 1, cut_hidden: hidden, lines: 1 }] }, {});
+  assert.match(one(false), /The last character is NOT shown, and Approve covers it too\.<\/div>/);
+  assert.match(one(true), /covers it too\. It is a hidden character\.<\/div>/);
 });
 
 test("a rule for a file tool says whether it counts", () => {

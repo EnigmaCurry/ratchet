@@ -23,6 +23,9 @@ import {
   renderTestedCommandsHTML,
   visibleText,
   hasHiddenChars,
+  decisionToast,
+  writeFailedToast,
+  approvedResultBadge,
   renderPodBashApprovalSectionHTML,
   envTextareaHTML,
   renderRestoreWarningsHTML,
@@ -374,6 +377,7 @@ const state = {
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   bootApprovals: null, // Startup Files dialog: { podId, data, drafts: Map(askId -> { submitting, error }) }
+  approvedHere: new Set(), // approvals given in this tab, which is told when the write fails
   bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
@@ -9371,9 +9375,11 @@ function eventBadge(m, pod) {
       return { cls: "error", badge: `<span class="event-badge error">🛡 Approval refused</span>` };
     }
     if (/was interrupted by a Ratchet daemon restart/i.test(txt)) {
-      return { cls: "system", badge: `<span class="event-badge system">🛡 Command interrupted</span>` };
+      return { cls: "system", badge: `<span class="event-badge system">🛡 ${/Approved file write \(/.test(txt) ? "File write" : "Command"} interrupted</span>` };
     }
-    return { cls: "system", badge: `<span class="event-badge system">🛡 Approved command output</span>` };
+    const { label, failed } = approvedResultBadge(txt);
+    const cls = failed ? "error" : "system";
+    return { cls, badge: `<span class="event-badge ${cls}">🛡 ${label}</span>` };
   }
   return { cls: "system", badge: `<span class="event-badge system">${esc(m.sender || m.event_type || "")}</span>` };
 }
@@ -21458,6 +21464,7 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     return;
   }
   state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: true, error: "" });
+  if (decision === "approve") state.approvedHere.add(approvalId); // before the answer: the write may be faster
   renderBotTimelineEverywhere(botId);
   try {
     const body = { decision };
@@ -21480,7 +21487,7 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     }
     const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
     if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
-    else toast(decision === "approve" ? (ruleAdded ? "Approved & allow rule added" : "Command approved") : "Command denied", "ok");
+    else toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok");
     dropPendingBashApproval(botId, approvalId);
     renderBotTimelineEverywhere(botId);
     restoreBashApprovalFocus(botId, approvalId, focusedControl);
@@ -41607,6 +41614,8 @@ function handleMessageCreated(ev) {
   if (msg.event_type === "bash_approval_decision") {
     const d = parseBashApprovalDecision(msg);
     if (d) {
+      const failed = writeFailedToast(d);
+      if (failed && state.approvedHere.has(d.approval_id)) toast(failed, "error");
       state.bashApprovalDrafts.delete(d.approval_id);
       if (Array.isArray(thread.pendingApprovals)) {
         thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
