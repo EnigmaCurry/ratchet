@@ -13,11 +13,12 @@ var PodStatusTimeout = 2 * time.Second
 
 // podStatusCall is a question to the sandbox that several can wait for.
 type podStatusCall struct {
-	ctx  context.Context
-	pod  model.Pod
-	done chan struct{}
-	st   model.PodVMStatus
-	err  error
+	ctx     context.Context
+	pod     model.Pod
+	timeout time.Duration
+	done    chan struct{}
+	st      model.PodVMStatus
+	err     error
 }
 
 type podStatusKey struct {
@@ -35,7 +36,7 @@ var podStatusCalls = struct {
 
 // PodStatusSoon asks sandbox for the state of pod. ok is false without an answer in time.
 func PodStatusSoon(ctx context.Context, sandbox model.SandboxManager, pod model.Pod) (st model.PodVMStatus, ok bool, err error) {
-	key := podStatusKey{sandbox, pod.ID}
+	key, timeout := podStatusKey{sandbox, pod.ID}, PodStatusTimeout
 	podStatusCalls.Lock()
 	call, running := podStatusCalls.next[key]
 	if call == nil {
@@ -46,12 +47,12 @@ func PodStatusSoon(ctx context.Context, sandbox model.SandboxManager, pod model.
 			podStatusCalls.next[key] = nil
 		}
 	}
-	call.ctx, call.pod = context.WithoutCancel(ctx), pod // the latest copy
+	call.ctx, call.pod, call.timeout = context.WithoutCancel(ctx), pod, timeout // the latest copy
 	podStatusCalls.Unlock()
 	if !running {
 		go answerPodStatus(key, call)
 	}
-	timer := time.NewTimer(PodStatusTimeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-call.done:
@@ -65,7 +66,7 @@ func PodStatusSoon(ctx context.Context, sandbox model.SandboxManager, pod model.
 // answerPodStatus answers call, and then the next ones until nobody waits.
 func answerPodStatus(key podStatusKey, call *podStatusCall) {
 	for call != nil {
-		ctx, cancel := context.WithTimeout(call.ctx, PodStatusTimeout)
+		ctx, cancel := context.WithTimeout(call.ctx, call.timeout)
 		call.st, call.err = key.sandbox.PodStatus(ctx, call.pod)
 		cancel()
 		close(call.done)
