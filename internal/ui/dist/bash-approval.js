@@ -80,7 +80,9 @@ function defaultEscAttr(s) {
 }
 
 // Characters that show nothing, look like a plain space or change the order of
-// the text around them. Line breaks and tabs are shown as they are.
+// the text around them. Line breaks and tabs are shown as they are. For the part of a file
+// write that the card leaves out, the server looks (hiddenChar in internal/model): its Unicode
+// tables are older, so it also counts characters that are new in Unicode as hidden.
 const HIDDEN_CHAR = /[^\P{C}\n\t]|[\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|[^\P{Zs} ]/u;
 const HIDDEN_CHARS = new RegExp(HIDDEN_CHAR.source, "gu");
 

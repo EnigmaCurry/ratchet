@@ -410,7 +410,10 @@ func newFileText(kind, s string) BashApprovalFileText {
 }
 
 // hiddenChar is HIDDEN_CHAR of web/bash-approval.js: characters that show nothing, look like
-// a plain space or change the order of the text. A byte that is not UTF-8 counts too.
+// a plain space or change the order of the text. A byte that is not UTF-8 counts too. The two
+// need not agree on every character: Go's Unicode tables are older than those of a browser,
+// so characters that are new in Unicode (about 10,600) count as unassigned, thus hidden, only
+// here. The card then warns once too often, which is the safe side.
 func hiddenChar(r rune) bool {
 	switch {
 	case r == '\n' || r == '\t' || r == ' ':
