@@ -39,11 +39,15 @@ type stepSandbox struct {
 	*fakeSandbox
 	step     func(string)
 	onRemove func()
+	busy     bool // the Pod is in use, so that nothing can be removed
 }
 
 func (s stepSandbox) RemovePodResources(context.Context, model.Pod, bool) error {
 	s.step("remove resources")
 	s.onRemove()
+	if s.busy {
+		return errors.New("still in use")
+	}
 	return nil
 }
 
@@ -172,7 +176,7 @@ func TestPodDeleteAndResetHoldBots(t *testing.T) {
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           stepStore{st, step, &failDelete},
-		Sandbox:         stepSandbox{newFakeSandbox(), step, func() { onRemove() }},
+		Sandbox:         stepSandbox{newFakeSandbox(), step, func() { onRemove() }, false},
 		Actor:           stepActor{&fakeActor{st: st}, step},
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
@@ -205,6 +209,44 @@ func TestPodDeleteAndResetHoldBots(t *testing.T) {
 		}
 	}
 	do(http.MethodDelete, path, http.StatusNoContent, "end b1", "end b2", "remove resources", "end b3", "delete pod", "release b1", "release b2", "release b3")
+}
+
+// TestPodInUseIsNotDeleted: a Pod whose resources the sandbox could not remove stays, since
+// nothing would remove them without it.
+func TestPodInUseIsNotDeleted(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pod, err := st.CreatePod(t.Context(), model.Pod{Slug: "p", DisplayName: "P"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	step := func(s string) { steps = append(steps, s) }
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}, true},
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	req := httptest.NewRequest(http.MethodDelete, "/api/pods/"+pod.ID, nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "still in use") {
+		t.Errorf("%d: %s", rec.Code, rec.Body)
+	}
+	if want := []string{"remove resources", "undo removal"}; !slices.Equal(steps, want) {
+		t.Errorf("steps = %q, want %q", steps, want)
+	}
+	if _, err := st.GetPod(t.Context(), pod.ID); err != nil {
+		t.Errorf("the Pod is gone: %v", err)
+	}
 }
 
 // undoStore's DeletePod does what a case of TestPodRemovalIsUndoneUnlessGone wants.
@@ -265,7 +307,7 @@ func TestPodRemovalIsUndoneUnlessGone(t *testing.T) {
 			srv := server.New(server.Deps{
 				Cfg:             cfg,
 				Store:           st,
-				Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}},
+				Sandbox:         stepSandbox{newFakeSandbox(), step, func() {}, false},
 				AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 				UserFromContext: auth.UserFromContext,
 				UIHandler:       ui.Handler(),

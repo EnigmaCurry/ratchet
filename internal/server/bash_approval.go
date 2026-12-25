@@ -109,6 +109,10 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 
 	unlock := s.lockPodPolicy(pod.ID)
 	defer unlock()
+	// The wait can have been long: the user may not own the Pod any more, and may be gone.
+	if _, _, ok := s.requirePodAccess(w, r.WithContext(context.WithoutCancel(r.Context())), pod.ID, model.PodRoleOwner); !ok {
+		return
+	}
 	updated, err := s.changePodPolicyLocked(r.Context(), pod.ID, &cleanPolicy, func(ctx context.Context) (model.Pod, error) {
 		policy := &cleanPolicy
 		return s.changePod(ctx, pod.ID, model.PodChange{BashApprovalPolicy: &policy})

@@ -1833,7 +1833,12 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		// The wait can have been long, and the client may be gone.
 		r = r.WithContext(context.WithoutCancel(r.Context()))
 	}
-	if setsLimits || body.BashApprovalPolicy != nil { // other settings can be saved since
+	if setsLimits || body.BashApprovalPolicy != nil {
+		// The wait can have been long: the user may not own the Pod any more.
+		if _, _, ok := s.requirePodAccess(w, r, existing.ID, model.PodRoleOwner); !ok {
+			return
+		}
+		// Other settings can be saved since.
 		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
 			s.writeStoreError(w, notSaved(err))
 			return
@@ -1987,7 +1992,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -2294,7 +2299,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 				undoer.UndoPodRemoval(pod)
 			}
 		}()
-		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
+		if err := s.deps.Sandbox.RemovePodResources(ctx, pod, true); err != nil {
+			return err // without the Pod, nothing would remove them
+		}
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile

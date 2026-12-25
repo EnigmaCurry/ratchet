@@ -3,13 +3,18 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // ownershipTestScript is one of the ownership scripts with /workspace moved to
@@ -81,7 +86,8 @@ func TestOwnershipScriptOnlyChangesOwners(t *testing.T) {
 		switch line {
 		case "set -eu", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "export PATH", "fi",
 			"mkdir -p /workspace", // the mount point itself
-			"chown -hR --from=0:0 1000:1000 /workspace",
+			`t=; command -v timeout >/dev/null && t="timeout -s KILL 7200"`,
+			"$t chown -hR --from=0:0 1000:1000 /workspace",
 			"chown -h 1000:1000 /workspace",
 			"chown -h 1000:1000 /workspace/.ratchet 2>/dev/null || true",
 			`if [ "` + stat + `/workspace 2>/dev/null || true)" != "1000:1000" ] || [ "` + stat + ownershipMarker + ` 2>/dev/null || true)" != "1000:1000" ]; then`:
@@ -189,4 +195,151 @@ echo x > /mnt/ws/a/other; chown 1234:1234 /mnt/ws/a/other`,
 			t.Errorf("a marked workspace was fixed again: %q, want %q", got, want)
 		}
 	})
+}
+
+// The walk of the root step is killed when it takes too long, and the step fails. An image
+// without timeout can do it too.
+func TestOwnershipScriptHasALimit(t *testing.T) {
+	owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	run := func(t *testing.T, replace ...string) (int, time.Duration) {
+		t.Helper()
+		script := ownershipScript
+		for i := 0; i < len(replace); i += 2 {
+			if strings.Count(script, replace[i]) != 1 {
+				t.Fatalf("%q is not in the script once", replace[i])
+			}
+			script = strings.Replace(script, replace[i], replace[i+1], 1)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", ownershipTestScript(script, t.TempDir(), owner))
+		start := time.Now()
+		_ = cmd.Run()
+		return cmd.ProcessState.ExitCode(), time.Since(start)
+	}
+	if code, took := run(t, "KILL 7200", "KILL 1", "chown -hR --from=0:0 1000:1000 /workspace", "sleep 15"); code != 137 || took < time.Second || took > 10*time.Second {
+		t.Errorf("exit %d after %s, want 137 after 1 s", code, took)
+	}
+	if code, _ := run(t, "command -v timeout", "command -v no-such-program"); code != 0 {
+		t.Errorf("without timeout: exit %d", code)
+	}
+}
+
+// The root step took too long. Nothing of the Pod's own starts, and the next try can do it.
+// If nothing ended the step, its container is gone.
+func TestOwnershipStepTakesTooLong(t *testing.T) {
+	defer func(a, b time.Duration) { ownershipTimeout, bootstrapRetryBase = a, b }(ownershipTimeout, bootstrapRetryBase)
+	bootstrapRetryBase = 0
+	ctx := t.Context()
+	const want = "the workspace ownership fixup did not finish within 200ms"
+	for name, tc := range map[string]struct {
+		killed, imports bool
+	}{
+		"killed by timeout":                   {killed: true},
+		"killed by timeout, in an import":     {killed: true, imports: true},
+		"not ended by anything":               {},
+		"not ended by anything, in an import": {imports: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newBootHarness(t)
+			h.g.gated = false
+			h.write("echo hello")
+			start := func() error { return h.m.EnsurePodResources(ctx, h.pod) }
+			if tc.imports {
+				h.start()
+				start = func() error {
+					return h.m.ImportWorkspace7z(ctx, h.pod, strings.NewReader("archive"), func(context.Context, model.ArchiveManifest) (model.PodReader, error) {
+						return storedAs(h.pod), nil
+					})
+				}
+			}
+			h.f.mu.Lock()
+			ran := h.f.bootstrapRuns
+			h.f.mu.Unlock()
+
+			var statusMu sync.Mutex
+			shown, state := "", ""
+			h.m.SetVMStatusCallback(func(st model.PodVMStatus) {
+				statusMu.Lock()
+				defer statusMu.Unlock()
+				shown, state = st.Error, st.State
+			})
+			free := make(chan struct{})
+			ownershipTimeout = 200 * time.Millisecond
+			h.f.mu.Lock()
+			if tc.killed {
+				h.f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
+					if !ownershipFixupExec(cfg) {
+						return "", "", 0, false
+					}
+					time.Sleep(250 * time.Millisecond)
+					return "", "", 137, true
+				}
+			} else {
+				ownershipTimeout -= svcExecSlack
+				h.f.streamHandler = func(cfg ExecConfig, _ io.Reader, _ io.Writer) bool {
+					if !ownershipFixupExec(cfg) {
+						return false
+					}
+					<-free
+					return true
+				}
+			}
+			h.f.mu.Unlock()
+			err := start()
+			close(free)
+			text := want
+			if !tc.killed {
+				text = "the workspace ownership fixup did not finish within " + ownershipTimeout.String()
+			}
+			if err == nil || err.Error() != text || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%v, want %q", err, text)
+			}
+			statusMu.Lock()
+			if !tc.imports && shown != text || tc.imports && !tc.killed && shown != text {
+				t.Errorf("the status shows %q", shown)
+			}
+			if !tc.killed && state != "reaped" {
+				t.Errorf("the container is gone, but the status is %q", state)
+			}
+			statusMu.Unlock()
+			if h.f.has(PodContainerName(h.pod)) != tc.killed {
+				t.Errorf("container there %v, want %v", !tc.killed, tc.killed)
+			}
+			h.f.mu.Lock()
+			if h.f.bootstrapRuns != ran {
+				t.Error("bootstrap.sh ran although the step before it had failed")
+			}
+			h.f.shHandler, h.f.streamHandler = nil, nil
+			h.f.mu.Unlock()
+
+			if err := start(); err != nil {
+				t.Fatalf("the next try: %v", err)
+			}
+			h.f.mu.Lock()
+			runs := 1
+			if tc.imports && !tc.killed {
+				runs = 2 // the import starts a container first
+			}
+			if got := h.f.bootstrapRuns - ran; got != runs {
+				t.Errorf("bootstrap.sh ran %d times in the next try, want %d", got, runs)
+			}
+			h.f.mu.Unlock()
+			if ps := h.m.getPodState(podKey(h.pod)); ps.bootPending != nil {
+				t.Error("the boot is still not finished")
+			}
+		})
+	}
+}
+
+// What kills the step early, such as a lack of memory, is a failure like another.
+func TestOwnershipStepKilledEarly(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.f.shHandler = func(cfg ExecConfig) (string, string, int, bool) {
+		return "", "", 137, ownershipFixupExec(cfg)
+	}
+	if err := h.m.EnsurePodResources(t.Context(), h.pod); err == nil || !definiteBootFailure(err) || !strings.Contains(err.Error(), "failed (exit 137)") {
+		t.Errorf("%v", err)
+	}
 }

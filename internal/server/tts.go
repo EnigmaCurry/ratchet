@@ -32,15 +32,20 @@ var (
 
 // --- summary cache ---------------------------------------------------------
 
-func (s *Server) cacheTTSSummary(key, summary string) {
+// cacheTTSSummary keeps the summary of a message of pod, unless pod is locked. It looks under
+// the mutex of purgePodTTSSummaries, so that a lock finds whatever was written before it.
+func (s *Server) cacheTTSSummary(pod model.Pod, key, summary string) error {
 	s.ttsSummaryMu.Lock()
 	defer s.ttsSummaryMu.Unlock()
+	if s.isPodLocked(pod) {
+		return model.ErrPodLocked
+	}
 	if s.ttsSummaries == nil {
 		s.ttsSummaries = map[string]string{}
 	}
 	if _, ok := s.ttsSummaries[key]; ok {
 		s.ttsSummaries[key] = summary
-		return
+		return nil
 	}
 	for len(s.ttsSummaryOrder) >= ttsSummaryCacheCap {
 		oldest := s.ttsSummaryOrder[0]
@@ -49,6 +54,7 @@ func (s *Server) cacheTTSSummary(key, summary string) {
 	}
 	s.ttsSummaries[key] = summary
 	s.ttsSummaryOrder = append(s.ttsSummaryOrder, key)
+	return nil
 }
 
 func (s *Server) cachedTTSSummary(key string) (string, bool) {
@@ -652,13 +658,10 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 		summary = finalized
 	}
 
-	// Re-verify the pod is still unlocked; if it locked mid-flight, do not
-	// cache or stream anything.
-	if s.isPodLocked(pod) {
-		return "", model.ErrPodLocked
+	// If the pod locked mid-flight, do not cache or stream anything.
+	if err := s.cacheTTSSummary(pod, key, summary); err != nil {
+		return "", err
 	}
-
-	s.cacheTTSSummary(key, summary)
 	return summary, nil
 }
 

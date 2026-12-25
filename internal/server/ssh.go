@@ -29,7 +29,6 @@ import (
 type sshSandbox interface {
 	EnsurePodRunning(ctx context.Context, pod model.Pod) (string, error)
 	ServePodSSH(ctx context.Context, pod model.Pod, authorizedKeys []string) (*sandbox.SSHSession, error)
-	ResetPodVM(ctx context.Context, pod model.Pod) error
 }
 
 // podSSHManager tracks active SSH WebSocket sessions keyed by pod and client so
@@ -777,19 +776,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 						defer close(lockoutDone)
 						lockoutFired.Store(true)
 						cancel()
-						bg := context.Background()
-						s.podSSH.ClosePod(pod.ID)
-						s.ClosePodPreviewTunnels(pod.ID)
-						s.ClosePodCDPSessions(pod.ID)
-						if s.deps.Actor != nil && s.deps.Store != nil {
-							if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
-								for _, b := range bots {
-									s.deps.Actor.StopBot(b.ID)
-								}
-							}
-						}
-						_ = sm.ResetPodVM(bg, pod)
-						s.publishPodVMStatus(bg, pod)
+						s.deps.Vault.FinishDue(pod.ID)
 						return
 					}
 				}

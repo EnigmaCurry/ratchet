@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -36,6 +37,7 @@ type lockFaults struct {
 	used   func()             // called when a security key was checked
 	gone   func(podID string) // called before each DeletePod
 	made   func(podID string) // called before each CreateBot
+	listed func()             // called before each ListBotsByPod
 }
 
 func (f *lockFaults) set(step string, err error) {
@@ -69,6 +71,12 @@ func (s lockFaultStore) GetPod(ctx context.Context, id string) (model.Pod, error
 }
 
 func (s lockFaultStore) ListBotsByPod(ctx context.Context, id string) ([]model.Bot, error) {
+	s.mu.Lock()
+	listed := s.listed
+	s.mu.Unlock()
+	if listed != nil {
+		listed()
+	}
 	if err := s.at("list bots"); err != nil {
 		return nil, err
 	}
@@ -135,6 +143,12 @@ func (s lockFaultSandbox) ResetPodVM(context.Context, model.Pod) error {
 		hook()
 	}
 	return s.at("reset")
+}
+
+// ServePodSSH has a session that ends with ctx.
+func (s lockFaultSandbox) ServePodSSH(ctx context.Context, _ model.Pod, _ []string) (*sandbox.SSHSession, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 const lockRPID = "ratchet.example.com"
@@ -253,6 +267,9 @@ func (h *lockHarness) api(method, path, body string) *httptest.ResponseRecorder 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if strings.HasPrefix(path, "/api/ssh/") {
+		req.Header.Set("Authorization", "Bearer client-1.secret-1")
+	}
 	h.srv.ServeHTTP(rec, req)
 	return rec
 }
@@ -304,7 +321,9 @@ func TestLockDropsSpokenSummaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, id := range []string{"b", task.ID, "other"} {
-			h.srv.CacheTTSSummary(id, "secret")
+			if err := h.srv.CacheTTSSummary(model.Pod{}, id, "secret"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if by == "its owner" {
 			h.do(http.MethodPost, "/lock", "")
@@ -318,6 +337,20 @@ func TestLockDropsSpokenSummaries(t *testing.T) {
 		if h.srv.CachedTTSSummary("b") != "" || h.srv.CachedTTSSummary(task.ID) != "" || h.srv.CachedTTSSummary("other") == "" {
 			t.Errorf("by %s: a summary is left, or one of another Pod is gone", by)
 		}
+	}
+}
+
+// A summary is ready just when its Pod is locked. It is not kept after the lock.
+func TestLockWhileSummaryIsWritten(t *testing.T) {
+	h := newLockHarness(t)
+	release := h.srv.HoldTTSSummaries()
+	written := make(chan error, 1)
+	go func() { written <- h.srv.CacheTTSSummary(h.pod, "b", "secret") }()
+	time.Sleep(50 * time.Millisecond) // it waits for the cache
+	h.vt.LockPod("p")
+	release()
+	if err := <-written; !errors.Is(err, model.ErrPodLocked) || h.srv.CachedTTSSummary("b") != "" {
+		t.Errorf("%v, and the summary is %q", err, h.srv.CachedTTSSummary("b"))
 	}
 }
 
@@ -409,11 +442,17 @@ func (h *lockHarness) newPodWithKey(t *testing.T) (pod model.Pod, touch func(pat
 	h.call(t, "/api/pods", map[string]any{"slug": "q", "encrypted": true, "auto_lock_seconds": 7200}, &pod)
 	count := uint32(1)
 	return pod, func(path string) map[string]any {
-		var begin model.WebAuthnBeginResponse
+		var begin struct {
+			model.WebAuthnBeginResponse
+			Challenge string `json:"challenge"` // for ssh
+		}
 		h.call(t, path, map[string]any{}, &begin)
+		if begin.Challenge == "" {
+			begin.Challenge = challenge(begin.WebAuthnBeginResponse)
+		}
 		count++
 		return map[string]any{"method": "webauthn", "challenge_id": begin.ChallengeID,
-			"credential": testBuildP256Assertion(lockRPID, challenge(begin), origin, []byte("key"), priv, count), "prf_output": prf}
+			"credential": testBuildP256Assertion(lockRPID, begin.Challenge, origin, []byte("key"), priv, count), "prf_output": prf}
 	}
 }
 
@@ -438,15 +477,29 @@ func TestReupHasTimeStoredMeanwhile(t *testing.T) {
 
 // The Pod is locked while the security key of an unlock is checked. It stays locked.
 func TestLockWhileKeyIsChecked(t *testing.T) {
+	t.Run("web UI", func(t *testing.T) {
+		testLockWhileKeyIsChecked(t, "/api/security/webauthn/authenticate/begin", "/api/pods/%s/unlock")
+	})
+	t.Run("ssh", func(t *testing.T) {
+		testLockWhileKeyIsChecked(t, "/api/ssh/pods/q/unlock/begin", "/api/ssh/pods/%s/unlock/finish")
+	})
+}
+
+func testLockWhileKeyIsChecked(t *testing.T, begin, finish string) {
 	h := newLockHarness(t)
 	pod, touch := h.newPodWithKey(t)
+	(&sshTestEnv{st: h.st}).addClient(t, "client-1", "u@example.com", "secret-1")
 	var logged bytes.Buffer
 	before := log.Writer()
 	log.SetOutput(&logged)
 	defer log.SetOutput(before)
 	unlock := func() int {
-		body, _ := json.Marshal(touch("/api/security/webauthn/authenticate/begin"))
-		return h.api(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", string(body)).Code
+		req := touch(begin)
+		if strings.HasPrefix(finish, "/api/ssh/") {
+			delete(req, "method")
+		}
+		body, _ := json.Marshal(req)
+		return h.api(http.MethodPost, fmt.Sprintf(finish, pod.ID), string(body)).Code
 	}
 	h.used = func() { h.call(t, "/api/pods/"+pod.ID+"/lock", nil, new(any)) }
 	if code := unlock(); code != http.StatusLocked || logged.Len() > 0 {
@@ -526,5 +579,70 @@ func TestFailedDeletionKeepsLockDue(t *testing.T) {
 		if err := h.srv.DeletePodAndResources(t.Context(), h.pod); err != nil || h.due() {
 			t.Errorf("%s: %v, still to be done after the deletion: %v", was, err, h.due())
 		}
+	}
+}
+
+// The time of a Pod runs out during a session, which sees it before the auto-locker does and
+// ends what runs in the Pod. An unlock just then waits for that, and is not hit by it.
+func TestSessionThatExpiresDoesNotHitUnlock(t *testing.T) {
+	const client = "Bearer client-1.secret-1"
+	for name, connect := range map[string]func(t *testing.T, url string) *bufio.Reader{
+		"terminal": func(t *testing.T, url string) *bufio.Reader {
+			_, br := wsTestDial(t, url, "/api/pods/p/terminal/ws?mode=start")
+			if m := wsReadText(t, br); m["type"] != "ready" {
+				t.Fatalf("%v", m)
+			}
+			return br
+		},
+		"ssh": func(t *testing.T, url string) *bufio.Reader {
+			_, br := sshWSDial(t, url, "/api/ssh/pods/p/connect", client)
+			return br
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newLockHarness(t)
+			on := true
+			if _, _, err := h.st.EditPod(t.Context(), "p", func(model.Pod) (model.PodChange, error) { return model.PodChange{SSHEnabled: &on}, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.st.SetPodMember(t.Context(), "p", "u@example.com", model.PodRoleOwner); err != nil {
+				t.Fatal(err)
+			}
+			(&sshTestEnv{st: h.st}).addClient(t, "client-1", "u@example.com", "secret-1")
+			ts := httptest.NewServer(h.srv)
+			defer ts.Close()
+			br := connect(t, ts.URL)
+
+			unlocked := make(chan bool, 1)
+			var once sync.Once
+			h.lockFaults.mu.Lock()
+			h.listed = func() {
+				once.Do(func() {
+					go func() { unlocked <- !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() }()
+					time.Sleep(100 * time.Millisecond)
+				})
+			}
+			h.hook = func() {
+				if _, usable := h.vt.PeekPodDEK("p"); usable {
+					t.Error("the Pod is reset although it was unlocked again")
+				}
+			}
+			h.lockFaults.mu.Unlock()
+			h.vt.UpdatePodAutoLock("p", 1)
+			for m := wsReadText(t, br); m["type"] != "locked"; m = wsReadText(t, br) {
+			}
+			select {
+			case ok := <-unlocked:
+				if !ok {
+					t.Error("not unlocked after the lock")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("nothing was ended in the Pod")
+			}
+			if h.count() != 1 || h.due() {
+				t.Errorf("%d resets, still to be done %v", h.count(), h.due())
+			}
+		})
 	}
 }

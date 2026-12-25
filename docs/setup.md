@@ -933,6 +933,14 @@ unlocked once the engine works again. Ratchet tries again every 15 seconds and l
 `the auto-lock of pod ... is not finished` with the reason, at first and then every 10
 minutes, and `... is finished now` in the end; there is nothing else to do.
 
+## Lock and unlock at the same time
+
+A lock ends every unlock whose request reached Ratchet before it: that unlock is answered
+with status `423`, and has to be repeated. What counts is when the request arrives, after the
+security key was touched. So if a browser or `ssh` still waits for the touch while somebody
+locks the Pod, a touch after that unlocks it again. Cancel the request for the key if the Pod
+is to stay locked.
+
 ## Auto-lock and suspend
 
 The auto-lock time of an encrypted Pod does not go on while the machine that Ratchet runs on

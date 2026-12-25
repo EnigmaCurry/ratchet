@@ -721,16 +721,22 @@ func (v *Vault) lockExpired(ctx context.Context) *sync.WaitGroup {
 			case <-ctx.Done():
 				return
 			}
-			if v.tryHold(podID) != nil {
-				return // an unlock has it, and finishes the lock first
-			}
-			defer v.release(podID)
-			if err := v.finishLock(podID); err != nil {
-				v.logFailure(podID, err)
-			}
+			v.FinishDue(podID)
 		})
 	}
 	return &wg
+}
+
+// FinishDue does what the auto-locker is about to do, for one who has just seen that the Pod
+// is locked: the rest of its lock, if any is left. A Pod unlocked since is not touched.
+func (v *Vault) FinishDue(podID string) {
+	if v.tryHold(podID) != nil {
+		return // an unlock or a lock has it, and finishes the lock first
+	}
+	defer v.release(podID)
+	if err := v.finishLock(podID); err != nil {
+		v.logFailure(podID, err)
+	}
 }
 
 func entryExpired(e *unlockedPodEntry, now time.Time) bool {

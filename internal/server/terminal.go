@@ -25,7 +25,6 @@ type podTerminalManager interface {
 	ServePodTerminal(ctx context.Context, pod model.Pod, start bool, view string, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (tmuxStillActive bool, exitCode int, err error)
 	StopPodTerminal(ctx context.Context, pod model.Pod) (int, error)
 	KillPodTerminalView(ctx context.Context, pod model.Pod, view string) (bool, error)
-	ResetPodVM(ctx context.Context, pod model.Pod) error
 }
 
 // The terminal status and stop requests exec into the Pod, where a stopped
@@ -517,22 +516,8 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 				lockoutFired = true
 				cancel()
 				_ = ptyStdinW.Close()
-				bg := context.Background()
-				if s.podSSH != nil {
-					s.podSSH.ClosePod(pod.ID)
-				}
-				s.ClosePodPreviewTunnels(pod.ID)
-				s.ClosePodCDPSessions(pod.ID)
-				if s.deps.Actor != nil && s.deps.Store != nil {
-					if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
-						for _, b := range bots {
-							s.deps.Actor.StopBot(b.ID)
-						}
-					}
-				}
-				_ = tm.ResetPodVM(bg, pod)
+				s.deps.Vault.FinishDue(pod.ID)
 				result = <-termDone
-				s.publishPodVMStatus(bg, pod)
 				gotResult = true
 			}
 		case <-keepalive.C:

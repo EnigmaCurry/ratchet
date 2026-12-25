@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -182,5 +186,47 @@ func TestEncryptedPodsStatusCached(t *testing.T) {
 	}
 	if err := m.EncryptedPodsStatus(ctx); !errors.Is(err, model.ErrEncryptedPodsUnavailable) {
 		t.Fatalf("status after a fresh probe = %v", err)
+	}
+}
+
+// With the engine down the reason is that, and not that a request to it is to be allowed.
+func TestEncryptedPodsUnavailableWithEngineDown(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	answer := 0
+	f.mu.Lock()
+	f.requestHook = func(string, string) int { return answer }
+	f.mu.Unlock()
+	want := func(when, reason string) {
+		t.Helper()
+		if err := m.EncryptedPodsAvailable(ctx); !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !strings.Contains(err.Error(), reason) {
+			t.Errorf("%s: %v, want %q", when, err, reason)
+		}
+	}
+	const down, selinux = "cannot reach the container engine", "allow GET /info"
+	answer = http.StatusForbidden
+	want("not allowed", selinux)
+	answer = http.StatusServiceUnavailable
+	want("a proxy without its engine", down)
+	stopped := httptest.NewServer(http.NotFoundHandler())
+	stopped.Close()
+	dc, err := NewDockerClient("tcp://" + stopped.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.docker = dc
+	want("nobody listens", down)
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	if m.docker, err = NewDockerClient("tcp://" + silent.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	limited, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := m.docker.ProbeSELinux(limited, false); !strings.Contains(selinuxVerdict(false, err).Error(), down) {
+		t.Errorf("no answer in time: %v", err)
 	}
 }
