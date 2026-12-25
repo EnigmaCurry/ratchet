@@ -740,7 +740,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 
 		now := e.now()
 		envelope := formatEnvelope(model.EventBashApprovalResponse, pod.Slug, apr.DecidedBy, "", "", false, apr.Payload.HopCount, e.maxHops(), "", "", "", now, body.String())
-		saved, serr := e.deps.Store.AppendMessage(ctx, model.Message{
+		msg := model.Message{
 			BotID:     bot.ID,
 			PodID:     pod.ID,
 			Role:      "user",
@@ -750,24 +750,26 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			HopCount:  apr.Payload.HopCount,
 			Content:   envelope,
 			CreatedAt: now,
-		})
-		if serr == nil {
-			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
-		} else if !errors.Is(serr, model.ErrBotArchived) {
-			// The output is lost, as when the Pod was locked while the command ran. It stays
-			// "running": a recovery then tells the bot that it was interrupted.
-			e.setExecuting(p.ApprovalID, false)
-			return false, ranApproved, serr
+			OutputOf:  apr.ID,
 		}
-		// Forgotten only once it is marked: a recovery takes a "running" approval that is
-		// not remembered for one that a restart cut short, and tells the bot so. If it
-		// cannot be marked it stays remembered, and only after a restart is the bot told.
-		if merr := retryStore(ctx, func(ctx context.Context) error {
-			return aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
-		}); merr != nil {
-			e.recordLog("error", "actor", pod, bot, "Failed to mark an approved command as executed", merr.Error())
-		} else {
-			e.setExecuting(p.ApprovalID, false)
+		serr := retryStore(ctx, func(ctx context.Context) error {
+			saved, err := e.deps.Store.AppendMessage(ctx, msg)
+			if err == nil {
+				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+			} else if errors.Is(err, model.ErrBashApprovalNotApproved) {
+				return nil // an earlier try was stored, and failed all the same
+			}
+			return err
+		})
+		if errors.Is(serr, model.ErrBotArchived) {
+			serr = retryStore(ctx, func(ctx context.Context) error { return aprStore.MarkBashApprovalExecuted(ctx, apr.ID) })
+		}
+		// Only now: a recovery takes a "running" approval that is not remembered for one
+		// that was cut short, and tells the bot so. That is right if the output is lost, as
+		// when the Pod was locked while the command ran.
+		e.setExecuting(p.ApprovalID, false)
+		if serr != nil {
+			return false, ranApproved, serr
 		}
 	}
 	return executedOrOther, ranApproved, nil

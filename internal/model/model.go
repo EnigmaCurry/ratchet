@@ -773,6 +773,10 @@ type Message struct {
 	// OfEvent is the ID of a mailbox event whose payload AppendMessage marks as
 	// already_appended, with the seq, together with storing the message.
 	OfEvent string `json:"-"`
+	// OutputOf is the ID of an approval, running, that AppendMessage marks as executed
+	// together with storing the message. It fails with ErrBashApprovalNotApproved, and
+	// stores nothing, if the approval is not running.
+	OutputOf string `json:"-"`
 }
 
 // TaskCompletion is a task that ends by itself, and the report to its parent.

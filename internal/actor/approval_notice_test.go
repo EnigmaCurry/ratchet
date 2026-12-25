@@ -83,7 +83,7 @@ func openCard(t *testing.T, h *realRecoveryHarness, eng *Engine) (pod model.Pod,
 		}
 		return model.ChatResponse{Content: "done"}, true
 	}
-	startEngine(t, eng)
+	h.stop = startEngine(t, eng)
 	if _, err := eng.SendUserMessage(ctx, "b", "u1", "deploy"); err != nil {
 		t.Fatal(err)
 	}

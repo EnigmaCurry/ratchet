@@ -110,7 +110,7 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	executing map[string]bool               // approval ID -> this process runs its command, or ran it and has not marked it
+	executing map[string]bool               // approval ID -> this process runs its command, or stores its output
 	// failedEvents has the queued events of which a failure is logged (see requeue).
 	failedEvents map[string]bool
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.

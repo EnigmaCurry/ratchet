@@ -16,8 +16,8 @@ import (
 
 var errBrokenStore = errors.New("disk I/O error")
 
-// markStore calls onMark before an approval is marked executed, with the number of the
-// attempt, and fails with its error. It refuses the first failClaims claims.
+// markStore calls onMark before the output of a command is stored, and its approval marked
+// executed, with the number of the attempt, and fails with its error. It refuses the first failClaims claims.
 type markStore struct {
 	*store.SQLiteStore
 	onMark     func(call int) error
@@ -25,11 +25,13 @@ type markStore struct {
 	failClaims atomic.Int32
 }
 
-func (s *markStore) MarkBashApprovalExecuted(ctx context.Context, id string) error {
-	if err := s.onMark(int(s.marks.Add(1))); err != nil {
-		return err
+func (s *markStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	if m.OutputOf != "" {
+		if err := s.onMark(int(s.marks.Add(1))); err != nil {
+			return model.Message{}, err
+		}
 	}
-	return s.SQLiteStore.MarkBashApprovalExecuted(ctx, id)
+	return s.SQLiteStore.AppendMessage(ctx, m)
 }
 
 func (s *markStore) ClaimApprovedBashApprovalForRun(ctx context.Context, id, botID string) (model.BashApproval, error) {
@@ -92,19 +94,17 @@ func waitIdle(t *testing.T, h *realRecoveryHarness, eng *Engine, botID string) {
 
 // An approved command has ended, and its Pod is unlocked again before the approval is
 // marked executed, or that fails: the command is not called interrupted and does not run
-// again. If it was never marked, the bot is told after a restart.
+// again.
 func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		failed int // the first attempts to mark that fail
 		marks  int32
-		status string
 		again  bool // an archive that fails has the event run again
 	}{
-		{"unlock while it is marked", 0, 1, model.BashApprovalStatusExecuted, false},
-		{"marked at the third attempt", 2, 3, model.BashApprovalStatusExecuted, false},
-		{"never marked", 1 << 30, 3, model.BashApprovalStatusRunning, false},
-		{"never marked, event run again", 1 << 30, 3, model.BashApprovalStatusRunning, true},
+		{"unlock while it is marked", 0, 1, false},
+		{"marked at the third attempt", 2, 3, false},
+		{"event run again", 2, 3, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -129,15 +129,14 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 			if n := len(h.sandbox.bashCalls); n != 1 || told() != 0 {
 				t.Errorf("the command ran %d times, told of an interruption %d times; want 1 and 0", n, told())
 			}
-			if got, err := h.st.GetBashApproval(ctx, id); err != nil || got.Status != c.status {
-				t.Errorf("approval %q, %v; want %s", got.Status, err, c.status)
+			if got, err := h.st.GetBashApproval(ctx, id); err != nil || got.Status != model.BashApprovalStatusExecuted {
+				t.Errorf("approval %q, %v; want executed", got.Status, err)
 			}
 			if n := st.marks.Load(); n != c.marks {
 				t.Errorf("%d attempts to mark it, want %d", n, c.marks)
 			}
-			never := c.status == model.BashApprovalStatusRunning
-			if eng.isExecuting(id) != never {
-				t.Errorf("remembered as running = %v", !never)
+			if eng.isExecuting(id) {
+				t.Error("still remembered as running")
 			}
 			log := h.log(t, "b")
 			if log[len(log)-1].Role != "assistant" {
@@ -148,20 +147,68 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 					t.Errorf("told that the command did not run: %q", m.Content)
 				}
 			}
-			if logged := hasErrorLog(h, errBrokenStore); logged != never {
-				t.Errorf("logged = %v, want %v", logged, never)
-			}
-			if !never {
-				return
-			}
-			h.llm.respond = nil
-			next := h.newEngine()
-			startEngine(t, next)
-			waitIdle(t, h, next, "b")
-			if n := len(h.sandbox.bashCalls); n != 1 || told() != 1 {
-				t.Errorf("after a restart: ran %d times, told %d times; want 1 and 1", n, told())
-			}
 		})
+	}
+}
+
+// endingStore ends the engine right before or right after the output of a command is stored.
+type endingStore struct {
+	*store.SQLiteStore
+	before bool
+	stop   func()
+}
+
+func (s *endingStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	end := func(now bool) {
+		if now && strings.Contains(m.Content, "approved by u1") {
+			go s.stop()
+			<-ctx.Done()
+		}
+	}
+	end(s.before)
+	saved, err := s.SQLiteStore.AppendMessage(ctx, m)
+	end(!s.before)
+	return saved, err
+}
+
+// Ratchet ends as the output of an approved command is stored. After the restart the bot
+// has either the output or the notice that the command was interrupted, not both.
+func TestRestartAsOutputIsStored(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		ctx := context.Background()
+		h := newRealRecoveryHarness(t)
+		eng := h.newEngine()
+		st := &endingStore{SQLiteStore: h.st, before: before}
+		eng.deps.Store = st
+		pod, id := openCard(t, h, eng)
+		ended := make(chan struct{})
+		st.stop = func() { h.stop(); close(ended) }
+		h.approved(t, id)
+		eng.wake("b")
+		<-ended
+
+		next := h.newEngine()
+		startEngine(t, next)
+		h.unlock(pod, next)
+		waitFor(t, func() bool { return h.llm.requestCount() >= 2 }, "the bot to go on")
+		waitIdle(t, h, next, "b")
+		output, told := 0, 0
+		for _, m := range h.log(t, "b") {
+			if m.Role == "user" {
+				output += strings.Count(m.Content, "approved by u1")
+				told += strings.Count(m.Content, testInterruptedCommand)
+			}
+		}
+		want := [3]int{1, 1, 0}
+		if before {
+			want = [3]int{1, 0, 1}
+		}
+		if got := [3]int{len(h.sandbox.bashCalls), output, told}; got != want {
+			t.Errorf("ended before = %v: ran, output, told of an interruption = %v; want %v", before, got, want)
+		}
+		if apr, err := h.st.GetBashApproval(ctx, id); err != nil || (apr.Status == model.BashApprovalStatusExecuted) == before {
+			t.Errorf("ended before = %v: approval %q, %v", before, apr.Status, err)
+		}
 	}
 }
 

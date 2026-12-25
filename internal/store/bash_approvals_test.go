@@ -569,3 +569,43 @@ func TestBashApprovalRecord(t *testing.T) {
 		})
 	}
 }
+
+// The output of a command is stored together with the mark that it was executed, or neither.
+func TestOutputOfApproval(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "approvals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreatePod(ctx, model.Pod{ID: "p1", OwnerUserID: "u1", Slug: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBot(ctx, model.Bot{ID: "b1", PodID: "p1", Name: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	apr, err := st.CreateBashApproval(ctx, model.BashApproval{PodID: "p1", BotID: "b1", Status: model.BashApprovalStatusRunning, Payload: model.BashApprovalPayload{Command: "make"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func(wantErr bool, status string, messages int) {
+		t.Helper()
+		_, err := st.AppendMessage(ctx, model.Message{BotID: "b1", PodID: "p1", Role: "user", Content: "output", OutputOf: apr.ID})
+		got, gerr := st.GetBashApproval(ctx, apr.ID)
+		msgs, merr := st.ListMessagesAfterSeq(ctx, "b1", 0)
+		if (err != nil) != wantErr || gerr != nil || merr != nil || got.Status != status || len(msgs) != messages {
+			t.Errorf("%v: approval %q, %v, %d messages, %v; want %s and %d", err, got.Status, gerr, len(msgs), merr, status, messages)
+		}
+	}
+	for _, broken := range []string{"INSERT ON messages", "UPDATE ON bash_approvals"} {
+		if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER broken BEFORE `+broken+` BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
+			t.Fatal(err)
+		}
+		store(true, model.BashApprovalStatusRunning, 0)
+		if _, err := st.db.ExecContext(ctx, `DROP TRIGGER broken`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store(false, model.BashApprovalStatusExecuted, 1)
+	store(true, model.BashApprovalStatusExecuted, 1) // a second try
+}
