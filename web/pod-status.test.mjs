@@ -10,7 +10,7 @@ const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.ind
 const code = [
   slice("function isPodLocked(pod)", "// Fully scrub"),
   slice("function vmPill(vm, pod)", "const SPEAKER_ON_SVG"),
-  slice("// podProcsUnknown: the", "function openPodTopModal("),
+  slice("// withoutProcesses is", "function openPodTopModal("),
   slice("// takeVMStatus makes", "function handleCheckpointCreated("),
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
@@ -127,7 +127,7 @@ function open(status, { live = true, tab = false } = {}) {
   });
   const more = [
     code,
-    slice("function processStateBadge(", "// podProcsUnknown: the"), slice("async function fetchPodTop(", "function botOptions("),
+    slice("function processStateBadge(", "// withoutProcesses is"), slice("async function fetchPodTop(", "function botOptions("),
     slice("function fmtTimePlus(", "function processStateBadge("),
     slice("async function loadPodVMPane(", "// Disk used by the Pod's"), slice("function handlePodVMStatus(", "// takeVMStatus makes"),
   ];
@@ -192,7 +192,7 @@ test("a paused live top follows whether the sandbox answers, and keeps its proce
 });
 
 test("the Container tab shows the last known state, and loads again when the sandbox answers", async () => {
-  for (const [status, says] of [[ACTIVE, /active \(last known\)[^]*tmux/], [{ state: "reaped" }, /was stopped when last known/], [undefined, /Not known: the sandbox does not answer/]]) {
+  for (const [status, says] of [[ACTIVE, /active \(last known\)[^]*Not known: the sandbox does not answer/], [{ state: "reaped" }, /was stopped when last known/], [undefined, /Not known: the sandbox does not answer/]]) {
     const p = open(status, { live: false, tab: true });
     p.top = UNKNOWN;
     await p.loadPodVMPane("p", p.$("#modal-root"));
@@ -307,4 +307,60 @@ test("a paused live top without a list says that it has none, also once the sand
     assert.match(p.els["#pod-top-gauges"].innerHTML, /User procs<\/span><span>0</, "nothing runs");
     assert.doesNotMatch(p.els["#pod-top-tbody"].innerHTML, /Not known/);
   }
+});
+
+const BUSY = { state: "active", container_id: "c1", processes_pending: true };
+
+test("while a newer list is gathered the last one stays, with its age, and can be killed from", async () => {
+  const p = open({ state: "active", processes: [{ pid: 99999, command: "with the engine's PID" }] });
+  const rows = () => p.els["#pod-top-tbody"].innerHTML;
+  const note = () => p.els["#pod-top-note"].innerHTML;
+  await p.ask(BUSY);
+  assert.match(rows(), /Gathering the processes…/);
+  assert.doesNotMatch(rows(), /99999|Not known|No processes/);
+  p.podTop.paused = true;
+  p.renderPodTopUI();
+  assert.match(rows(), /Not known: the page has no list/);
+  p.podTop.paused = false;
+  const list = { processes: ACTIVE.processes, container_id: "c1", user_procs: 1 };
+  await p.ask({ ...BUSY, ...list, processes_age_seconds: 3 });
+  assert.match(rows(), /tmux/);
+  assert.doesNotMatch(note(), /gathering/, "it is not old yet");
+  await p.ask({ ...BUSY, ...list, processes_age_seconds: 7.6 });
+  assert.match(note(), /gathering… \(list 8 s old\)/);
+  assert.match(rows(), /data-action="kill-pod-pid"/);
+  assert.doesNotMatch(rows(), /disabled>/);
+  assert.doesNotMatch(Object.values(p.els).map((el) => el.innerHTML).join("\n"), /last known|does not answer/);
+  await p.ask({ ...BUSY, user_procs: 3 }); // the server has none any more
+  assert.match(rows(), /tmux/);
+  assert.match(note(), /list 8 s old/);
+  assert.match(p.els["#pod-top-gauges"].innerHTML, /User procs<\/span><span>1</);
+  await p.ask({ ...BUSY, container_id: "c2" });
+  assert.match(rows(), /Gathering the processes…/, "of another container");
+  await p.ask({ ...ACTIVE, ...list });
+  assert.equal(note(), "");
+});
+
+test("the Container tab asks again until there is a list", async () => {
+  const p = open({ state: "active", processes: [{ pid: 99999, command: "x" }] }, { live: false, tab: true });
+  const root = p.$("#modal-root");
+  let measured = 0;
+  p.loadPodVolumeUsage = () => measured++;
+  p.pane.isConnected = true;
+  p.top = BUSY;
+  await p.loadPodVMPane("p", root);
+  assert.match(p.pane.innerHTML, /Gathering the processes…/);
+  assert.equal(p.timers.length, 1);
+  p.top = ACTIVE;
+  await p.timers[0]();
+  await new Promise((r) => setTimeout(r));
+  assert.match(p.pane.innerHTML, /tmux/);
+  assert.equal(p.timers.length, 1);
+  assert.equal(measured, 1, "the volume is not measured again");
+  p.top = BUSY;
+  await p.loadPodVMPane("p", root);
+  p.pane.isConnected = false; // closed
+  p.top = ACTIVE;
+  await p.timers[1]();
+  assert.match(p.pane.innerHTML, /Gathering/);
 });

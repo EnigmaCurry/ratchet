@@ -3605,8 +3605,8 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 
 	taskModalsJS := sliceSection("function openEditTaskModal(task)", "async function taskReopenAction(taskId)")
 	speechModalJS := sliceSection("function openSpeechHistoryModal(botId)", "function auditionSpeechFromEl(el)")
-	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root)")
-	podTopModalJS := sliceSection("function openPodTopModal(podId)", "function wirePodTopControls(podId, root)")
+	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root")
+	podTopModalJS := sliceSection("function withoutProcesses(vm)", "function wirePodTopControls(podId, root)")
 	botModalJS := sliceSection("function openBotModal(existing, podId, opts = {})", "function openGlobalSkills()")
 	unlockPodJS := sliceSection("function renderUnlockPodBody(pod)", "function resetUnlockedWorkspaceState(podId)")
 	unlockSubmitJS := sliceSection("async function submitUnlockPodRecovery(form)", "async function lockPod(podId)")
