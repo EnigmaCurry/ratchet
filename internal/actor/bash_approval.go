@@ -666,9 +666,9 @@ func formatExpiryNotice(apr model.BashApproval) string {
 // is true when at least one approved command was claimed and executed in this
 // call, so an iter==0 budget pause afterwards knows to park a continuation
 // event rather than re-parking the already-executed approval event. If a command could
-// not be started and the bot could not be told so either, or the Pod is locked, it
-// returns the error: the turn's events are to be queued again. A command that ran does not
-// run again then.
+// not be started and the bot could not be told so either, or its output could not be
+// stored, or the Pod is locked, it returns the error: the turn's events are to be queued
+// again. A command that ran does not run again then.
 func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) (proceedWithLLM, ranApproved bool, err error) {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
@@ -730,17 +730,6 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
-		// Forgotten only once it is marked: a recovery takes a "running" approval that is
-		// not remembered for one that a restart cut short, and tells the bot so. If it
-		// cannot be marked it stays remembered, and only after a restart is the bot told.
-		if merr := retryStore(ctx, func(ctx context.Context) error {
-			return aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
-		}); merr != nil {
-			e.recordLog("error", "actor", pod, bot, "Failed to mark an approved command as executed", merr.Error())
-		} else {
-			e.setExecuting(p.ApprovalID, false)
-		}
-
 		var body strings.Builder
 		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
 		if runErr != nil {
@@ -764,6 +753,21 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		})
 		if serr == nil {
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		} else if !errors.Is(serr, model.ErrBotArchived) {
+			// The output is lost, as when the Pod was locked while the command ran. It stays
+			// "running": a recovery then tells the bot that it was interrupted.
+			e.setExecuting(p.ApprovalID, false)
+			return false, ranApproved, serr
+		}
+		// Forgotten only once it is marked: a recovery takes a "running" approval that is
+		// not remembered for one that a restart cut short, and tells the bot so. If it
+		// cannot be marked it stays remembered, and only after a restart is the bot told.
+		if merr := retryStore(ctx, func(ctx context.Context) error {
+			return aprStore.MarkBashApprovalExecuted(ctx, apr.ID)
+		}); merr != nil {
+			e.recordLog("error", "actor", pod, bot, "Failed to mark an approved command as executed", merr.Error())
+		} else {
+			e.setExecuting(p.ApprovalID, false)
 		}
 	}
 	return executedOrOther, ranApproved, nil
@@ -828,6 +832,14 @@ func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStor
 	case err != nil: // told without the command
 	case apr.Status == model.BashApprovalStatusExecuted, apr.Status == model.BashApprovalStatusRunning && e.isExecuting(apr.ID):
 		return true, nil
+	case apr.Status == model.BashApprovalStatusRunning:
+		// It ran and its output is lost, or its claim was stored and failed all the same.
+		// Which one is not known here, so the bot is told what holds for both.
+		e.recoverRunningBashApprovals(ctx, pod.ID)
+		if apr, err = aprStore.GetBashApproval(ctx, apr.ID); err != nil || apr.Status == model.BashApprovalStatusRunning {
+			return false, cause
+		}
+		return false, nil
 	case cancelledByLock(apr):
 		why = "it was cancelled because the Pod was locked"
 	case apr.Status != model.BashApprovalStatusApproved:
@@ -1194,7 +1206,7 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 		var rec model.BashApprovalRecord
 		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID, func(apr model.BashApproval) *model.BashApprovalRecord {
 			if !skipWake {
-				e.addRefusal(&rec, pod, apr, "ratchet", fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
+				e.addRefusal(&rec, pod, apr, "ratchet", fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart, a lock of its Pod or a database error while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
 					apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command), now)
 			}
 			return &rec

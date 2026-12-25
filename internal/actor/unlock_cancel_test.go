@@ -3,10 +3,12 @@ package actor
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
 func (h *realRecoveryHarness) unlock(pod model.Pod, eng *Engine) {
@@ -245,5 +247,65 @@ func TestApprovedCommandAfterRestartWithoutLock(t *testing.T) {
 		waitFor(t, func() bool { return h.llm.requestCount() == 1 }, "the bot to go on")
 		waitIdle(t, h, eng, bot.ID)
 		h.outcome(t, bot.ID, apr.ID, text, ran, status)
+	}
+}
+
+// claimedStore stores a claim and fails all the same.
+type claimedStore struct {
+	*store.SQLiteStore
+	fails atomic.Bool
+}
+
+func (s *claimedStore) ClaimApprovedBashApprovalForRun(ctx context.Context, id, botID string) (model.BashApproval, error) {
+	apr, err := s.SQLiteStore.ClaimApprovedBashApprovalForRun(ctx, id, botID)
+	if s.fails.CompareAndSwap(true, false) {
+		return model.BashApproval{}, errBrokenStore
+	}
+	return apr, err
+}
+
+// The output of an approved command cannot be stored since the Pod is locked, or it is not
+// known whether the command was claimed. The bot is told once that it was interrupted.
+func TestApprovedCommandWithoutOutput(t *testing.T) {
+	for _, c := range []string{"Pod locked while it runs", "claim stored but failed"} {
+		t.Run(c, func(t *testing.T) {
+			h := newRealRecoveryHarness(t)
+			eng := h.newEngine()
+			st := &claimedStore{SQLiteStore: h.st}
+			eng.deps.Store = st
+			pod, id := openCard(t, h, eng)
+			ran := 0
+			if c == "claim stored but failed" {
+				st.fails.Store(true)
+			} else {
+				ran = 1
+				h.sandbox.onBash = func(model.BashRequest) (model.BashResult, error) {
+					h.vt.LockPod("p")
+					return model.BashResult{Output: "deployed"}, nil
+				}
+			}
+			h.approved(t, id)
+			eng.wake("b")
+			if ran == 1 {
+				waitFor(t, func() bool {
+					_, unlocked := h.vt.PeekPodDEK("p")
+					return !unlocked && !h.isRunning(eng, "b")
+				}, "the loop to end")
+			}
+			h.unlock(pod, eng)
+			waitFor(t, func() bool { return h.llm.requestCount() == 2 }, "the bot to go on")
+			waitIdle(t, h, eng, "b")
+			h.unlock(pod, eng)
+			waitIdle(t, h, eng, "b")
+			h.outcome(t, "b", id, testInterruptedCommand, ran, model.BashApprovalStatusInterrupted)
+			for _, m := range h.log(t, "b") {
+				if strings.Contains(m.Content, "did NOT run") {
+					t.Errorf("told also: %s", m.Content)
+				}
+			}
+			if eng.isExecuting(id) {
+				t.Error("still remembered as running")
+			}
+		})
 	}
 }
