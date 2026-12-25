@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 )
 
 // atomicWritePrefix returns the argv prefix (none for the host's sh, a
@@ -827,5 +829,16 @@ func TestExactWriteMethods(t *testing.T) {
 	}
 	if s := f.getFS("/workspace/a"); s != "two" {
 		t.Errorf("content %q", s)
+	}
+}
+
+// TestCheckFilePath: the gate refuses the paths that the sandbox refuses, and no others.
+func TestCheckFilePath(t *testing.T) {
+	for _, p := range []string{"", " ", "a", "~/a", "~", ".", "/", "/etc/x", "/workspace", "/workspace/", "/workspace/a", "/workspace//a/", "/workspace/a/../../etc/x", "/workspace/..", "/x/../workspace/a",
+		"/workspacex/a", " /workspace/a", "/workspace/a ", "/workspace/\n", "//workspace/a", "/proc/self/root/workspace/a", "/workspace/...", "/workspace/..a"} {
+		_, sandbox := validatePath(p, workspaceDir)
+		if gate := bashgate.CheckFilePath("write_file", p); (gate == nil) != (sandbox == nil) {
+			t.Errorf("%q: gate %v, sandbox %v", p, gate, sandbox)
+		}
 	}
 }

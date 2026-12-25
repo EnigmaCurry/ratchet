@@ -207,8 +207,10 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 
 	// A file tool instead of a command.
 	for body, want := range map[string]string{
-		`{"tool":"write_file","path":"/workspace/home/.ssh/config"%s}`:             "ask",
-		`{"tool":"edit_file","path":"/workspace/main.go","human_started":false%s}`: "allow",
+		`{"tool":"write_file","path":"/workspace/home/.ssh/config"%s}`:                       "ask",
+		`{"tool":"edit_file","path":"/workspace/main.go","human_started":false%s}`:           "allow",
+		`{"tool":"write_file","path":"~/.ssh/config"%s}`:                                     "",
+		`{"tool":"edit_file","path":"/etc/gitconfig"%s}`:                                     "",
 		`{"tool":"write_file"%s}`:                                                            "",
 		`{"tool":"write_file","path":" ","command":"ls"%s}`:                                  "",
 		`{"tool":"monitor","command":"ls"%s}`:                                                "",

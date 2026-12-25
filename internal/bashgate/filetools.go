@@ -1,6 +1,8 @@
 package bashgate
 
 import (
+	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"unicode/utf8"
@@ -8,6 +10,19 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/bashgate/cardtext"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
+
+// CheckFilePath refuses a path that the file tools cannot write to anyway: the sandbox takes
+// only whole paths in /workspace. So nobody is asked about a write that cannot happen, and
+// the "Test a Command" box says the same as the tool.
+func CheckFilePath(tool, file string) error {
+	if strings.TrimSpace(file) == "" {
+		return errors.New("path is required")
+	}
+	if clean := path.Clean(file); clean != "/workspace" && !strings.HasPrefix(clean, "/workspace/") {
+		return fmt.Errorf("%s writes only files in /workspace, given by their whole path from / on, so it refuses %s without asking anybody", tool, cardtext.Long(file))
+	}
+	return nil
+}
 
 // evaluateFileWrite judges a write of write_file or edit_file. In the modes rules and all
 // it asks for the files for which `echo x > PATH` asks in rules mode, by the same code

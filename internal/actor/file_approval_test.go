@@ -570,3 +570,28 @@ func TestFileTextCutHidden(t *testing.T) {
 		}
 	}
 }
+
+// TestFileWriteOutsideWorkspace: what the sandbox refuses is refused at once, in every
+// mode. Nobody is asked about a write that cannot happen.
+func TestFileWriteOutsideWorkspace(t *testing.T) {
+	for _, mode := range []string{"off", "rules", "all"} {
+		g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: mode}}, nil)
+		paths := []string{"~/.ssh/config", ".git/config", "/etc/gitconfig", "/workspace/../etc/gitconfig", "/workspacex/.npmrc", " /workspace/.npmrc"}
+		var calls []model.ToolCall
+		for _, p := range paths {
+			calls = append(calls, writeCall(p, "x", false), editCall(p, "x", "y"))
+		}
+		g.say(t, model.BotStateSleeping, calls...)
+		if n := len(g.pending(t)); n != 0 {
+			t.Errorf("%s: %d cards", mode, n)
+		}
+		if n := strings.Count(g.told(t), "writes only files in /workspace"); n != len(calls) {
+			t.Errorf("%s: told %d times, want %d", mode, n, len(calls))
+		}
+		for _, p := range paths {
+			if _, ok := g.file(p); ok {
+				t.Errorf("%s: %q written", mode, p)
+			}
+		}
+	}
+}

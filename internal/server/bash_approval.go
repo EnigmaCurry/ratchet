@@ -157,8 +157,8 @@ func (s *Server) handleTestPodBashApprovalPolicy(w http.ResponseWriter, r *http.
 	tool := model.BashApprovalToolBash
 	if model.IsFileWriteTool(req.Tool) {
 		tool = req.Tool
-		if strings.TrimSpace(req.Path) == "" {
-			writeError(w, http.StatusBadRequest, "path is required")
+		if err := bashgate.CheckFilePath(tool, req.Path); err != nil { // the tool refuses it too
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	} else if req.Tool != "" && req.Tool != tool {

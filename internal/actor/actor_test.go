@@ -2731,12 +2731,15 @@ func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
 
 	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
 
-	// 1. write_file (overwrite, append, relative path, and validation error).
+	// 1. write_file (overwrite, append, relative path as the sandbox refuses it, and validation error).
 	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "/workspace/docs/../notes.md", "content": "v1"}); err != nil {
 		t.Fatalf("toolWriteFile: %v", err)
 	}
-	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "rel.txt", "content": "chunk", "append": true}); err != nil {
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "/workspace/sub/rel.txt", "content": "chunk", "append": true}); err != nil {
 		t.Fatalf("toolWriteFile append: %v", err)
+	}
+	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "rel.txt", "content": "bad"}); err == nil {
+		t.Fatal("expected error for a relative write_file path")
 	}
 	if _, err := env.engine.toolWriteFile(tc, map[string]any{"path": "", "content": "bad"}); err == nil {
 		t.Fatal("expected error for empty write_file path")

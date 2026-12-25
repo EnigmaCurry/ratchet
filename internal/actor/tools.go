@@ -904,8 +904,8 @@ func (e *Engine) toolEditFile(tc *toolCtx, args map[string]any) (string, error) 
 // gatedFileWrite writes at once, or after the owner's approval when the file is one
 // that the gate protects.
 func (e *Engine) gatedFileWrite(tc *toolCtx, w model.BashApprovalPayload) (string, error) {
-	if strings.TrimSpace(w.FilePath) == "" {
-		return "", fmt.Errorf("path is required")
+	if err := bashgate.CheckFilePath(w.Tool, w.FilePath); err != nil {
+		return "", err
 	}
 	w.Command = bashgate.FileWriteCommand(w.Tool, w.FilePath)
 	w.Cwd = resolveToolCwd("", tc.bot.DefaultCwd)
