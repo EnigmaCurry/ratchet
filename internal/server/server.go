@@ -1681,10 +1681,7 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 		return
 	}
 
-	if created.Encrypted && len(initialDEK) == 32 && s.deps.Vault != nil {
-		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
-		created.Locked = false
-	}
+	created.Locked = s.isPodLocked(created) // its owner can have locked it since CreatePod
 	s.decoratePod(&created)
 	writeJSON(w, http.StatusCreated, created)
 	return created.ID

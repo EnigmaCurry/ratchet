@@ -35,6 +35,7 @@ type lockFaults struct {
 	edited func()             // called after each EditPod
 	used   func()             // called when a security key was checked
 	gone   func(podID string) // called before each DeletePod
+	made   func(podID string) // called before each CreateBot
 }
 
 func (f *lockFaults) set(step string, err error) {
@@ -99,6 +100,9 @@ func (s lockFaultStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id st
 func (s lockFaultStore) CreateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
 	if err := s.at("create bot"); err != nil {
 		return model.Bot{}, err
+	}
+	if s.made != nil {
+		s.made(b.PodID)
 	}
 	return s.SQLiteStore.CreateBot(ctx, b)
 }
@@ -463,5 +467,22 @@ func TestNewPodTakenBackLeavesNoKey(t *testing.T) {
 	}
 	if _, usable := h.vt.PeekPodDEK(taken); taken == "" || usable {
 		t.Errorf("Pod %q: the key is still there", taken)
+	}
+}
+
+// A new Pod is locked before the request that made it is done. It stays locked.
+func TestNewPodLockedAtOnce(t *testing.T) {
+	h := newLockHarness(t)
+	seedVaultConfig(t, h.st, "u@example.com")
+	h.made = func(id string) { h.call(t, "/api/pods/"+id+"/lock", nil, new(any)) }
+	var pod model.Pod
+	h.call(t, "/api/pods", map[string]any{"slug": "q", "encrypted": true}, &pod)
+	if _, usable := h.vt.PeekPodDEK(pod.ID); usable || !pod.Locked {
+		t.Errorf("usable %v, locked in the answer: %v", usable, pod.Locked)
+	}
+	h.made = nil
+	h.call(t, "/api/pods", map[string]any{"slug": "r", "encrypted": true}, &pod)
+	if _, usable := h.vt.PeekPodDEK(pod.ID); !usable || pod.Locked {
+		t.Errorf("one that nobody locks: usable %v, locked in the answer: %v", usable, pod.Locked)
 	}
 }
