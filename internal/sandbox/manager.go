@@ -4277,6 +4277,8 @@ for pf in /workspace/.ratchet/procs/*.pid; do
   printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
 done
 for p in "$P"/[0-9]*; do
+  # Nobody waits longer (serverExecTimeout), and no second one is to run beside it.
+  [ "$SECONDS" -lt 30 ] || exit 1
   pid=${p##*/}
   [ "$pid" = "$mypid" ] && continue
   stat=$(cat "$p/stat" 2>/dev/null) || continue
@@ -4301,6 +4303,9 @@ for p in "$P"/[0-9]*; do
   [ -n "$cmd" ] || cmd="[${comm//[$'\t\n\r']/ }]"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$user" "$state" "$threads" "$utime" "$stime" "$start" "$rss" "$uptime" "$cmd"
 done`
+
+// procTopScriptMark is in the command line of procTopScript, and hardly in another.
+const procTopScriptMark = "P=${RATCHET_TOP_PROC:-/proc}"
 
 // parseProcTopOutput parses procTopScript output into ProcessInfo with
 // instantaneous per-process CPU deltas against ps.procSamples. Returns the
@@ -4499,29 +4504,46 @@ func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 
 // PodTop gathers fresh container + per-process telemetry without booting a
 // reaped container.
+//
+// ps.mu is not held while the script runs: it takes seconds in a busy Pod, for which
+// neither its status nor its bots' tools are to wait.
 func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	for {
+		st, again, err := m.podTop(ctx, pod)
+		if !again {
+			return st, err
+		}
+		if err := ctx.Err(); err != nil {
+			return model.PodVMStatus{}, err
+		}
+	}
+}
+
+// podTop is one try of PodTop. again: the container was replaced or removed meanwhile.
+func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st model.PodVMStatus, again bool, err error) {
+	ctx := callCtx
 	if reaped := m.reapedStatus(pod); reaped.Locked {
-		return reaped, nil
+		return reaped, false, nil
 	}
 	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 	if err != nil {
-		return model.PodVMStatus{}, err
+		return model.PodVMStatus{}, false, err
 	}
 	if !insp.State.Running {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ctx, unlock := ps.lock(ctx)
-	defer unlock()
+	ctx, unlock := ps.lock(callCtx)
+	defer func() { unlock() }()
 	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil {
-		return model.PodVMStatus{}, err
+		return model.PodVMStatus{}, false, err
 	}
 	if insp == nil {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 	ps.seePod(pod)
 
@@ -4530,12 +4552,17 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 
 	var procs []model.ProcessInfo
 	pidToProc := map[int]string{}
-	topCtx, topCancel := context.WithTimeout(ctx, serverExecTimeout)
+	unlock()
+	topCtx, topCancel := context.WithTimeout(callCtx, serverExecTimeout)
 	stdout, _, code, err := m.execInContainer(topCtx, insp.ID, cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
 	}, nil, "bash", "-c", procTopScript), false)
 	topCancel()
+	ctx, unlock = ps.lock(callCtx)
+	if ps.containerID != insp.ID {
+		return model.PodVMStatus{}, true, nil
+	}
 	if err == nil && code == 0 {
 		procs, pidToProc = parseProcTopOutput(stdout, now, ps.lastMemLimit, ps)
 	}
@@ -4567,7 +4594,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	if runningImage == "" {
 		runningImage = m.sandboxImage(pod)
 	}
-	st := model.PodVMStatus{
+	st = model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "active",
@@ -4600,7 +4627,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	st.Error = ps.bootPendingError(st.ContainerID)
 	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
-	return st, nil
+	return st, false, nil
 }
 
 // operatorSandboxImage is the operator-configured sandbox image
@@ -6724,6 +6751,47 @@ func countUserProcs(top *ContainerTopResponse) int {
 	return len(userProcesses(top))
 }
 
+// withoutTopScript leaves out procTopScript and what it started: a Pod is not busy because
+// somebody looks at its processes.
+func withoutTopScript(top *ContainerTopResponse) [][]string {
+	pidIdx, cmdIdx, _ := topColumnIndices(top.Titles)
+	ppidIdx := slices.IndexFunc(top.Titles, func(t string) bool { return strings.EqualFold(strings.TrimSpace(t), "PPID") })
+	if pidIdx < 0 || cmdIdx < 0 {
+		return top.Processes
+	}
+	parent, ours := map[string]string{}, map[string]bool{}
+	for _, p := range top.Processes {
+		if len(p) <= max(pidIdx, cmdIdx, ppidIdx) {
+			continue
+		}
+		pid := strings.TrimSpace(p[pidIdx])
+		if strings.Contains(p[cmdIdx], procTopScriptMark) {
+			ours[pid] = true
+		}
+		if ppidIdx >= 0 {
+			parent[pid] = strings.TrimSpace(p[ppidIdx])
+		}
+	}
+	if len(ours) == 0 {
+		return top.Processes
+	}
+	return slices.DeleteFunc(slices.Clone(top.Processes), func(p []string) bool {
+		if len(p) <= pidIdx {
+			return false
+		}
+		pid := strings.TrimSpace(p[pidIdx])
+		for range len(parent) { // ends also if the table goes round in a circle
+			if ours[pid] {
+				return true
+			}
+			if pid = parent[pid]; pid == "" {
+				break
+			}
+		}
+		return false
+	})
+}
+
 func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {
 	if top == nil {
 		return nil
@@ -6737,7 +6805,7 @@ func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {
 		need = cmdIdx
 	}
 	var out []model.ProcessInfo
-	for _, p := range top.Processes {
+	for _, p := range withoutTopScript(top) {
 		if len(p) <= need {
 			continue
 		}
@@ -6772,7 +6840,7 @@ func processesFromTop(top *ContainerTopResponse) []model.ProcessInfo {
 		need = cmdIdx
 	}
 	var out []model.ProcessInfo
-	for _, p := range top.Processes {
+	for _, p := range withoutTopScript(top) {
 		if len(p) <= need {
 			continue
 		}
