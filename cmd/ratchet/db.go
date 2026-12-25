@@ -23,8 +23,10 @@ Lists the rows that stayed in the database when the Pod, bot or other thing they
 belong to was deleted: the same counts as the db-orphans line of ratchet doctor.
 Without --apply it changes nothing, and can run beside the server.
 
-  --apply   Delete these rows, after a confirmation. The server must be stopped:
-            it refuses while another program has the database open.
+  --apply   Delete these rows, after a confirmation. Stop the Ratchet server
+            yourself first, whatever its version: --apply refuses if it sees that
+            another program has the database open, but it does not always notice
+            a server of an older version.
   --yes     Do not ask for the confirmation (for scripts)
 
 See "Left-over database rows" in docs/setup.md.
@@ -114,8 +116,12 @@ func cleanOrphans(ctx context.Context, dbPath string, apply, yes bool, stdin io.
     volumes in the container engine (`+"`ratchet doctor`"+` looks for those)
   - backups. Deleted text can also stay in unused parts of the database file, which does
     not get smaller, until something overwrites it.
-If you have no copy of the database, cancel now and make one while the server is stopped:
-of %s, and of %[1]s-wal if there is one.
+
+Before you go on:
+  1. Stop the Ratchet server first. This command does not always notice a server of an
+     older version. If one still runs, cancel now.
+  2. If you have no copy of the database, cancel now and make one while the server is
+     stopped: of %s, and of %[1]s-wal if there is one.
 `, dbPath)
 	if !yes {
 		fmt.Fprint(out, "\nType \"delete\" to delete the rows: ")

@@ -116,7 +116,7 @@ func TestCleanOrphans(t *testing.T) {
 
 	contains(run(1, "delete\n", false, "--apply"), "add --yes")
 	for _, input := range []string{"", "\n", "y\n", "yes\n"} {
-		contains(run(1, input, true, "--apply"), "Matrix", "its bots leave the rooms", "If you have no copy", "DB-wal", `Type "delete"`, "canceled; nothing was changed")
+		contains(run(1, input, true, "--apply"), "Matrix", "its bots leave the rooms", "  1. Stop the Ratchet server first.", "If you have no copy", "DB-wal", `Type "delete"`, "canceled; nothing was changed")
 	}
 	run(2, "", true, "--yes")
 	run(2, "", true, "--apply", "x")

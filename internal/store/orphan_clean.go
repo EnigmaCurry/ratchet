@@ -21,9 +21,11 @@ import (
 var ErrInUse = errors.New("store: another program has the database open")
 
 // OpenExclusive opens the database at dbPath so that nobody else can have it open: it
-// fails with ErrInUse if a server or command has, also an idle one of an older version, and
+// fails with ErrInUse if a server or command has, and
 // until Close no other can open it. That is SQLite's own lock on the file, so it works only
-// between processes on one machine. It makes and migrates nothing, and fails with
+// between processes on one machine. It does not always notice a server from before Open
+// kept a connection for this (SQLiteStore.hold): that has none between a cancelled call and
+// the next one. It makes and migrates nothing, and fails with
 // ErrOtherSchema unless the schema is that of this version (CheckSchema).
 func OpenExclusive(dbPath string) (*SQLiteStore, error) {
 	if _, err := os.Stat(dbPath); err != nil {

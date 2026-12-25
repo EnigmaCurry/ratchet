@@ -763,15 +763,16 @@ and delete:
 
 ```bash
 ratchet db clean-orphans           # lists the same counts, changes nothing
-# stop the server; copy ratchet.db, and ratchet.db-wal if there is one
+# stop the server, whatever its version; copy ratchet.db, and ratchet.db-wal if there is one
 ratchet db clean-orphans --apply   # asks before it deletes
 ```
 
 - It deletes exactly the rows it lists, all or none of them: it checks the result before
   it keeps it. Rows of Pods and bots that exist stay as they are, and so do messages that
   a deleted Pod sent to one that exists. It does not need the key of an encrypted Pod.
-- `--apply` refuses while another program has the database open, such as the server, also
-  an older version of it. Run it on the machine (or in the container) where the server
+- Stop the server yourself before `--apply`, whatever its version. `--apply` refuses if it
+  sees that another program has the database open, but it does not always notice a server
+  of a version older than this command. Run it on the machine (or in the container) where the server
   runs: it cannot see that a server on another machine or in a virtual machine has the
   file open. No server can start on the database until it is done.
 - It refuses a database whose schema is not that of the version you run: start and stop
