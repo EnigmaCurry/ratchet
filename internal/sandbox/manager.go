@@ -5666,7 +5666,9 @@ func warnForeignLeft(pod model.Pod, err error) {
 // removeResourcesLocked removes pod's containers, network and, if asked, volume.
 // Resources labelled for another instance are left, with a warning (backlog #135);
 // the rest is removed. It returns an error if a container or the volume of the Pod can still
-// be there. A network alone runs and holds nothing. ctx is a removalContext. Caller must hold ps.mu.
+// be there; the volume is not touched before the containers are gone, so that a Pod which is
+// not removed keeps its files. A network alone runs and holds nothing. ctx is a
+// removalContext. Caller must hold ps.mu.
 func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) error {
 	cerr, ferr := m.dropContainerLocked(ctx, ps, pod), m.removePodFirewallLocked(ctx, ps, pod)
 	warnForeignLeft(pod, cerr)
@@ -5685,7 +5687,7 @@ func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState
 		}
 	}
 	warnForeignLeft(pod, m.removeOwnedNetwork(ctx, PodNetworkName(pod)))
-	if removeVolume {
+	if removeVolume && len(left) == 0 {
 		// Exclude volume-usage measurements (cancelling one in flight) so a
 		// helper's bind cannot re-create the volume after it is removed.
 		release := m.lockVolumeUsageForRemoval(ctx, pod)

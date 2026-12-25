@@ -49,6 +49,23 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	down.Close()
 	stuck := "stuck"
+	var volumes []string // deleted
+	withSidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "ratchet-fw-stuck") && r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"Id":"f1","Config":{"Labels":{}},"State":{"Running":true}}`))
+		case strings.Contains(r.URL.Path, "ratchet-fw-stuck") || strings.Contains(r.URL.Path, "/f1"):
+			http.Error(w, `{"message":"driver failed"}`, http.StatusInternalServerError)
+		case strings.Contains(r.URL.Path, "/volumes/") && r.Method == http.MethodDelete:
+			volumes = append(volumes, filepath.Base(r.URL.Path))
+			w.WriteHeader(http.StatusNoContent)
+		case strings.Contains(r.URL.Path, "/volumes/"):
+			_, _ = w.Write([]byte(`{"Name":"v","Labels":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer withSidecar.Close()
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if stuck != "" && strings.Contains(r.URL.Path, stuck) {
 			http.Error(w, `{"message":"driver failed"}`, http.StatusInternalServerError)
@@ -61,9 +78,10 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 		host string
 		kept []string
 	}{
-		"engine down":         {down.URL, []string{"fine", "stuck"}},
-		"unusable address":    {"http://", []string{"fine", "stuck"}},
-		"one volume is stuck": {engine.URL, []string{"stuck"}},
+		"engine down":          {down.URL, []string{"fine", "stuck"}},
+		"unusable address":     {"http://", []string{"fine", "stuck"}},
+		"one sidecar is stuck": {withSidecar.URL, []string{"stuck"}},
+		"one volume is stuck":  {engine.URL, []string{"stuck"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stuck = "stuck"
@@ -123,6 +141,9 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 				}
 			}
 			check(tc.kept, 1)
+			if tc.host == withSidecar.URL && !slices.Equal(volumes, []string{"ratchet-ws-fine"}) {
+				t.Errorf("volumes deleted: %v", volumes)
+			}
 
 			stuck = "" // the engine works again
 			t.Setenv("RATCHET_DOCKER_HOST", engine.URL)

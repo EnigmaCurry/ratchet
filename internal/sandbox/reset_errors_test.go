@@ -155,7 +155,7 @@ func TestDeleteSaysWhatIsLeft(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		refuse func(method, path, firewallID string) bool
-		fails  bool
+		fails  bool // the volume stays then
 	}{
 		"engine down": {func(string, string, string) bool { return true }, true},
 		"container": {func(method, path, _ string) bool {
@@ -177,6 +177,11 @@ func TestDeleteSaysWhatIsLeft(t *testing.T) {
 			b.start(b.a)
 			b.f.mu.Lock()
 			firewallID := b.f.containers[PodFirewallContainerName(b.a)].id
+			volume := func() bool {
+				b.f.mu.Lock()
+				defer b.f.mu.Unlock()
+				return b.f.volumes[PodVolumeName(b.a)]
+			}
 			b.f.requestHook = func(method, path string) int {
 				if tc.refuse(method, path, firewallID) {
 					return http.StatusInternalServerError
@@ -187,6 +192,9 @@ func TestDeleteSaysWhatIsLeft(t *testing.T) {
 			err := b.m.RemovePodResources(ctx, b.a, true)
 			if (err != nil) != tc.fails || err != nil && !strings.Contains(err.Error(), "could not be removed, try again later") {
 				t.Errorf("%v, want an error: %v", err, tc.fails)
+			}
+			if volume() != tc.fails {
+				t.Errorf("the volume is there: %v, want %v", volume(), tc.fails)
 			}
 			b.f.mu.Lock()
 			b.f.requestHook = nil
@@ -202,6 +210,45 @@ func TestDeleteSaysWhatIsLeft(t *testing.T) {
 					t.Errorf("%s is left", c)
 				}
 			}
+			if volume() {
+				t.Error("the volume is left")
+			}
 		})
+	}
+}
+
+// The same for the crypt helper of an encrypted Pod.
+func TestDeleteKeepsTheVolumeOfAPodWithCryptHelper(t *testing.T) {
+	ctx := context.Background()
+	m, f, pod, _ := bootEncryptedPod(t, nil)
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	set := func(hook func(method, path string) int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.requestHook = hook
+	}
+	volume := func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.volumes[PodVolumeName(pod)]
+	}
+	f.mu.Lock()
+	id := f.containers[PodCryptHelperName(pod)].id
+	f.mu.Unlock()
+	set(func(method, path string) int {
+		if method == http.MethodDelete && (path == "/containers/"+PodCryptHelperName(pod) || path == "/containers/"+id) {
+			return http.StatusInternalServerError
+		}
+		return 0
+	})
+	if err := m.RemovePodResources(ctx, pod, true); err == nil || !volume() {
+		t.Errorf("%v, the volume is there: %v", err, volume())
+	}
+	m.UndoPodRemoval(pod)
+	set(nil)
+	if err := m.RemovePodResources(ctx, pod, true); err != nil || volume() || f.has(PodCryptHelperName(pod)) {
+		t.Errorf("once the engine works: %v, the volume is there: %v", err, volume())
 	}
 }
