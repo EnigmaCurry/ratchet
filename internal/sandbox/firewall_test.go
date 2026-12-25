@@ -1652,6 +1652,24 @@ func (c *firewallCase) answerLoads(answer func(stdout io.Writer, load func())) {
 	}
 }
 
+// endingContext ends with err when done is closed, as one whose deadline passes just then.
+type endingContext struct {
+	context.Context
+	done chan struct{}
+	err  error
+}
+
+func (c *endingContext) Done() <-chan struct{} { return c.done }
+
+func (c *endingContext) Err() error {
+	select {
+	case <-c.done:
+		return c.err
+	default:
+		return nil
+	}
+}
+
 // TestFailedFirewallLoadIsGivenUp: a load that failed can be carried out later, however it
 // failed, unless the script says that nft refused it. So it changes nothing after the next one.
 func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
@@ -1663,12 +1681,11 @@ func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
 	nothing := func(io.Writer) {}
 	for _, tc := range []struct {
 		what    string
-		start   int                              // status of the start; -1: the connection ends
-		answer  func(w io.Writer)                // until the stream ends
-		wait    func(cancel func())              // the stream does not end before the client's time
-		inspect string                           // of the exec after that
-		ctx     func() (context.Context, func()) // of the change
-		refuse  func(f *fakeDocker)              // nft does
+		start   int                 // status of the start; -1: the connection ends
+		answer  func(w io.Writer)   // until the stream ends
+		ends    error               // the client's context does, with it, before the stream does
+		inspect string              // of the exec after that
+		refuse  func(f *fakeDocker) // nft does
 		says    string
 		ended   bool
 	}{
@@ -1682,29 +1699,23 @@ func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
 		{what: "cut, and a word like nft's", answer: func(w io.Writer) { frame(w, 9, "refused!\n") }, inspect: `{"ExitCode":1}`, says: "exit 1): refused!"},
 		{what: "cut, and a status of 0 with nft's word", answer: func(w io.Writer) { frame(w, byte(len(nftRefused)+1), nftRefused+"\n") }, says: "did not complete"},
 		{what: "exec inspect fails", answer: nothing, inspect: "500", says: "HTTP 500"},
-		{what: "timeout", wait: func(func()) {}, ctx: func() (context.Context, func()) {
-			return context.WithTimeout(context.Background(), 50*time.Millisecond)
-		}, says: "deadline exceeded"},
-		{what: "cancelled", wait: func(cancel func()) { cancel() }, ctx: func() (context.Context, func()) {
-			return context.WithCancel(context.Background())
-		}, says: "canceled"},
+		{what: "timeout", ends: context.DeadlineExceeded, says: "deadline exceeded"},
+		{what: "cancelled", ends: context.Canceled, says: "canceled"},
 		{what: "refused by nft", refuse: func(f *fakeDocker) { f.nftFailErr = "no memory" }, says: "exit 1): no memory", ended: true},
 		{what: "nft is missing", refuse: func(f *fakeDocker) { f.nftMissing = true }, says: "exit 127): nftables (nft) not found", ended: true},
 	} {
 		for _, used := range []bool{false, true} {
 			c := newFirewallCase(t, strict)
 			c.stored.EgressPolicy = standard
-			ctx, cancel := context.Background(), func() {}
-			if tc.ctx != nil {
-				ctx, cancel = tc.ctx()
-			}
+			ctx := &endingContext{Context: context.Background(), done: make(chan struct{}), err: tc.ends}
+			given := make(chan struct{})
 			var late []func()
-			if tc.answer != nil || tc.wait != nil {
+			if tc.answer != nil || tc.ends != nil {
 				c.answerLoads(func(w io.Writer, load func()) {
 					late = append(late, load)
-					if tc.wait != nil {
-						tc.wait(cancel)
-						<-ctx.Done()
+					if tc.ends != nil {
+						close(ctx.done)
+						<-given // or the client could see the end of the stream first
 						return
 					}
 					tc.answer(w)
@@ -1735,7 +1746,7 @@ func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
 			}
 			c.f.mu.Unlock()
 			live, reset, err := c.m.ApplyPodFirewall(ctx, c.stored)
-			cancel()
+			close(given)
 			if err == nil || live || reset || !strings.Contains(err.Error(), tc.says) || strings.Contains(err.Error(), nftRefused) && !strings.Contains(tc.what, "nft's word") {
 				t.Errorf("%s: live %v, reset %v, %v", tc.what, live, reset, err)
 			}
@@ -1761,7 +1772,7 @@ func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
 				}
 				c.use()
 			}
-			if (tc.answer != nil || tc.wait != nil) != (len(late) == 1) {
+			if (tc.answer != nil || tc.ends != nil) != (len(late) == 1) {
 				t.Errorf("%s: %d late loads", tc.what, len(late))
 			}
 		}
