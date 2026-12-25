@@ -3702,7 +3702,8 @@ const (
 // is refused rather than opened. The temporary file is
 // DIR/.NAME.ratchet-tmp-PID-NONCE (NONCE: 16 hex digits), or
 // DIR/.ratchet-tmp-PID-NONCE when NAME is over 200 bytes (so it stays within
-// NAME_MAX); one a killed write left behind is swept by a later write to the same directory. It
+// NAME_MAX); one a killed write left behind is swept by a later write to the same directory. For
+// a DIR without write access it is /tmp/ratchet-write-PID-NONCE, which any later write sweeps. It
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
 // removes what stands under the temporary name once the file was ours, also what another
@@ -3714,9 +3715,8 @@ const (
 // once in full, and it goes on if the temporary file is replaced. Otherwise the write then
 // fails; when that happens in the rename itself, only one with LINKS=exact notices.
 // If a rewrite in place breaks off midway (a full disk), the target holds only the start of
-// the new content; the error says so and the temporary file stays, with all of it, until swept
-// (in /tmp, where it is when the target's folder has no write access, nothing sweeps it). A
-// SIGKILL during that copy leaves the same, without an error text.
+// the new content; the error says so and the temporary file stays, with all of it, until swept.
+// A SIGKILL during that copy leaves the same, without an error text.
 //
 // With LINKS=exact the data lands at PATH or nowhere. The script goes down to the folder
 // one step at a time, refusing links, and from then on names files relative to it, so that
@@ -3763,14 +3763,15 @@ if [ -e "$t" ] && [ ! -f "$t" ]; then fail "$t is not a regular file"; fi
 d=$(dirname -- "$t") || fail "bad path $t"
 mkdir -p -- "$d" || fail "cannot create $d"
 # Sweep the temporary files a write killed mid-stream (SIGKILL, as when a
-# reset removes the container) left in $d: only an exact match of our
-# pattern that is a regular file of ours, untouched for an hour.
-for o in "$d"/.*.ratchet-tmp-* "$d"/.ratchet-tmp-*; do
+# reset removes the container) left in $d, or in /tmp for a folder without
+# write access: only an exact match of our patterns that is a regular file of
+# ours, untouched for an hour.
+for o in "$d"/.*.ratchet-tmp-* "$d"/.ratchet-tmp-* "${TMPDIR:-/tmp}"/ratchet-write-*; do
 	case ${o##*/} in
-	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | .ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+	.?*.ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | .ratchet-tmp-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | ratchet-write-[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
 	*) continue ;;
 	esac
-	case ${o##*/} in *.ratchet-tmp-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) continue ;; esac
+	case ${o##*/} in *.ratchet-tmp-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] | ratchet-write-*[!0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) continue ;; esac
 	if [ -f "$o" ] && [ ! -L "$o" ] && [ -O "$o" ] && [ -n "$(find "$o" -prune -mmin +60 2>/dev/null)" ]; then
 		rm -f -- "$o"
 	fi

@@ -590,6 +590,68 @@ func eachRunner(t *testing.T, name string, f func(t *testing.T, runner func(cmd 
 	}
 }
 
+// TestSweepOfTmp: a file staged in /tmp, for a folder without write access, and left there
+// is swept by any later write, on the terms of those next to the target.
+func TestSweepOfTmp(t *testing.T) {
+	if !strings.Contains(atomicWriteScript, "t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3;") {
+		t.Fatal("the script stages under another name")
+	}
+	eachRunner(t, "sweep", func(t *testing.T, runner func(cmd []string)) {
+		tmp, ws := t.TempDir(), t.TempDir()
+		const nonce = "0123456789abcdef"
+		plant := func(name string, age time.Duration) string {
+			p := filepath.Join(tmp, name)
+			if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().Add(-age)
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		target := plant("target.txt", 2*time.Hour)
+		link, dir := filepath.Join(tmp, "ratchet-write-1-"+nonce), filepath.Join(tmp, "ratchet-write-2-"+nonce)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("touch", "-h", "-t", "200001010000", link, dir).CombinedOutput(); err != nil {
+			t.Fatalf("touch -h: %v: %s", err, out)
+		}
+		keep := []string{
+			target, link, dir,
+			plant("ratchet-write-77-"+nonce, 50*time.Minute),
+			plant("ratchet-write-12x-"+nonce, 2*time.Hour),
+			plant("ratchet-write-1-2-"+nonce, 2*time.Hour),
+			plant("ratchet-write--"+nonce, 2*time.Hour),
+			plant("ratchet-write-123-abc", 2*time.Hour),
+			plant("ratchet-write-123-"+nonce+"0", 2*time.Hour),
+			plant("ratchet-write-123-0123456789ABCDEF", 2*time.Hour),
+			plant("x.ratchet-write-123-"+nonce, 2*time.Hour),
+		}
+		for _, links := range []string{pathFollow, pathExact} {
+			stale := plant("ratchet-write-123-"+nonce, 2*time.Hour)
+			ec := writeFileExec(filepath.Join(ws, "new.txt"), 1, links)
+			runner(ec.Cmd)
+			cmd := slices.Insert(slices.Clone(ec.Cmd), 2, "TMPDIR="+tmp)
+			if out, err := runAtomicWriteCmd(nil, ec, cmd, "n"); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+				t.Errorf("links %q: the stale file is still there: %v", links, err)
+			}
+		}
+		for _, k := range keep {
+			if _, err := os.Lstat(k); err != nil {
+				t.Errorf("removed %s: %v", filepath.Base(k), err)
+			}
+		}
+	})
+}
+
 // TestExactWrite: a write that was allowed for one path lands there or changes nothing,
 // whatever has become a link since, before the write starts or while its data arrives.
 func TestExactWrite(t *testing.T) {
