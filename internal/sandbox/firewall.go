@@ -283,37 +283,39 @@ func egressPolicyCacheKey(norm model.PodEgressPolicy) string {
 
 // firewallLoadHeader begins the script of the load with the given ID. The kernel carries out a
 // script as a whole or not at all, and not at all if the chain that it creates first is there.
-// So this one leaves the chains of the failed loads: if the engine carries one of those out
-// only later, because it was given up, that changes nothing.
-func firewallLoadHeader(id string, failed []string) string {
+// So this one leaves the chains of the loads that were given up: if the engine carries one of
+// those out only later, that changes nothing.
+func firewallLoadHeader(id string, givenUp []string) string {
 	var b strings.Builder
 	b.WriteString("add table inet ratchet_loads\n")
-	for _, f := range failed {
-		b.WriteString("add chain inet ratchet_loads load_" + f + "\n")
+	for _, g := range givenUp {
+		b.WriteString("add chain inet ratchet_loads load_" + g + "\n")
 	}
 	b.WriteString("create chain inet ratchet_loads load_" + id + "\n")
 	b.WriteString("delete chain inet ratchet_loads load_" + id + "\n\n")
 	return b.String()
 }
 
-func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy, header string) error {
+// loadPodFirewallRules loads the rules of policy. givenUp is true if the engine can still do
+// so after this has failed.
+func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy, header string) (givenUp bool, err error) {
 	var resolvers []netip.Addr
 	if m.RuntimeInfo(ctx).IsPodman() {
 		resolvers = m.discoverPodmanResolvers(ctx, fwContainerID)
 	}
 	script, err := BuildNftablesScriptWithResolvers(policy, resolvers)
 	if err != nil {
-		return fmt.Errorf("sandbox: build nftables script: %w", err)
+		return false, fmt.Errorf("sandbox: build nftables script: %w", err)
 	}
 	ec := rootShellExec(loadNftWrapperScript)
 	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
 	execID, err := m.docker.CreateExec(ctx, fwContainerID, ec)
 	if err != nil {
-		return fmt.Errorf("sandbox: create firewall nft exec: %w", err)
+		return false, fmt.Errorf("sandbox: create firewall nft exec: %w", err)
 	}
 	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, strings.NewReader(header+script))
 	if err != nil {
-		return fmt.Errorf("sandbox: apply firewall nft rules: %w", err)
+		return true, fmt.Errorf("sandbox: apply firewall nft rules: %w", err)
 	}
 	if code != 0 {
 		detail := strings.TrimSpace(string(stderr))
@@ -321,16 +323,26 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 			detail = strings.TrimSpace(string(stdout))
 		}
 		if detail != "" {
-			return fmt.Errorf("sandbox: nftables load failed (exit %d): %s", code, detail)
+			return false, fmt.Errorf("sandbox: nftables load failed (exit %d): %s", code, detail)
 		}
-		return fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
+		return false, fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
 	}
-	return checkRootExec(ec, stdout, "nftables load")
+	return false, checkRootExec(ec, stdout, "nftables load")
 }
 
 // hasFirewall reports whether the rules of policy are known to be loaded in the sidecar fw.
 func (ps *podState) hasFirewall(fw *ContainerInspect, policy model.PodEgressPolicy) bool {
 	return ps.fwContainerID == fw.ID && ps.fwStartedAt == fw.State.StartedAt && ps.fwPolicyJSON == egressPolicyCacheKey(policy)
+}
+
+// firewallLoadsGivenUpMax is how many loads are given up in one sidecar before it is replaced.
+// Each load has to name them all, and any that is forgotten could still be carried out, so only
+// a new sidecar, for which they mean nothing, starts afresh.
+var firewallLoadsGivenUpMax = 100
+
+// firewallSpent reports whether nothing is loaded into the sidecar fw any more.
+func (ps *podState) firewallSpent(fw *ContainerInspect) bool {
+	return ps.fwGivenUpIn == fw.ID && len(ps.fwGivenUp) >= firewallLoadsGivenUpMax
 }
 
 // loadFirewallLocked loads the rules of policy into the Pod's sidecar and remembers them as
@@ -339,12 +351,15 @@ func (ps *podState) hasFirewall(fw *ContainerInspect, policy model.PodEgressPoli
 // Caller must hold ps.mu.
 func (m *SandboxManager) loadFirewallLocked(ctx context.Context, ps *podState, fw *ContainerInspect, policy model.PodEgressPolicy) error {
 	ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = fw.ID, fw.State.StartedAt, ""
-	if ps.fwFailedIn != fw.ID {
-		ps.fwFailedIn, ps.fwFailed = fw.ID, nil
+	if ps.fwGivenUpIn != fw.ID {
+		ps.fwGivenUpIn, ps.fwGivenUp = fw.ID, nil
 	}
 	id := randomHex(8)
-	if err := m.loadPodFirewallRules(ctx, fw.ID, policy, firewallLoadHeader(id, ps.fwFailed)); err != nil {
-		ps.fwFailed = append(ps.fwFailed, id)
+	givenUp, err := m.loadPodFirewallRules(ctx, fw.ID, policy, firewallLoadHeader(id, ps.fwGivenUp))
+	if givenUp {
+		ps.fwGivenUp = append(ps.fwGivenUp, id)
+	}
+	if err != nil {
 		return err
 	}
 	ps.fwPolicyJSON = egressPolicyCacheKey(policy)
@@ -749,7 +764,7 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 	// A sidecar not built from the operator's image (one made before the
 	// sidecar stopped using the Pod's image) is never exec'd into as root:
 	// the reset recreates it from the operator's image.
-	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID || !sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) {
+	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID || !sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) || ps.firewallSpent(fwInsp) {
 		return false, true, nil
 	}
 

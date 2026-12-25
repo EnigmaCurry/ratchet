@@ -1625,12 +1625,79 @@ func TestLateFirewallLoadChangesNothing(t *testing.T) {
 	}
 }
 
+// TestSpentSidecarIsReplaced: after too many loads that were given up nothing more is loaded into
+// the sidecar, whose Pod has no container until there is a new one. So the scripts stay short,
+// and the late loads mean nothing. Loads that the engine refused do not count.
+func TestSpentSidecarIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	defer func(n int) { firewallLoadsGivenUpMax = n }(firewallLoadsGivenUpMax)
+	firewallLoadsGivenUpMax = 5
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	for _, how := range []string{"taken back", "changed", "used"} {
+		for _, givenUp := range []int{4, 5} {
+			c := newFirewallCase(t, strict)
+			id, _, _ := c.has(strict)
+			c.stored.EgressPolicy = standard
+			c.f.mu.Lock()
+			c.f.nftFailErr = "no memory"
+			c.f.mu.Unlock()
+			for range 20 {
+				if _, reset, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil || reset {
+					t.Fatal(reset, err)
+				}
+			}
+			c.f.mu.Lock()
+			c.f.nftFailErr = ""
+			c.f.mu.Unlock()
+			var late []func()
+			for range givenUp {
+				late = append(late, c.abandonedLoad())
+			}
+			c.stored.EgressPolicy = strict
+			reset, err, spent := false, error(nil), givenUp == 5
+			switch how {
+			case "taken back":
+				reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, standard)
+			case "changed":
+				_, reset, err = c.m.ApplyPodFirewall(ctx, c.stored)
+			case "used":
+				c.use()
+			}
+			if err != nil || reset != (spent && how != "used") {
+				t.Errorf("%s after %d: reset %v, %v", how, givenUp, reset, err)
+			}
+			if reset {
+				if err := c.m.ResetPodVM(ctx, c.stored); err != nil {
+					t.Fatal(err)
+				}
+				if id, _, _ := c.has(strict); id != "" {
+					t.Errorf("%s: container %q runs on", how, id)
+				}
+				c.use()
+			}
+			for _, load := range late {
+				load()
+			}
+			now, has, _ := c.has(strict)
+			if !has || now == id == spent {
+				t.Errorf("%s after %d: container %q is %q now, and has the policy: %v", how, givenUp, id, now, has)
+			}
+			if n := len(c.m.getPodState(podKey(c.stored)).fwGivenUp); n != givenUp%5 {
+				t.Errorf("%s after %d: %d are named", how, givenUp, n)
+			}
+		}
+	}
+}
+
 // TestFirewallHoldsAtRandom: changes of the policy that work, fail, are answered wrongly or
 // abandoned and carried out later, or are taken back, between uses, restarts of the sidecar
 // and looks that fail. Whenever a use, a change or a restored policy ends well, the container
 // has the stored policy, also when what was abandoned is carried out then.
 func TestFirewallHoldsAtRandom(t *testing.T) {
 	ctx := context.Background()
+	defer func(n int) { firewallLoadsGivenUpMax = n }(firewallLoadsGivenUpMax)
+	firewallLoadsGivenUpMax = 4
 	policies := []*model.PodEgressPolicy{
 		{Mode: model.EgressModeStandard},
 		{Mode: model.EgressModeStrict},

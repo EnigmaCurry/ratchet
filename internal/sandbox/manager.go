@@ -320,10 +320,9 @@ type podState struct {
 	fwContainerID string
 	fwStartedAt   string
 	fwPolicyJSON  string
-	// fwFailed are the loads into the sidecar fwFailedIn that failed: it can still carry out
-	// one that was given up.
-	fwFailed   []string
-	fwFailedIn string
+	// fwGivenUp are the loads into the sidecar fwGivenUpIn that it can still carry out.
+	fwGivenUp   []string
+	fwGivenUpIn string
 	// firewall is the Pod's firewall policy as it was read from the store last, nil before
 	// that (withStoredFirewallLocked).
 	firewall    **model.PodEgressPolicy
@@ -828,6 +827,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					return "", false, nil
 				}
 				if !ps.hasFirewall(fwInsp, policy) {
+					if ps.firewallSpent(fwInsp) {
+						return "", false, nil // both are replaced
+					}
 					if lerr := m.loadFirewallLocked(ctx, ps, fwInsp, policy); lerr != nil {
 						_ = m.dropContainerLocked(ctx, ps, pod, insp.ID)
 						m.removePodFirewallLocked(ctx, ps, pod)
