@@ -586,27 +586,16 @@ func (e *Engine) toolViewImage(tc *toolCtx, args map[string]any) (string, error)
 }
 
 // resolveAccountImageGen resolves the account-level image-generation settings
-// used by webhook/schedule/bot turns in any Pod, overlaying config env
-// fallbacks. enabled is true when a key or a custom endpoint is configured.
+// used by webhook/schedule/bot turns in any Pod, completed with the server's by
+// imagegen.Account.
 func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (baseURL, apiKey, imgModel string, enabled bool) {
+	var settings *model.UserSettings
 	if e.deps.Store != nil {
 		if us, err := e.deps.Store.ResolveImageGenSettings(ctx, pod.CreatedBy); err == nil && us != nil {
-			baseURL = us.ImageBaseURL
-			apiKey = us.ImageAPIKey
-			imgModel = us.ImageModel
+			settings = us
 		}
 	}
-	if baseURL == "" {
-		baseURL = e.deps.Cfg.ImageBaseURL
-	}
-	if apiKey == "" {
-		apiKey = e.deps.Cfg.ImageAPIKey
-	}
-	if imgModel == "" {
-		imgModel = e.deps.Cfg.ImageModel
-	}
-	enabled = apiKey != "" || baseURL != ""
-	return baseURL, apiKey, imgModel, enabled
+	return imagegen.Account(settings, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
 }
 
 // goldeneyeAlignOptions builds the Goldeneye texture-alignment options, wiring

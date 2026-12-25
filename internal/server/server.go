@@ -558,24 +558,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // settings, overlaying config env fallbacks. enabled is true when a key or a
 // custom endpoint is configured.
 func (s *Server) resolveUserImageSettings(ctx context.Context, user string) (baseURL, apiKey, modelName string, enabled bool) {
+	var settings *model.UserSettings
 	if s.deps.Store != nil && user != "" {
 		if us, err := s.deps.Store.ResolveImageGenSettings(ctx, user); err == nil && us != nil {
-			baseURL = us.ImageBaseURL
-			apiKey = us.ImageAPIKey
-			modelName = us.ImageModel
+			settings = us
 		}
 	}
-	if baseURL == "" {
-		baseURL = s.deps.Cfg.ImageBaseURL
-	}
-	if apiKey == "" {
-		apiKey = s.deps.Cfg.ImageAPIKey
-	}
-	if modelName == "" {
-		modelName = s.deps.Cfg.ImageModel
-	}
-	enabled = apiKey != "" || baseURL != ""
-	return baseURL, apiKey, modelName, enabled
+	return s.imageAccount(settings)
+}
+
+// imageAccount completes the image settings of an account with the server's.
+func (s *Server) imageAccount(us *model.UserSettings) (baseURL, apiKey, modelName string, enabled bool) {
+	return imagegen.Account(us, s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel)
 }
 
 // maskAPIKey returns a never-raw hint for a stored API key.
@@ -616,6 +610,9 @@ func (s *Server) accountImageSettingsResponse(user string, us *model.UserSetting
 	}
 	if resp.ImageModel == "" {
 		resp.ImageModel = s.deps.Cfg.ImageModel
+	}
+	if !resp.HasAPIKey && !imagegen.SameServer(resp.ImageBaseURL, s.deps.Cfg.ImageBaseURL) {
+		resp.KeyNotice = imagegen.NoKey
 	}
 	_, _, _, enabled := s.resolveUserImageSettings(context.Background(), user)
 	resp.Enabled = enabled
@@ -678,14 +675,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		change.ImageAPIKey = &settings.ImageAPIKey
 	}
 	if settings.ImageModel == "" {
-		effectiveBase := settings.ImageBaseURL
-		if effectiveBase == "" {
-			effectiveBase = s.deps.Cfg.ImageBaseURL
-		}
-		effectiveKey := settings.ImageAPIKey
-		if effectiveKey == "" {
-			effectiveKey = s.deps.Cfg.ImageAPIKey
-		}
+		effectiveBase, effectiveKey, _, _ := s.imageAccount(&settings)
 		if effectiveKey != "" || (effectiveBase != "" && !strings.Contains(strings.ToLower(effectiveBase), "api.openai.com")) {
 			if _, rec, lerr := s.listImageModels(r.Context(), effectiveBase, effectiveKey); lerr == nil && rec != "" {
 				settings.ImageModel = rec
@@ -751,12 +741,7 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 			}
 		}
 	}
-	if baseURL == "" {
-		baseURL = s.deps.Cfg.ImageBaseURL
-	}
-	if apiKey == "" {
-		apiKey = s.deps.Cfg.ImageAPIKey
-	}
+	baseURL, apiKey, _, _ = s.imageAccount(&model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
 	models, rec, err := s.listImageModels(r.Context(), baseURL, apiKey)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
