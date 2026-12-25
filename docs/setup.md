@@ -902,6 +902,13 @@ The same holds for a Pod that was locked when its time was over while the contai
 unlocked once the engine works again. Ratchet tries again every 15 seconds and logs
 `the auto-lock of pod ... is not finished` with the reason; there is nothing else to do.
 
+## After a Vault reset
+
+`just vault-reset` deletes the encrypted Pods and then restarts Ratchet. If you run
+`ratchet vault-reset` yourself, restart a running server afterwards: it is not told of the
+reset, so the key of a deleted Pod that was unlocked stays in its memory until the Pod's
+auto-lock time is over or the server is restarted.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

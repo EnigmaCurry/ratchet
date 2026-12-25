@@ -651,6 +651,8 @@ func runVaultReset(args []string) int {
 	}
 
 	if len(encPods) > 0 {
+		// Also if not all of it succeeds.
+		defer fmt.Println("If a Ratchet server is running, restart it now: until then it can still have the keys of the deleted Pods in memory (`just vault-reset` restarts it by itself).")
 		sb, serr := sandbox.NewManager(cfg)
 		if serr != nil {
 			fmt.Fprintf(os.Stderr, "ratchet vault-reset: warning: could not connect to Docker (%v); deleting DB records only\n", serr)
