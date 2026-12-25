@@ -267,6 +267,9 @@ func (h *lockHarness) api(method, path, body string) *httptest.ResponseRecorder 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if strings.HasPrefix(path, "/api/ssh/") {
+		req.Header.Set("Authorization", "Bearer client-1.secret-1")
+	}
 	h.srv.ServeHTTP(rec, req)
 	return rec
 }
@@ -439,11 +442,17 @@ func (h *lockHarness) newPodWithKey(t *testing.T) (pod model.Pod, touch func(pat
 	h.call(t, "/api/pods", map[string]any{"slug": "q", "encrypted": true, "auto_lock_seconds": 7200}, &pod)
 	count := uint32(1)
 	return pod, func(path string) map[string]any {
-		var begin model.WebAuthnBeginResponse
+		var begin struct {
+			model.WebAuthnBeginResponse
+			Challenge string `json:"challenge"` // for ssh
+		}
 		h.call(t, path, map[string]any{}, &begin)
+		if begin.Challenge == "" {
+			begin.Challenge = challenge(begin.WebAuthnBeginResponse)
+		}
 		count++
 		return map[string]any{"method": "webauthn", "challenge_id": begin.ChallengeID,
-			"credential": testBuildP256Assertion(lockRPID, challenge(begin), origin, []byte("key"), priv, count), "prf_output": prf}
+			"credential": testBuildP256Assertion(lockRPID, begin.Challenge, origin, []byte("key"), priv, count), "prf_output": prf}
 	}
 }
 
@@ -468,15 +477,29 @@ func TestReupHasTimeStoredMeanwhile(t *testing.T) {
 
 // The Pod is locked while the security key of an unlock is checked. It stays locked.
 func TestLockWhileKeyIsChecked(t *testing.T) {
+	t.Run("web UI", func(t *testing.T) {
+		testLockWhileKeyIsChecked(t, "/api/security/webauthn/authenticate/begin", "/api/pods/%s/unlock")
+	})
+	t.Run("ssh", func(t *testing.T) {
+		testLockWhileKeyIsChecked(t, "/api/ssh/pods/q/unlock/begin", "/api/ssh/pods/%s/unlock/finish")
+	})
+}
+
+func testLockWhileKeyIsChecked(t *testing.T, begin, finish string) {
 	h := newLockHarness(t)
 	pod, touch := h.newPodWithKey(t)
+	(&sshTestEnv{st: h.st}).addClient(t, "client-1", "u@example.com", "secret-1")
 	var logged bytes.Buffer
 	before := log.Writer()
 	log.SetOutput(&logged)
 	defer log.SetOutput(before)
 	unlock := func() int {
-		body, _ := json.Marshal(touch("/api/security/webauthn/authenticate/begin"))
-		return h.api(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", string(body)).Code
+		req := touch(begin)
+		if strings.HasPrefix(finish, "/api/ssh/") {
+			delete(req, "method")
+		}
+		body, _ := json.Marshal(req)
+		return h.api(http.MethodPost, fmt.Sprintf(finish, pod.ID), string(body)).Code
 	}
 	h.used = func() { h.call(t, "/api/pods/"+pod.ID+"/lock", nil, new(any)) }
 	if code := unlock(); code != http.StatusLocked || logged.Len() > 0 {
