@@ -581,12 +581,13 @@ func extractUpstreamError(raw []byte, status, apiKey string) string {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
+	text := string(raw)
 	if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Error.Message) != "" {
-		return "imagegen: upstream " + status + ": " + secrets.ScrubSecrets(parsed.Error.Message, apiKey)
+		text = parsed.Error.Message
 	}
-	snippet := strings.TrimSpace(secrets.ScrubSecrets(string(raw), apiKey))
+	snippet := strings.TrimSpace(secrets.ScrubSecrets(text, apiKey))
 	if len(snippet) > 4096 {
-		snippet = snippet[:4096]
+		snippet = strings.ToValidUTF8(snippet[:4096], "")
 	}
 	if snippet == "" {
 		return "imagegen: upstream " + status
