@@ -1272,6 +1272,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
 		for _, mev := range drained {
 			p := parseInboxPayload(mev.Payload)
+			if mev.EventType == model.EventBashApprovalResponse && p.ApprovalDecision == model.BashApprovalStatusApproved {
+				// Commands run at the start of a turn, and this one was missed there.
+				_ = retryStore(ctx, func(ctx context.Context) error {
+					return e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxPending)
+				})
+				continue
+			}
 			if !p.AlreadyAppended {
 				if err := e.materializeEvent(ctx, pod, bot, &mev); err != nil {
 					e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", err, mev.ID)

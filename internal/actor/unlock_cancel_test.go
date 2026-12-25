@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -308,4 +309,50 @@ func TestApprovedCommandWithoutOutput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (s *faultStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	if err := s.err("drain"); err != nil {
+		return nil, err
+	}
+	return s.SQLiteStore.DrainPendingMailbox(ctx, botID)
+}
+
+// The queue cannot be read at the start of a turn. An approved command in it is not taken
+// for a message between tool calls, but runs in the next turn.
+func TestApprovedCommandMissedAtTurnStart(t *testing.T) {
+	ctx := context.Background()
+	h := newRealRecoveryHarness(t)
+	eng := h.newEngine()
+	st := &faultStore{SQLiteStore: h.st}
+	eng.deps.Store = st
+	_, id := openCard(t, h, eng)
+	payload, _ := json.Marshal(inboxPayload{Content: "ONE", Sender: "u1"})
+	if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: "b", PodID: "p", EventType: model.EventUserMessage, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	h.approved(t, id)
+	h.llm.mu.Lock()
+	h.llm.respond = func(model.ChatRequest) (model.ChatResponse, bool) {
+		if h.llm.requestCount() == 2 {
+			return model.ChatResponse{ToolCalls: []model.ToolCall{toolCall("list_schedules", "{}")}}, true
+		}
+		return model.ChatResponse{Content: "done"}, true
+	}
+	h.llm.mu.Unlock()
+	var failed atomic.Bool
+	f := func(what string) error {
+		if what == "drain" && failed.CompareAndSwap(false, true) {
+			return errBrokenStore
+		}
+		return nil
+	}
+	st.fail.Store(&f)
+	eng.wake("b")
+	waitFor(t, func() bool {
+		apr, err := h.st.GetBashApproval(ctx, id)
+		return err == nil && apr.Status == model.BashApprovalStatusExecuted
+	}, "the command to run")
+	waitIdle(t, h, eng, "b")
+	h.outcome(t, "b", id, "approved by u1", 1, model.BashApprovalStatusExecuted)
 }
