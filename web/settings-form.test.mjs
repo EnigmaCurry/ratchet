@@ -7,7 +7,7 @@ import vm from "node:vm";
 import * as settingsForm from "./settings-form.js";
 import { syncBashWritesNote } from "./bash-approval.js";
 
-const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig } = settingsForm;
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug } = settingsForm;
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
@@ -104,6 +104,35 @@ test("the options of an avatar that were not set here stay as they are stored", 
   assert.deepEqual(mergeConfig({ stored, known, shown: { ...known, headShape: "crt" }, now: { ratchetTheme: "red", headShape: "crt" }, chosen: true }), { ratchetTheme: "red", shader: "s" });
 });
 
+// names is a slug and a display name, and types a slug by its keys.
+function names(slug, display) {
+  const form = formOf(text("name", slug), text("display_name", display));
+  noteShown(form);
+  const [s, d] = form.els;
+  wireNameToSlug(s, d, (t) => t.toLowerCase());
+  return { s, d, type(value) { s.value = value; s.on.input(); } };
+}
+
+test("a display name goes along with the slug only while it is the same", () => {
+  const same = names("tester", "Tester");
+  same.type("tester-");
+  same.type("tester-c");
+  assert.equal(same.d.value, "tester-c");
+  const other = names("tester", "My tester");
+  other.type("tester-c");
+  assert.equal(other.d.value, "My tester");
+  const typed = names("tester", "tester");
+  typed.d.value = "tester";
+  typed.d.on.input();
+  typed.type("tester-c");
+  assert.equal(typed.d.value, "tester", "what the user typed stays");
+  // It has followed another window since the dialog was opened.
+  const followed = names("tester", "tester");
+  followed.d.value = followed.d._shown = "By tab 1";
+  followed.type("tester-c");
+  assert.equal(followed.d.value, "By tab 1");
+});
+
 // tab is a browser tab with the dialog of bot b1 open. It shows what the tab knew of it.
 function tab(known) {
   const kv = (t) => Object.fromEntries(t.split("\n").filter(Boolean).map((l) => l.split("=")));
@@ -126,6 +155,8 @@ ${fn("showDialogName")}
 Object.assign(globalThis, { wire: wireBotAutosave, save: () => runBotAutosave(botAutosave), follow: followOpenBotDialog, settle: settleBotForm });`, p);
   p.form = render(known);
   p.wire(p.form, known);
+  wireNameToSlug(p.form.get("name"), p.form.get("display_name"), String);
+  p.slug = (value) => { p.form.get("name").value = value; p.form.get("name").on.input(); };
   return p;
 }
 const EMPTY = { id: "b1", pod_id: "p1", name: "b", description: "", system_prompt: "", env: {} };
@@ -192,6 +223,39 @@ test("what the dialog loads into a field is not sent, what the user changed mean
   p.settle(p.form, () => { p.form.get("system_prompt").value = "filled in"; });
   await p.save();
   assert.deepEqual(p.sent, [{ description: "mine" }]);
+});
+
+test("a new slug leaves a display name that another tab set, with events and without", async () => {
+  const known = { ...EMPTY, name: "tester", display_name: "tester" };
+  const live = tab({ ...known });
+  takeRecord(live.bot, { ...known, created_at: "x", display_name: "By tab 1" }, BOT_FIELDS);
+  live.follow();
+  assert.equal(live.form.title.textContent, "Bot · By tab 1");
+  live.slug("tester-c");
+  await live.save();
+  assert.deepEqual(live.sent, [{ name: "tester-c" }]);
+  // The event comes while the slug is typed.
+  const typing = tab({ ...known });
+  typing.slug("tester-c");
+  takeRecord(typing.bot, { ...known, created_at: "x", display_name: "By tab 1" }, BOT_FIELDS);
+  typing.follow();
+  assert.equal(typing.form.get("display_name").value, "By tab 1");
+  await typing.save();
+  assert.deepEqual(typing.sent, [{ name: "tester-c" }]);
+  // No event came.
+  const cut = tab({ ...known });
+  cut.server = { display_name: "By tab 1" };
+  cut.slug("tester-c");
+  await cut.save();
+  assert.deepEqual(cut.sent, [{ name: "tester-c" }]);
+  assert.equal(cut.form.get("display_name").value, "By tab 1");
+  // Nobody set another: it goes along.
+  const alone = tab({ ...known });
+  alone.slug("tester-c");
+  await alone.save();
+  assert.deepEqual(alone.sent, [{ display_name: "tester-c", name: "tester-c" }]);
+  await alone.save();
+  assert.equal(alone.sent.length, 1);
 });
 
 test("a skill or an avatar option saved without events changes only itself", async () => {

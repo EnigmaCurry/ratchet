@@ -128,6 +128,28 @@ export function mergeConfig({ stored, known, shown, now, chosen }) {
   return out;
 }
 
+// A display name that was the same as the slug goes along while the slug is typed. That is
+// decided at each key, by the names that the dialog shows by then. dropFollowedName takes it
+// back, for a display name that someone else has set meanwhile.
+export function wireNameToSlug(slug, display, slugify) {
+  let own = false;
+  display.addEventListener("input", () => {
+    own = true;
+    display._followed = undefined;
+  });
+  slug.addEventListener("input", () => {
+    const name = display.value;
+    const was = slug._shown;
+    if (own || !(isFollowedName(display) || (!isTouched(display) && (name === was || slugify(name) === was)))) return;
+    display.value = display._followed = slug.value;
+  });
+}
+export const isFollowedName = (display) => Boolean(display) && display._followed !== undefined && display.value === display._followed;
+export function dropFollowedName(display) {
+  display.value = display._shown;
+  display._followed = undefined;
+}
+
 // isChanged says whether the user changed a control of a form as it was made or last
 // followed the record.
 export function isChanged(el) {

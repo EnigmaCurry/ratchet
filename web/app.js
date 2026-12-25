@@ -34,7 +34,7 @@ import {
 } from "/bash-approval.js";
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
-  leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig,
+  leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, isFollowedName, dropFollowedName,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -23367,16 +23367,7 @@ function openBotModal(existing, podId, opts = {}) {
           });
         }
       } else if (nameInp && displayInp) {
-        const displayTrackedSlug = (b.display_name || "") === (b.name || "") || slugifyPodInput(b.display_name || "") === (b.name || "");
-        let displayTouched = false;
-        displayInp.addEventListener("input", () => {
-          displayTouched = true;
-        });
-        nameInp.addEventListener("input", () => {
-          if (!displayTouched && displayTrackedSlug) {
-            displayInp.value = nameInp.value;
-          }
-        });
+        wireNameToSlug(nameInp, displayInp, slugifyPodInput);
       }
       // Live-preview the chosen shader head (Goldeneye + Ratchet customization
       // options) on the top-left TV set as soon as the user adjusts any picker.
@@ -27854,6 +27845,8 @@ function followOpenBotDialog() {
   showDialogName(st.form, "Bot", bot.display_name || bot.name);
   const seen = st.form._botRecord;
   if (!st.waits && settingsJSON(bot, BOT_FIELDS) === settingsJSON(seen, BOT_FIELDS)) return;
+  const display = st.form.querySelector("#bot-display-name-input");
+  if (isFollowedName(display) && ![seen.display_name, display._shown].includes(bot.display_name)) dropFollowedName(display);
   settleBotForm(st.form, () => {
     const fresh = document.createElement("template");
     fresh.innerHTML = openBotModal(bot, bot.pod_id, { htmlOnly: true });
@@ -27899,9 +27892,12 @@ function resetBotModelFields(st) {
 }
 
 // onLatestBot makes a save fit what the server has by now. The disabled skills and the avatar's
-// options are each stored as a whole: only what was changed in the dialog changes in them.
+// options are each stored as a whole: only what was changed in the dialog changes in them. A
+// display name that only went along with the slug is left out if someone else set another.
 async function onLatestBot(st, body) {
-  if (!("disabled_skills" in body || "avatar_config" in body)) return;
+  const display = st.form.querySelector("#bot-display-name-input");
+  const followed = "display_name" in body && isFollowedName(display);
+  if (!("disabled_skills" in body || "avatar_config" in body || followed)) return;
   const chosen = touched(st.form).some((el) => el.dataset.ratColor || /^(ge_|rat_|phosphor_)/.test(el.name) || el.id === "bot-rat-chest-svg");
   const known = st.form._botRecord;
   const latest = await api(`/api/bots/${encodeURIComponent(st.botId)}`);
@@ -27909,6 +27905,10 @@ async function onLatestBot(st, body) {
   if ("avatar_config" in body && (latest.avatar_config || "") !== (known.avatar_config || "")) {
     const [stored, was, shown, now] = [latest.avatar_config, known.avatar_config, st.saved.avatar_config, body.avatar_config].map(parseAvatarConfigObject);
     body.avatar_config = JSON.stringify(mergeConfig({ stored, known: was, shown, now, chosen }));
+  }
+  if (followed && latest.display_name !== known.display_name) {
+    delete body.display_name;
+    if (isFollowedName(display)) dropFollowedName(display);
   }
 }
 
@@ -27961,7 +27961,7 @@ async function runBotAutosave(st) {
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
     settleBotForm(st.form, () => {
-      for (const [el, value] of sent) el._shown = value;
+      for (const [el, value] of sent) if (!(el.name === "display_name" && !("display_name" in body))) el._shown = value;
       const known = st.form._botRecord;
       if (updated && typeof updated === "object") {
         if (bot) takeRecord(bot, updated, BOT_FIELDS);
