@@ -710,6 +710,35 @@ func TestExactWrite(t *testing.T) {
 			}
 		}
 	}
+	// An image without a usable stat is not taken for a file that somebody replaced.
+	for name, stat := range map[string]string{"missing": "", "without -c": "#!/bin/sh\necho 'stat: unrecognized option: c' >&2\nexit 1\n", "silent": "#!/bin/sh\n"} {
+		t.Run("stat "+name, func(t *testing.T) {
+			bin := t.TempDir()
+			for _, tool := range []string{"cat", "chmod", "dirname", "find", "mkdir", "mv", "readlink", "rm", "wc"} {
+				p, err := exec.LookPath(tool)
+				do(t, err, os.Symlink(p, filepath.Join(bin, tool)))
+			}
+			if stat != "" {
+				do(t, os.WriteFile(filepath.Join(bin, "stat"), []byte(stat), 0o755))
+			}
+			w := plant(t)
+			before := listing(t, w.root)
+			for _, p := range []string{w.config, w.git + "/new"} {
+				for _, links := range []string{pathExact, pathFollow} {
+					ec := writeFileExec(p, 3, links)
+					cmd := slices.Clone(ec.Cmd)
+					cmd[2] = "PATH=" + bin
+					out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+					if err == nil || !strings.Contains(out, "cannot check the temporary file for "+p) || strings.Contains(out, "replaced") {
+						t.Errorf("%s, links %q: err %v, output %q", p, links, err, out)
+					}
+				}
+			}
+			if after := listing(t, w.root); after != before {
+				t.Errorf("changed\n%s\nto\n%s", before, after)
+			}
+		})
+	}
 	t.Run("no link", func(t *testing.T) {
 		w := plant(t)
 		out, err := run(w.config, "NEW", pathExact)

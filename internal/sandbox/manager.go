@@ -3773,14 +3773,14 @@ else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
 # The staged file is created here and kept open as 3. All that is done to it goes through
 # that, never through its name, which a process of the bot could make a link meanwhile.
 # (fail exits with 9: any other status is a file that could not be created, so not ours.)
-staged() { # is it still the file with the name $1, and no link?
-	i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] && [ "$(stat -c %d:%i -- "$1")" = "$i" ]
-}
+staged() { [ "$(stat -c %d:%i -- "$1")" = "$i" ]; } # is it still the file with the name $1, and no link?
 (
 fail() { rm -f -- "$t1"; printf '%s\n' "$*" >&2; exit 9; }
 set -C
 {
 	set +C
+	i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] ||
+		fail "cannot check the temporary file for $1, so nothing was written: the image needs a stat that knows -c and -L, and /proc"
 	cat >&3 || fail "cannot stage $t"
 	got=$(($(wc -c < /proc/self/fd/3))) || fail "cannot size $t1"
 	[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
