@@ -623,8 +623,8 @@ func (f *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bo
 	return nil, nil
 }
 func (f *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) { return nil, nil }
-func (f *fakeStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
-	return bot, nil
+func (f *fakeStore) EditBot(context.Context, string, func(model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
+	return before, after, errors.New("not used here")
 }
 func (f *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error { return nil }
 func (f *fakeStore) DeleteBot(ctx context.Context, id string) error                { return nil }

@@ -688,7 +688,7 @@ stateDiagram-v2
   (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
   untouched. A task of an archived parent is hidden from the sidebar, and
   reopening one whose parent is archived returns `409`.
-- **Archiving drops the queue:** the transaction in `UpdateBot` that archives a bot
+- **Archiving drops the queue:** the transaction in `EditBot` that archives a bot
   also sets every unfinished `mailbox_events` row of the bot and its tasks to
   `dropped`: `pending`, `paused_hop_limit`, `paused_budget`, the `processing` ones
   of a turn that the archive cancels, and `admitting`. Each log that lost events gets

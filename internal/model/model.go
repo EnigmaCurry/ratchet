@@ -637,7 +637,7 @@ type Bot struct {
 	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 
-	// ArchiveNotes is set only on what UpdateBot returns: what it put in the logs of
+	// ArchiveNotes is set only on what EditBot returns: what it put in the logs of
 	// the bot and its tasks. These are the notes about events dropped at archive and
 	// schedules missed until unarchive, and the answers to tool calls it cut off.
 	ArchiveNotes []Message `json:"-"`
@@ -1734,7 +1734,8 @@ type Store interface {
 	GetBotByPodAndName(ctx context.Context, podID, name string) (Bot, error)
 	ListBotsByPod(ctx context.Context, podID string) ([]Bot, error)
 	ListAllBots(ctx context.Context) ([]Bot, error)
-	UpdateBot(ctx context.Context, bot Bot) (Bot, error)
+	// EditBot writes the settings that edit names, and no others, as EditPod does.
+	EditBot(ctx context.Context, botID string, edit func(current Bot) (BotChange, error)) (before, after Bot, err error)
 	UpdateBotState(ctx context.Context, botID, state string) error
 	SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error
 	DeleteBot(ctx context.Context, id string) error

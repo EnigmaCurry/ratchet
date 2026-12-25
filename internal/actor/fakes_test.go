@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -262,6 +263,27 @@ func (s *fakeStore) UpdateBot(ctx context.Context, b model.Bot) (model.Bot, erro
 	defer s.mu.Unlock()
 	s.bots[b.ID] = b
 	return b, nil
+}
+func (s *fakeStore) EditBot(_ context.Context, id string, edit func(model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before, ok := s.bots[id]
+	if !ok {
+		return before, after, model.ErrNotFound
+	}
+	change, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+	after = before
+	to, c := reflect.ValueOf(&after).Elem(), reflect.ValueOf(change)
+	for i := range c.NumField() {
+		if value := c.Field(i); !value.IsNil() {
+			to.FieldByName(c.Type().Field(i).Name).Set(value.Elem())
+		}
+	}
+	s.bots[id] = after
+	return before, after, nil
 }
 func (s *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error {
 	s.mu.Lock()
