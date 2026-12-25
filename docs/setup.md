@@ -853,6 +853,10 @@ file and what is wrong with it.
   the API keys and webhook secrets again and pair push devices again. Everything else,
   encrypted Pods too, does not depend on this file.
 
+If a sealed value in the database file itself was damaged, Ratchet can take what is left for
+the secret: the webhook then answers `401` to every delivery, without a warning in the log.
+Enter the secret again.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile
