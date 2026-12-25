@@ -3,7 +3,6 @@ package imagegen
 import (
 	"cmp"
 	"errors"
-	"net/http"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -21,25 +20,6 @@ func SameServer(a, b string) bool {
 		return errA == nil && errB == nil && targetA == targetB && portA == portB
 	}
 	return origin.Same(a, b)
-}
-
-// keyStaysHome returns httpc, but a redirect to another server gets no key. net/http itself
-// leaves the key out only if the host name differs, not the port or the scheme.
-func keyStaysHome(httpc *http.Client) *http.Client {
-	c := *httpc
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !SameServer(req.URL.String(), via[0].URL.String()) {
-			req.Header.Del("Authorization")
-		}
-		if httpc.CheckRedirect != nil {
-			return httpc.CheckRedirect(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	return &c
 }
 
 // AdminsOnly says why an ssh:// address is refused, or not used although it is saved.

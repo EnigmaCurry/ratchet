@@ -3,7 +3,11 @@
 package origin
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -18,10 +22,11 @@ func Same(rawA, rawB string) bool {
 	if errA != nil || errB != nil || uA == nil || uB == nil {
 		return false
 	}
-	if !strings.EqualFold(uA.Scheme, uB.Scheme) {
-		return false
-	}
-	return SameHostPort(uA, uB)
+	return same(uA, uB)
+}
+
+func same(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && SameHostPort(a, b)
 }
 
 // wireHost returns the host of u by its name on the wire, in lower case. Folding the case of
@@ -67,4 +72,55 @@ func effectivePort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
+}
+
+// harmless are the headers of a request that tell nothing which its server alone may know.
+// All others are dropped, not only the known ones, as a key can have any name.
+var harmless = map[string]bool{
+	"Accept": true, "Accept-Encoding": true, "Accept-Language": true, "Content-Encoding": true, "Content-Type": true, "User-Agent": true,
+}
+
+// KeepSecrets returns httpc, but once a request is redirected to another server, it goes on
+// without its secrets, also if it is sent back later: without headers such as Authorization,
+// Cookie, a key by any other name, and Referer, which has the first URL and its query. net/http
+// itself drops only some of them, and not for another port or scheme of the same host.
+func KeepSecrets(httpc *http.Client) *http.Client {
+	return redirects(httpc, func(req *http.Request, _ *url.URL) error {
+		for name := range req.Header {
+			if !harmless[name] {
+				delete(req.Header, name)
+			}
+		}
+		return nil
+	})
+}
+
+// Stay returns httpc, but a redirect to another server is an error: for requests that have a
+// secret in their body, which a redirect can take along as well.
+func Stay(httpc *http.Client) *http.Client {
+	return redirects(httpc, func(req *http.Request, home *url.URL) error {
+		return fmt.Errorf("%s://%s redirects to another server, %s://%s: nothing is sent there", home.Scheme, home.Host, req.URL.Scheme, req.URL.Host)
+	})
+}
+
+// redirects returns httpc with left called for each request that follows a redirect away from
+// the server of the first one, home.
+func redirects(httpc *http.Client, left func(req *http.Request, home *url.URL) error) *http.Client {
+	c := *httpc
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		home := via[0].URL
+		if away := func(r *http.Request) bool { return !same(home, r.URL) }; away(req) || slices.ContainsFunc(via, away) {
+			if err := left(req, home); err != nil {
+				return err
+			}
+		}
+		if httpc.CheckRedirect != nil {
+			return httpc.CheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
 }

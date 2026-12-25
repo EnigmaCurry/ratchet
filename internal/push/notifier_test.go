@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -729,5 +730,27 @@ func TestNotifyUserEventIsolationAndPreferences(t *testing.T) {
 	_ = n.Close()
 	if ownerRec.count() != 1 {
 		t.Fatalf("expected push disabled to suppress NotifyUserEvent, got %d sends", ownerRec.count())
+	}
+}
+
+// TestPushFollowsNoRedirect: the endpoint is what a device gave and what was checked; the
+// server there cannot send the push, or the endpoint's URL as Referer, to another one.
+func TestPushFollowsNoRedirect(t *testing.T) {
+	away := &pushRecorder{statusCode: http.StatusCreated}
+	awaySrv := httptest.NewServer(http.HandlerFunc(away.handler))
+	defer awaySrv.Close()
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		s := newDeviceStore(t)
+		srv := httptest.NewServer(http.RedirectHandler(awaySrv.URL+"/x", code))
+		dev, _, _ := newDevice(t, s, "ryan@rymcg.tech", srv.URL+"/secret")
+		n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, nil, nil)
+		if err := n.sendOne(context.Background(), dev, model.PushPayload{Kind: "reply"}); err == nil || !strings.Contains(err.Error(), fmt.Sprint("HTTP ", code)) {
+			t.Errorf("%d: %v", code, err)
+		}
+		_ = n.Close()
+		srv.Close()
+	}
+	if away.count() != 0 {
+		t.Errorf("%d pushes were redirected", away.count())
 	}
 }

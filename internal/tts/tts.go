@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
@@ -88,6 +89,7 @@ func NewClient(baseURL, apiKey, defaultVoice string, httpc *http.Client) *Client
 	if c.httpc == nil {
 		c.httpc = &http.Client{}
 	}
+	c.httpc = origin.KeepSecrets(c.httpc)
 
 	if strings.HasPrefix(baseURL, "ssh://") {
 		target, remotePort, basePath, err := parseSSHURL(baseURL)

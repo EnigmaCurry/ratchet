@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 // Config is the paired-workstation credential file.
@@ -156,7 +158,7 @@ func RegisterClient(ctx context.Context, serverURL, code, name, pubkey string, h
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := hc.Do(req)
+	resp, err := origin.Stay(hc).Do(req) // the body has the pair code
 	if err != nil {
 		return nil, false, fmt.Errorf("sshclient: register request: %w", err)
 	}
@@ -235,7 +237,7 @@ func (c *Config) doJSON(ctx context.Context, method, path string, body any, out 
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := defaultHTTPClient().Do(req)
+	resp, err := origin.Stay(defaultHTTPClient()).Do(req) // the body can unlock a Pod
 	if err != nil {
 		return 0, nil, err
 	}

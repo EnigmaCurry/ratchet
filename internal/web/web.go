@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 const (
@@ -45,7 +46,7 @@ func NewSearcher(searxngURL, authHeader string, httpClient *http.Client) *Search
 	return &Searcher{
 		searxngURL: strings.TrimSpace(searxngURL),
 		authHeader: authHeader,
-		client:     httpClient,
+		client:     origin.KeepSecrets(httpClient),
 	}
 }
 

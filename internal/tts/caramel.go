@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 var defaultCaramelVoices = []string{
@@ -110,6 +111,7 @@ func NewCaramelClient(opts CaramelOptions, httpc *http.Client) *CaramelClient {
 	if c.httpc == nil {
 		c.httpc = &http.Client{}
 	}
+	c.httpc = origin.KeepSecrets(c.httpc)
 
 	if strings.HasPrefix(baseURL, "ssh://") {
 		target, remotePort, basePath, err := parseSSHURLDefaultPort(baseURL, "63983")

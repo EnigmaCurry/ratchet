@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 // ---------------------------------------------------------------------------
@@ -906,7 +908,7 @@ func openAIVision(ctx context.Context, opts GoldeneyeAlignOptions, rulerPNG []by
 	if httpc == nil {
 		httpc = &http.Client{Timeout: 25 * time.Second}
 	}
-	resp, err := keyStaysHome(httpc).Do(req)
+	resp, err := origin.KeepSecrets(httpc).Do(req)
 	if err != nil {
 		return "", err
 	}

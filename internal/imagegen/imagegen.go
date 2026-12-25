@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
@@ -63,7 +64,7 @@ func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *h
 	if c.httpc == nil {
 		c.httpc = &http.Client{Timeout: c.timeout}
 	}
-	c.httpc = keyStaysHome(c.httpc)
+	c.httpc = origin.KeepSecrets(c.httpc)
 	if strings.HasPrefix(c.baseURL, "ssh://") {
 		if _, _, _, err := parseSSHURL(c.baseURL); err != nil {
 			c.sshErr = err
@@ -326,7 +327,7 @@ func (c *Client) fetchURL(ctx context.Context, rawURL string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: c.timeout}).Do(req)
+	resp, err := origin.KeepSecrets(&http.Client{Timeout: c.timeout}).Do(req) // the URL can be a signed one
 	if err != nil {
 		return nil, err
 	}

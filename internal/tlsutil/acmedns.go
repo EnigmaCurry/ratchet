@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/libdns/libdns"
 )
 
@@ -177,7 +178,7 @@ func UpdateACMEDNS(ctx context.Context, httpClient *http.Client, creds ACMEDNSCr
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-User", creds.Username)
 	req.Header.Set("X-Api-Key", creds.Password)
-	resp, err := httpClient.Do(req)
+	resp, err := origin.KeepSecrets(httpClient).Do(req)
 	if err != nil {
 		return fmt.Errorf("acme-dns update: %w", err)
 	}

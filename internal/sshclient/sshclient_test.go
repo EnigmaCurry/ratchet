@@ -1291,3 +1291,42 @@ func TestParseFIDO2AssertOutput(t *testing.T) {
 		t.Errorf("clientDataJSON = %q", res.ClientDataJSON)
 	}
 }
+
+// TestAPIRequestsStayWithTheServer: a request with the client's secret, and a body that can
+// unlock a Pod, goes to no server that the configured one redirects to.
+func TestAPIRequestsStayWithTheServer(t *testing.T) {
+	var got []string
+	away := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+	}))
+	defer away.Close()
+	code, to := 0, ""
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			got = append(got, "home "+r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte("{}"))
+			return
+		}
+		http.Redirect(w, r, to, code)
+	}))
+	defer home.Close()
+	cfg := &Config{ServerURL: home.URL, ClientID: "id", ClientSecret: "secret"}
+	for _, code = range []int{301, 302, 303, 307, 308} {
+		for _, to = range []string{away.URL + "/x", strings.Replace(away.URL, "127.0.0.1", "localhost", 1)} {
+			_, statusErr := cfg.podStatus(t.Context(), "pod")
+			for _, err := range []error{statusErr, cfg.finishUnlock(t.Context(), "pod", &AssertionResult{}, "c")} {
+				if err == nil || !strings.Contains(err.Error(), "redirects to another server") {
+					t.Errorf("%d to %s: %v", code, to, err)
+				}
+			}
+		}
+		if len(got) != 0 {
+			t.Errorf("%d: sent %q", code, got)
+		}
+		to = "/moved"
+		if _, err := cfg.podStatus(t.Context(), "pod"); err != nil || len(got) != 1 || got[0] != "home Bearer id.secret" {
+			t.Errorf("%d on the same server: %v, sent %q", code, err, got)
+		}
+		got = nil
+	}
+}
