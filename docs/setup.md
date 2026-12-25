@@ -822,6 +822,27 @@ If doctor reports left-over rows, replace the webhook secrets that deleted Pods 
 bots shared with other services, and the keys and passwords that were in the
 environment of the bots of deleted plain Pods.
 
+## Lost secrets key
+
+Ratchet seals the API keys of LLM endpoints and of image generation, webhook secrets and
+the push keys of devices with one key file, `auth/secrets.key` in the data directory (or the
+file that `RATCHET_SECRETS_KEY_FILE` names). If there are such secrets and the file is
+missing or cannot be used, the server and `ratchet llm` stop with a message that names the
+file and what is wrong with it.
+
+- **You have a backup:** put back the file that was saved with this database, with mode
+  `0600`. Any other key file does not open the secrets.
+- **The file is gone for good:** the secrets that it sealed are lost. With the server
+  stopped, make a new file, as the user that the server runs as:
+
+  ```bash
+  (umask 077; set -C; head -c 32 /dev/urandom > <DataDir>/auth/secrets.key)
+  ```
+
+  `set -C` keeps it from overwriting a file that is still there. Then start the server, enter
+  the API keys and webhook secrets again and pair push devices again. Everything else,
+  encrypted Pods too, does not depend on this file.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

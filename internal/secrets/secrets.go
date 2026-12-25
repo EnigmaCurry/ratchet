@@ -137,7 +137,7 @@ func (s *Sealer) KeyPath() string {
 }
 
 // VerifyKeyIfSealed checks on startup that, if sealed data already exists, the
-// key file is present, readable, properly permissioned, and valid.
+// key file is present, readable, properly permissioned, and valid. The error says what to do.
 func (s *Sealer) VerifyKeyIfSealed() error {
 	if s == nil {
 		return nil
@@ -155,7 +155,9 @@ func (s *Sealer) VerifyKeyIfSealed() error {
 	if !has {
 		return nil
 	}
-	_, err = s.loadExistingKey()
+	if _, err = s.loadExistingKey(); err != nil {
+		err = fmt.Errorf("%w. Secrets in the database are sealed with this file: put it back from the backup that was made with the database. If it is gone for good, those secrets are lost and must be entered again, once there is a new file: see \"Lost secrets key\" in docs/setup.md", err)
+	}
 	return err
 }
 

@@ -225,6 +225,16 @@ func TestSecretsWithoutTheKey(t *testing.T) {
 	s, sealer := keyed(t, path)
 	if err := sealer.VerifyKeyIfSealed(); !errors.Is(err, secrets.ErrKeyUnavailable) {
 		t.Errorf("start without the key: %v", err)
+	} else {
+		t.Log(err)
+		for _, part := range []string{path + ".key", "does not exist", "put it back from the backup", "must be entered again"} {
+			if !strings.Contains(err.Error(), part) {
+				t.Errorf("start without the key: no %q in %q", part, err)
+			}
+		}
+		if strings.Contains(err.Error(), secrets.Prefix) || strings.Contains(err.Error(), "PLAIN") {
+			t.Errorf("start without the key: %q shows a secret", err)
+		}
 	}
 	key, prefs := "PLAINnew", "{}"
 	_, _, err := s.EditUserSettings(ctx, "id0000", func(model.UserSettings) (model.UserSettingsChange, error) {
@@ -246,6 +256,31 @@ func TestSecretsWithoutTheKey(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".key"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a new key was made: %v", err)
+	}
+	s.Close()
+
+	// With a new file, as docs/setup.md says, the server starts and secrets can be entered again.
+	newKey := bytes.Repeat([]byte("K"), 32)
+	if err := os.WriteFile(path+".key", newKey[:31], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, sealer = keyed(t, path)
+	if err := sealer.VerifyKeyIfSealed(); err == nil || !strings.Contains(err.Error(), "invalid length") || !strings.Contains(err.Error(), "put it back") || strings.Contains(err.Error(), "KKK") {
+		t.Errorf("start with a damaged file: %v", err)
+	}
+	if err := os.WriteFile(path+".key", newKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sealer.VerifyKeyIfSealed(); err != nil {
+		t.Errorf("start with a new file: %v", err)
+	}
+	if sealed, unreadable, err := s.SealStoredSecrets(ctx); sealed != 0 || unreadable != 4*oldRows-1 || err != nil {
+		t.Errorf("sealed %d, unreadable %d, %v", sealed, unreadable, err)
+	}
+	if _, after, err := s.EditUserSettings(ctx, "id0000", func(model.UserSettings) (model.UserSettingsChange, error) {
+		return model.UserSettingsChange{ImageAPIKey: &key}, nil
+	}); err != nil || after.ImageAPIKey != key {
+		t.Errorf("entered again: %+v, %v", after, err)
 	}
 }
 
