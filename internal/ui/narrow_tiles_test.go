@@ -55,6 +55,7 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 		slice("// The Pod a tool leaf shows now", "// Responsive layout mode sync."),
 		slice("function toolTileKindLabel(kind)", "function createToolTileShellEl("),
 		slice("function addToolTileKinds()", "const TOOL_TILE_MENU_ICONS"),
+		slice("// lastKnown marks", "const SPEAKER_ON_SVG"),
 		slice("function focusToolTile(tileId)", "// ---- Narrow windows and phones"),
 		slice("// The tool tile a narrow window shows now", "function closeTile(tileId)"),
 		slice("// Takes the layout mode for the tree", "// The tree the grid lays out"),

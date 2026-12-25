@@ -3,18 +3,20 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { quotaCapText } from "./podlimits.js";
 
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
 const code = [
   slice("function isPodLocked(pod)", "// Fully scrub"),
   slice("function vmPill(vm, pod)", "const SPEAKER_ON_SVG"),
+  slice("function renderPodTopGauges(vm)", "function openPodTopModal("),
   slice("// takeVMStatus makes", "function handleCheckpointCreated("),
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
 
 function page(pods = []) {
-  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, escAttr: String, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
+  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc: String, escAttr: String, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
   for (const name of ["RUNNING", "IDLE", "LOCKED", "UNLOCKED"]) p[`POD_${name}_EMOJI`] = name;
   p.handlePodVMStatus = (ev) => {
     p.told.push(ev);
@@ -59,6 +61,24 @@ test("a Pod of which nothing is known is not shown as stopped", () => {
   assert.match(p.vmPill(pod.vm_status, pod), /does not answer/);
   assert.match(p.podTerminalButton(pod), /not known whether it runs/);
   assert.equal(p.vmPill({ state: "reaped" }, pod), "");
+});
+
+test("everything that shows a kept state says that it is old", () => {
+  const p = page();
+  for (const [vm_status, icon] of [[{ state: "active", tmux_active: true }, /RUNNING/], [{ state: "idle_grace" }, /IDLE/], [{ state: "reaped" }, /Stopped when last known: the sandbox does not answer/]]) {
+    const pod = { id: "p", vm_status };
+    const shown = () => [p.vmPill(pod.vm_status, pod), p.podTerminalButton(pod), p.renderPodTopGauges(pod.vm_status)];
+    for (const html of shown()) assert.doesNotMatch(html, /last known/);
+    p.takeVMStatus(pod, UNKNOWN);
+    for (const html of shown()) assert.match(html, /last known/);
+    assert.match(shown()[0], icon);
+    assert.match(shown()[1], vm_status.tmux_active ? /aria-label="Open Pod terminal \(running, last known\)"/ : /not running \(last known: the sandbox does not answer\)/);
+    assert.match(p.terminalDot(pod.vm_status), /stale.*last known/);
+    p.takeVMStatus(pod, vm_status);
+    for (const html of shown()) assert.doesNotMatch(html, /last known/);
+  }
+  assert.match(quotaCapText({ vm_status: { quota_cpu_cap: 2, stale: true } }, "cpu"), /last known/);
+  assert.doesNotMatch(quotaCapText({ vm_status: { quota_cpu_cap: 2 } }, "cpu"), /last known/);
 });
 
 test("a preview says asleep only of a Pod that is known to be", () => {

@@ -939,6 +939,7 @@ func TestTileMaximizeDefect4NarrowTuckedTileSwitcherVM(t *testing.T) {
 		slice("function isTaskBot(b)", "function openTasksOf("),
 		slice("function selectedBot()", "function getThread("),
 		slice("function isPodLocked(pod)", "// Fully scrub a locked encrypted Pod"),
+		slice("// lastKnown marks", "const SPEAKER_ON_SVG"),
 		slice("function toolTileKindLabel(kind)", "function createToolTileShellEl("),
 		slice("function addToolTileKinds()", "function openAddTileMenu("),
 		slice("// Highlights the tile holding keyboard focus", "async function stopBot("),

@@ -4274,9 +4274,10 @@ function vmPill(vm, pod) {
     const tip = "Encrypted workspace is locked — click to unlock with your hardware security key or offline recovery key";
     return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
   }
-  if (s === "reaped") return "";
-  if (s === "unknown") {
-    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="Not known whether this Pod runs: the sandbox does not answer" aria-label="Pod state unknown — open live top">\u2753</button></span>`;
+  if (s === "reaped" && !vm.stale) return "";
+  if (s === "unknown" || s === "reaped") {
+    const [tip, label] = s === "unknown" ? ["Not known whether this Pod runs", "Pod state unknown"] : ["Stopped when last known", "Pod stopped when last known"];
+    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="${tip}: the sandbox does not answer" aria-label="${label} — open live top">\u2753</button></span>`;
   }
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
@@ -4285,9 +4286,9 @@ function vmPill(vm, pod) {
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
-  const tip = `Container: ${cname}\nState: ${s}${vm.stale ? " (last known: the sandbox does not answer)" : ""}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const tip = `Container: ${cname}\nState: ${s}${lastKnown(vm)}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
-  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button></span>`;
+  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s}${vm.stale ? ", last known" : ""} — open live top`)}">${emoji}</button></span>`;
 }
 
 // The `>_` Pod terminal button, shown on every unlocked Pod row whatever the
@@ -4301,12 +4302,23 @@ function podTerminalButton(pod) {
   const running = Boolean(vm && vm.tmux_active);
   const unknown = !running && Boolean(vm && vm.state === "unknown");
   const tip = running
-    ? "Pod terminal: running (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one"
+    ? `Pod terminal: running${lastKnown(vm)} (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one`
     : unknown
     ? "Pod terminal: not known whether it runs — click to open a terminal tile, Shift+click for a new one"
-    : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
-  const label = running ? "Open Pod terminal (running)" : unknown ? "Open Pod terminal (state unknown)" : "Open Pod terminal (not running)";
+    : `Pod terminal: not running${lastKnown(vm)} — click to open a terminal tile, Shift+click for a new one`;
+  const old = vm && vm.stale ? ", last known" : "";
+  const label = running ? `Open Pod terminal (running${old})` : unknown ? "Open Pod terminal (state unknown)" : `Open Pod terminal (not running${old})`;
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
+}
+
+// lastKnown marks what is shown from a status that the sandbox does not confirm any more.
+function lastKnown(vm) {
+  return vm && vm.stale ? " (last known: the sandbox does not answer)" : "";
+}
+
+// terminalDot says in the tile switcher that the Pod's terminal runs.
+function terminalDot(vm) {
+  return `<span class="pane-dot live${vm.stale ? " stale" : ""}"${vm.stale ? ` title="Terminal running${lastKnown(vm)}"` : ""}></span>`;
 }
 
 const SPEAKER_ON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.5M12.8 3.7C14.3 4.9 15 6.4 15 8C15 9.6 14.3 11.1 12.8 12.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
@@ -22323,7 +22335,7 @@ function renderPodTopGauges(vm) {
   const memLabel = memLimit > 0 ? `${fmtBytes(memBytes)} / ${fmtBytes(memLimit)}` : `${fmtBytes(memBytes)}${s === "reaped" ? " / unlimited" : ""}`;
   return `
     <div class="pod-top-gauges">
-      <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}</span></div>
+      <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}${vm.stale ? " (last known)" : ""}</span></div>
       <div class="top-stat"><span class="top-stat-label">Container</span><span class="mono small">${esc(vm.container_name || "—")}</span></div>
       <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${vm.active_turns ?? 0}</span></div>
       <div class="top-stat"><span class="top-stat-label">User procs</span><span>${vm.user_procs ?? 0}</span></div>
@@ -22465,7 +22477,7 @@ function renderPodTopTableOnly() {
   }
   if (vm.state === "reaped") {
     const encPrefix = vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : "";
-    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${encPrefix}Container is stopped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${encPrefix}${vm.stale ? "Container was stopped when last known: the sandbox does not answer." : "Container is stopped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call."}</div></td></tr>`;
     if (note) note.innerHTML = "";
     return;
   }
@@ -26829,7 +26841,7 @@ function renderTileSwitcher(pod) {
       const num = kindCount.get(key) > 1 ? ` ${n}` : "";
       const live = l.kind === "terminal" && Boolean(tp && tp.vm_status && tp.vm_status.tmux_active);
       const active = maxLeaf ? maxLeaf.id === l.id : Boolean(shown && shown.id === l.id);
-      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
+      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? terminalDot(tp.vm_status) : ""}</button>`;
     }
     const bot = l.botId ? findBot(l.botId) : null;
     const label = bot ? (isTaskBot(bot) ? taskTitle(bot) : botLabel(bot)) : "Chat";
@@ -26860,7 +26872,7 @@ function renderTileSwitcher(pod) {
   const wsMenu = tileWorkspaceMenuHTML();
   const triggerDot =
     shown && shown.kind === "terminal" && shownPod && shownPod.vm_status && shownPod.vm_status.tmux_active
-      ? `<span class="pane-dot live"></span>`
+      ? terminalDot(shownPod.vm_status)
       : wsMenu.waiting
         ? `<span class="pane-dot tile-ws-waiting" title="Another workspace has something waiting"></span>`
         : "";

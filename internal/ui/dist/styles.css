@@ -4727,6 +4727,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   box-shadow: 0 0 7px rgba(126, 231, 135, 0.9);
   animation: pulse 1.4s infinite;
 }
+.pane-dot.stale {
+  opacity: 0.45; /* last known, not confirmed */
+  animation: none;
+}
 
 /* The dot a bot's show_file / show_preview leaves when the file or page is not
    on screen: on its chat title bar, the narrow header and its sidebar row. */
