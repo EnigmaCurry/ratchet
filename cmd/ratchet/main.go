@@ -590,6 +590,10 @@ func subcommand(args []string, envFile *string) func(args []string) int {
 	return nil
 }
 
+// vaultResetPodsKept is the exit status of vault-reset when it could not remove some of the
+// Pods. Others can be gone, so scripts/deploy.sh restarts the server then too.
+const vaultResetPodsKept = 3
+
 func runVaultReset(args []string) int {
 	fs := flag.NewFlagSet("vault-reset", flag.ContinueOnError)
 	user := fs.String("user", "", "Optional account email/username to reset (resets all accounts if omitted)")
@@ -653,22 +657,35 @@ func runVaultReset(args []string) int {
 	}
 
 	if len(encPods) > 0 {
-		// Also if not all of it succeeds.
-		defer fmt.Println("If a Ratchet server is running, restart it now: until then it can still have the keys of the deleted Pods in memory (`just vault-reset` restarts it by itself).")
+		// Without its row, nothing would remove what is left of a Pod: one whose
+		// containers or volume can still be there stays, with the keys that open it.
+		deleted := 0
+		var kept []string
 		sb, serr := sandbox.NewManager(cfg)
-		if serr != nil {
-			fmt.Fprintf(os.Stderr, "ratchet vault-reset: warning: could not connect to Docker (%v); deleting DB records only\n", serr)
-		}
 		for _, p := range encPods {
-			if sb != nil {
-				_ = sb.RemovePodResources(ctx, p, true)
+			err := serr
+			if err == nil {
+				err = sb.RemovePodResources(ctx, p, true)
 			}
-			_ = os.RemoveAll(filepath.Join(cfg.BlobsDir, p.ID))
-			_ = os.RemoveAll(filepath.Join(cfg.DataDir, "media", p.ID))
-			if derr := st.DeletePod(ctx, p.ID); derr != nil {
-				fmt.Fprintf(os.Stderr, "ratchet vault-reset: delete pod %s: %v\n", p.Slug, derr)
-				return 1
+			if err == nil {
+				_ = os.RemoveAll(filepath.Join(cfg.BlobsDir, p.ID))
+				_ = os.RemoveAll(filepath.Join(cfg.DataDir, "media", p.ID))
+				err = st.DeletePod(ctx, p.ID)
 			}
+			if err != nil {
+				kept = append(kept, fmt.Sprintf("  - %s (%s): %s\n", p.Slug, p.DisplayName, strings.ReplaceAll(err.Error(), "\n", "; ")))
+				continue
+			}
+			deleted++
+		}
+		if deleted > 0 {
+			fmt.Println("If a Ratchet server is running, restart it now: until then it can still have the keys of the deleted Pods in memory (`just vault-reset` restarts it by itself).")
+		}
+		if len(kept) > 0 {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: these encrypted Pods could not be removed and are still there (%d deleted, %d kept):\n%s"+
+				"The Vault was not reset: no security key and no Vault configuration was removed. Run this again when the container engine can remove them.\n",
+				deleted, len(kept), strings.Join(kept, ""))
+			return vaultResetPodsKept
 		}
 	}
 
