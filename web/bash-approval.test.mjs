@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { withEvents } from "./settings-form.js";
 import {
   STARTER_BASH_APPROVAL_RULES,
   normalizeBashApprovalPolicy,
@@ -1054,7 +1055,7 @@ test("a write that failed has the last word, whichever answer comes first", asyn
       state: { bashApprovalDrafts: new Map(), approvedHere: new Map() },
       document: { querySelector: () => card }, CSS: { escape: (s) => s },
       focusedBashApprovalControl: () => null, restoreBashApprovalFocus() {}, renderBotTimelineEverywhere() {}, dropPendingBashApproval() {}, findPodForBot: () => null,
-      patternSubsumesAskRule: () => false, decisionToast, writeFailedToast,
+      patternSubsumesAskRule: () => false, decisionToast, writeFailedToast, withEvents,
       toast: (text, kind) => toasts.push(`${kind}: ${text}`),
       api: async () => {
         if (failFirst) event();

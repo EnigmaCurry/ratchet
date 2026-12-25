@@ -21597,14 +21597,14 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
         body.always_allow_pattern = allowPattern;
       }
     }
-    const resp = await api(`/api/bots/${encodeURIComponent(botId)}/approvals/${encodeURIComponent(approvalId)}`, {
+    const { answer: resp, events } = await withEvents(() => api(`/api/bots/${encodeURIComponent(botId)}/approvals/${encodeURIComponent(approvalId)}`, {
       method: "POST",
       body,
-    });
+    }));
     state.bashApprovalDrafts.delete(approvalId);
     if (resp && resp.policy) {
       const pod = findPodForBot(botId);
-      if (pod) pod.bash_approval_policy = resp.policy;
+      if (pod && !events.has(pod.id)) pod.bash_approval_policy = resp.policy; // an event has the newest
     }
     const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
     if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
