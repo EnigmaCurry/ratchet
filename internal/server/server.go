@@ -564,12 +564,26 @@ func (s *Server) resolveUserImageSettings(ctx context.Context, user string) (bas
 			settings = us
 		}
 	}
-	return s.imageAccount(settings)
+	return s.imageAccount(ctx, user, settings)
 }
 
-// imageAccount completes the image settings of an account with the server's.
-func (s *Server) imageAccount(us *model.UserSettings) (baseURL, apiKey, modelName string, enabled bool) {
-	return imagegen.Account(us, s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel)
+// imageAccount completes the image settings of user with the server's.
+func (s *Server) imageAccount(ctx context.Context, user string, us *model.UserSettings) (baseURL, apiKey, modelName string, enabled bool) {
+	admin := us != nil && imagegen.IsSSH(us.ImageBaseURL) && s.resolveUserReadOnly(ctx, user).IsAdmin()
+	return imagegen.Account(us, admin, s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel)
+}
+
+// ownImageURL returns the image_base_url to use or save for user, who asks for baseURL, or an
+// error if it is an ssh:// address and user is no admin. The page sends the server's own
+// address back to it, which means the server's for everyone.
+func (s *Server) ownImageURL(ctx context.Context, user, baseURL string) (string, error) {
+	if !imagegen.IsSSH(baseURL) || s.resolveUserReadOnly(ctx, user).IsAdmin() {
+		return baseURL, nil
+	}
+	if baseURL == strings.TrimRight(strings.TrimSpace(s.deps.Cfg.ImageBaseURL), "/") {
+		return "", nil
+	}
+	return "", errors.New(imagegen.AdminsOnly)
 }
 
 // maskAPIKey returns a never-raw hint for a stored API key.
@@ -592,7 +606,7 @@ func normalizeImageAPIKey(raw string) string {
 	return v
 }
 
-func (s *Server) accountImageSettingsResponse(user string, us *model.UserSettings) model.AccountImageSettingsResponse {
+func (s *Server) accountImageSettingsResponse(ctx context.Context, user string, us *model.UserSettings) model.AccountImageSettingsResponse {
 	resp := model.AccountImageSettingsResponse{
 		User:           user,
 		DefaultBaseURL: imagegen.DefaultBaseURL,
@@ -611,11 +625,14 @@ func (s *Server) accountImageSettingsResponse(user string, us *model.UserSetting
 	if resp.ImageModel == "" {
 		resp.ImageModel = s.deps.Cfg.ImageModel
 	}
-	if !resp.HasAPIKey && !imagegen.SameServer(resp.ImageBaseURL, s.deps.Cfg.ImageBaseURL) {
-		resp.KeyNotice = imagegen.NoKey
+	if !imagegen.SameServer(resp.ImageBaseURL, s.deps.Cfg.ImageBaseURL) {
+		if _, err := s.ownImageURL(ctx, user, resp.ImageBaseURL); err != nil {
+			resp.KeyNotice = err.Error() + ", so the saved one is not used"
+		} else if !resp.HasAPIKey {
+			resp.KeyNotice = imagegen.NoKey
+		}
 	}
-	_, _, _, enabled := s.resolveUserImageSettings(context.Background(), user)
-	resp.Enabled = enabled
+	_, _, _, resp.Enabled = s.imageAccount(ctx, user, us)
 	return resp
 }
 
@@ -627,7 +644,7 @@ func (s *Server) handleGetAccountImageSettings(w http.ResponseWriter, r *http.Re
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, us))
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(r.Context(), user, us))
 }
 
 func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http.Request) {
@@ -651,6 +668,12 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		return
 	}
 
+	ownURL, err := s.ownImageURL(r.Context(), user, strings.TrimRight(req.ImageBaseURL, "/"))
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
 	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -661,7 +684,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		found = *existing
 	}
 	settings := model.UserSettings{
-		ImageBaseURL: strings.TrimRight(req.ImageBaseURL, "/"),
+		ImageBaseURL: ownURL,
 		ImageAPIKey:  found.ImageAPIKey,
 		ImageModel:   req.ImageModel,
 	}
@@ -692,7 +715,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		return
 	}
 	if settings.ImageModel == "" {
-		effectiveBase, effectiveKey, _, _ := s.imageAccount(&settings)
+		effectiveBase, effectiveKey, _, _ := s.imageAccount(r.Context(), user, &settings)
 		if effectiveKey != "" || (effectiveBase != "" && !strings.Contains(strings.ToLower(effectiveBase), "api.openai.com")) {
 			if _, rec, lerr := s.listImageModels(r.Context(), effectiveBase, effectiveKey); lerr == nil && rec != "" {
 				settings.ImageModel = rec
@@ -710,7 +733,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &saved))
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(r.Context(), user, &saved))
 }
 
 var errImageServerNeedsKey = errors.New("changing image_base_url to another server requires replacing or clearing the saved image API key in the same request")
@@ -764,23 +787,27 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 		return
 	}
 	apiKey := normalizeImageAPIKey(req.ImageAPIKey)
+	var existing *model.UserSettings
 	if req.ImageBaseURL == nil || apiKey == "" {
-		existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
-		if err != nil {
+		var err error
+		if existing, err = s.deps.Store.GetUserSettings(r.Context(), user); err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		if existing != nil {
-			if req.ImageBaseURL == nil {
-				baseURL = existing.ImageBaseURL
-			}
-			// The saved key is for the saved URL's server.
-			if apiKey == "" && s.checkImageServer(*existing, *existing, model.UserSettingsChange{ImageBaseURL: &baseURL}) == nil {
-				apiKey = existing.ImageAPIKey
-			}
-		}
 	}
-	baseURL, apiKey, _, _ = s.imageAccount(&model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
+	if existing != nil && req.ImageBaseURL == nil {
+		baseURL = existing.ImageBaseURL
+	}
+	baseURL, err := s.ownImageURL(r.Context(), user, baseURL)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	// The saved key is for the saved URL's server.
+	if existing != nil && apiKey == "" && s.checkImageServer(*existing, *existing, model.UserSettingsChange{ImageBaseURL: &baseURL}) == nil {
+		apiKey = existing.ImageAPIKey
+	}
+	baseURL, apiKey, _, _ = s.imageAccount(r.Context(), user, &model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
 	models, rec, err := s.listImageModels(r.Context(), baseURL, apiKey)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())

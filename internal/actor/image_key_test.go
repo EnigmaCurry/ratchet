@@ -3,6 +3,8 @@ package actor
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -96,5 +98,69 @@ func TestGenerateImageToolBorrowsNoSettings(t *testing.T) {
 		if sent := strings.Join(got, ", "); sent != c.want {
 			t.Errorf("%+v: sent %q", c, sent)
 		}
+	}
+}
+
+// TestGenerateImageToolSSHForAdminsOnly: a bot starts ssh for the address of its pod's
+// creator only while that is an active admin, whoever talks to it.
+func TestGenerateImageToolSSHForAdminsOnly(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho \"$*\" >> "+dir+"/log\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		http.Error(w, "no", http.StatusTeapot)
+	}))
+	t.Cleanup(srv.Close)
+	admin := model.User{ID: "ryan", Role: model.UserRoleAdmin}
+	for _, c := range []struct {
+		name           string
+		users          map[string]model.User
+		serverURL, own string
+		wantSSH        string // its destination
+		wantHTTP       string
+	}{
+		{"admin", map[string]model.User{"ryan": admin}, srv.URL, "ssh://mine", "mine", ""},
+		{"user", map[string]model.User{"ryan": {ID: "ryan", Role: model.UserRoleUser}, "other": {ID: "other", Role: model.UserRoleAdmin}}, srv.URL, "ssh://mine", "", "Bearer server-key"},
+		{"disabled admin", map[string]model.User{"ryan": {ID: "ryan", Role: model.UserRoleAdmin, Disabled: true}}, srv.URL, "ssh://mine", "", "Bearer server-key"},
+		{"unknown", nil, srv.URL, "ssh://mine", "", "Bearer server-key"},
+		{"user, no server", nil, "", "ssh://mine", "", ""},
+		{"user, https", nil, "", srv.URL, "", "Bearer own-key"},
+		{"user, ssh of the server", nil, "ssh://home", "", "home", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env, ctx := newTestEnv(t)
+			env.store.users = c.users
+			cfg := &env.engine.deps.Cfg
+			cfg.ImageBaseURL = c.serverURL
+			if c.serverURL != "" {
+				cfg.ImageAPIKey = "server-key"
+			}
+			env.engine.deps.ImageGen = imagegen.NewClient(cfg.ImageBaseURL, cfg.ImageAPIKey, "gpt-image-1", nil)
+			pod := model.Pod{ID: "pod-1", Slug: "p1", CreatedBy: "ryan"}
+			if _, err := env.store.CreatePod(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.store.UpsertUserSettings(ctx, model.UserSettings{User: "ryan", ImageBaseURL: c.own, ImageAPIKey: "own-key"}); err != nil {
+				t.Fatal(err)
+			}
+			got = nil
+			_ = os.Remove(dir + "/log")
+			tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: env.addBot("bot-1", "pod-1", "worker"), chainID: "c"}
+			_, err := env.engine.toolGenerateImage(tc, map[string]any{"prompt": "p"})
+			if err == nil || strings.Contains(err.Error(), "menu → Image Generation") != (c.wantSSH+c.wantHTTP == "") {
+				t.Errorf("%v", err)
+			}
+			log, _ := os.ReadFile(dir + "/log")
+			if (len(log) > 0) != (c.wantSSH != "") || !strings.HasSuffix(strings.TrimSpace(string(log)), c.wantSSH) {
+				t.Errorf("ssh started with %q, want %q", log, c.wantSSH)
+			}
+			if sent := strings.Join(got, ", "); sent != c.wantHTTP {
+				t.Errorf("sent %q, want %q", sent, c.wantHTTP)
+			}
+		})
 	}
 }

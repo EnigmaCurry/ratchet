@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,5 +109,145 @@ func TestImageSettingsOfOthersAreNotUsed(t *testing.T) {
 				t.Errorf("not sent: %q", want)
 			}
 		})
+	}
+}
+
+// fakeSSH puts a stand-in ssh first on PATH, and returns a function that tells how it was
+// started since the last call.
+func fakeSSH(t *testing.T) (started func() string) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho \"$*\" >> "+log+"\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		b, _ := os.ReadFile(log)
+		_ = os.Remove(log)
+		return string(b)
+	}
+}
+
+func (e staleEnv) setRole(t *testing.T, role string) {
+	t.Helper()
+	if _, _, err := e.st.EditUser(t.Context(), "ryan", func(model.User, int) (model.UserChange, error) {
+		return model.UserChange{Role: &role}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestImageSSHForAdminsOnly: only an admin saves and uses an ssh:// address. One that is left
+// from then starts no ssh for an account that is no admin's any more, and its key goes nowhere.
+func TestImageSSHForAdminsOnly(t *testing.T) {
+	env := newStaleEnv(t)
+	stubs := newImageStubs(t)
+	started := fakeSSH(t)
+	bot := env.useImages(t, stubs.home, stubs.key("server", stubs.home))
+	post := func(body string) *httptest.ResponseRecorder {
+		return env.do(t, http.MethodPost, imageSettingsPath+"/models", body)
+	}
+	const mine = `{"image_base_url":"ssh://mine","image_model":"","image_api_key":"secret-own-mine"}`
+	stored := func() model.UserSettings {
+		us, err := env.st.GetUserSettings(t.Context(), "ryan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if us == nil {
+			return model.UserSettings{}
+		}
+		return *us
+	}
+
+	// A user is refused, and can have an http address.
+	env.setRole(t, model.UserRoleUser)
+	refused := func(when string, recs ...*httptest.ResponseRecorder) {
+		t.Helper()
+		for i, rec := range recs {
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), imagegen.AdminsOnly) {
+				t.Errorf("%s, request %d: %d %s", when, i, rec.Code, rec.Body)
+			}
+		}
+		if s := started(); s != "" {
+			t.Errorf("%s: ssh was started: %s", when, s)
+		}
+	}
+	refused("user", env.put(imageSettingsPath, mine), env.put(imageSettingsPath, `{"image_base_url":" ssh://mine/ ","image_model":"m"}`),
+		post(`{"image_base_url":"ssh://mine"}`), post(`{"image_base_url":"ssh://mine","image_api_key":"secret-own-mine"}`))
+	if us := stored(); us.ImageBaseURL != "" || us.ImageAPIKey != "" {
+		t.Errorf("stored although refused: %+v", us)
+	}
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"`+stubs.one+`","image_model":"m","image_api_key":"`+stubs.key("own", stubs.one)+`"}`); rec.Code != http.StatusOK {
+		t.Errorf("http address: %d %s", rec.Code, rec.Body)
+	}
+	env.makeImages(t, bot)
+	if u, _ := url.Parse(stubs.one); stubs.got[u.Host+"/v1/images/edits "+stubs.key("own", stubs.one)] == 0 {
+		t.Errorf("own http address not used: %v", stubs.got)
+	}
+
+	// An admin saves one, lists its models and has images made there.
+	env.setRole(t, model.UserRoleAdmin)
+	for i, do := range []func(){
+		func() { env.put(imageSettingsPath, mine) }, // lists the models
+		func() { post(`{}`) },
+		func() { env.makeImages(t, bot) },
+	} {
+		do()
+		if s := started(); !strings.Contains(s, " mine\n") {
+			t.Errorf("admin, request %d: ssh started with %q", i, s)
+		}
+	}
+	if us := stored(); us.ImageBaseURL != "ssh://mine" || us.ImageAPIKey != "secret-own-mine" {
+		t.Fatalf("admin stored %+v", us)
+	}
+
+	// The same account, no longer an admin's.
+	env.setRole(t, model.UserRoleUser)
+	clear(stubs.got)
+	refused("demoted", post(`{}`), post(`{"image_base_url":"ssh://mine"}`), env.put(imageSettingsPath, `{"image_base_url":"ssh://mine","image_model":"m"}`))
+	env.makeImages(t, bot)
+	refused("demoted, images")
+	home, _ := url.Parse(stubs.home)
+	want := home.Host + "/v1/images/edits " + stubs.key("server", stubs.home)
+	if stubs.got[want] == 0 || len(stubs.got) != 1 || len(stubs.wrong) > 0 {
+		t.Errorf("sent %v, wrong %v; want only %q", stubs.got, stubs.wrong, want)
+	}
+	if body := env.do(t, http.MethodGet, imageSettingsPath, "").Body.String(); !strings.Contains(body, imagegen.AdminsOnly) {
+		t.Errorf("the settings do not say that the address is not used: %s", body)
+	}
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"","image_model":"m"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("the key of the ssh address was kept for the server's: %d %s", rec.Code, rec.Body)
+	}
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"","image_model":"m","clear_api_key":true}`); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), imagegen.AdminsOnly) {
+		t.Errorf("clearing: %d %s", rec.Code, rec.Body)
+	}
+	refused("cleared")
+}
+
+// TestServersOwnImageSSHIsForEveryone: a server whose own image address is ssh:// uses it for
+// users too, who can save what the page shows them, and get no address of their own by it.
+func TestServersOwnImageSSHIsForEveryone(t *testing.T) {
+	env := newStaleEnv(t)
+	started := fakeSSH(t)
+	bot := env.useImages(t, "ssh://home:9/v1/", "")
+	env.setRole(t, model.UserRoleUser)
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"ssh://home:9/v1","image_model":"m","image_api_key":"secret-own-home"}`); rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	us, err := env.st.GetUserSettings(t.Context(), "ryan")
+	if err != nil || us.ImageBaseURL != "" || us.ImageAPIKey != "secret-own-home" {
+		t.Errorf("stored %+v, %v", us, err)
+	}
+	started()
+	if rec := env.do(t, http.MethodPost, imageSettingsPath+"/models", `{"image_base_url":"ssh://home:9/v1"}`); rec.Code != http.StatusBadGateway {
+		t.Errorf("list: %d %s", rec.Code, rec.Body)
+	}
+	if s := started(); !strings.Contains(s, ":9 home\n") {
+		t.Errorf("list: ssh started with %q", s)
+	}
+	env.makeImages(t, bot)
+	if s := started(); !strings.Contains(s, ":9 home\n") {
+		t.Errorf("image: ssh started with %q", s)
 	}
 }

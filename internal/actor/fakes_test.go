@@ -1273,6 +1273,11 @@ func (s *fakeStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID st
 }
 func (s *fakeStore) CreateUser(ctx context.Context, u model.User) (model.User, error) { return u, nil }
 func (s *fakeStore) GetUser(ctx context.Context, id string) (model.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.users[id]; ok {
+		return u, nil
+	}
 	return model.User{}, errFakeNotFound
 }
 func (s *fakeStore) GetUserByUsername(ctx context.Context, username string) (model.User, error) {

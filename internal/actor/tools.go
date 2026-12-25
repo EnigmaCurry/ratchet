@@ -595,7 +595,12 @@ func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (bas
 			settings = us
 		}
 	}
-	return imagegen.Account(settings, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
+	admin := false
+	if settings != nil && imagegen.IsSSH(settings.ImageBaseURL) {
+		u, err := e.deps.Store.GetUser(ctx, pod.CreatedBy)
+		admin = err == nil && u.IsAdmin()
+	}
+	return imagegen.Account(settings, admin, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
 }
 
 // goldeneyeAlignOptions builds the Goldeneye texture-alignment options, wiring
