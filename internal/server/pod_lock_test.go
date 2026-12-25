@@ -648,3 +648,40 @@ func TestSessionThatExpiresDoesNotHitUnlock(t *testing.T) {
 		})
 	}
 }
+
+// The settings of a Pod are saved just when its time has run out. What runs in it ends, and an
+// unlock during that waits for it and is not hit. A Pod whose lock is done is left alone.
+func TestSaveOfExpiredPodDoesNotHitUnlock(t *testing.T) {
+	h := newLockHarness(t)
+	unlocked := make(chan bool, 1)
+	var once sync.Once
+	h.lockFaults.mu.Lock()
+	h.hook = func() {
+		once.Do(func() {
+			go func() { unlocked <- !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() }()
+			time.Sleep(100 * time.Millisecond)
+			if _, usable := h.vt.PeekPodDEK("p"); usable {
+				t.Error("unlocked while the Pod is being reset")
+			}
+		})
+	}
+	h.lockFaults.mu.Unlock()
+	h.expire()
+	h.put(t, `{"display_name": "new"}`)
+	select {
+	case ok := <-unlocked:
+		if !ok {
+			t.Error("not unlocked after the lock")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("nothing was ended in the Pod")
+	}
+	if h.count() != 1 || h.due() {
+		t.Errorf("%d resets, still to be done %v", h.count(), h.due())
+	}
+	h.do(http.MethodPost, "/lock", "")
+	h.put(t, `{"display_name": "newer"}`)
+	if h.count() != 2 {
+		t.Errorf("%d resets, want 2: a Pod whose lock is done was reset", h.count())
+	}
+}

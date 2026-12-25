@@ -1924,10 +1924,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			s.syncPodSpeech(ctx, pod, "")
 		}()
 	}
-	if updated.Locked {
-		s.podSSH.ClosePod(updated.ID)
-		s.ClosePodPreviewTunnels(updated.ID)
-		s.ClosePodCDPSessions(updated.ID)
+	if updated.Locked && s.deps.Vault != nil {
+		s.deps.Vault.FinishDue(updated.ID) // its time may have run out just now
 	}
 	if s.deps.Matrix != nil && updated.DisplayName != before.DisplayName {
 		s.deps.Matrix.Kick()
@@ -1938,9 +1936,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				log.Printf("ratchet [WARN] pod %s: apply its CPU and memory limits: %v", updated.Slug, aerr)
 			}
 		}
-		if updated.Locked {
-			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
-		} else if applies {
+		if !updated.Locked && applies {
 			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
 				failure := "failed to apply pod firewall"
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
