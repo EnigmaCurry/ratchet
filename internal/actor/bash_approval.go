@@ -348,12 +348,18 @@ func (e *Engine) refuseProtectedOutput(tc *toolCtx, file string) error {
 // bash_approvals row, sets tc.approvalOut, and returns the serialized
 // BashApprovalPrompt JSON with gated=true.
 func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPayload) (string, bool, error) {
+	promptJSON, gated, _, err := e.checkGate(tc, payload)
+	return promptJSON, gated, err
+}
+
+// checkGate also reports whether it was a rule that allowed the call.
+func (e *Engine) checkGate(tc *toolCtx, payload model.BashApprovalPayload) (promptJSON string, gated, byRule bool, err error) {
 	pod, err := e.podForGate(tc)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
-		return "", false, nil
+		return "", false, false, nil
 	}
 
 	policy := *pod.BashApprovalPolicy
@@ -369,15 +375,15 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		BotEnv:       tc.bot.Env,
 	})
 	if err != nil {
-		return "", false, fmt.Errorf("approval gate evaluation failed: %w", err)
+		return "", false, false, fmt.Errorf("approval gate evaluation failed: %w", err)
 	}
 	if dec.Action == bashgate.ActionAllow {
-		return "", false, nil
+		return "", false, dec.MatchedRulePattern != "", nil
 	}
 
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
-		return "", false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
+		return "", false, false, fmt.Errorf("approval gate is enabled but store does not support bash approvals")
 	}
 
 	// Synchronously expire any overdue pending row for this bot before creating
@@ -427,7 +433,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 		CreatedAt:     now,
 	})
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 
 	e.publishPodApprovalCountUpdate(tc.ctx, pod.ID)
@@ -435,7 +441,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 	prompt := apr.ToPrompt()
 	tc.approvalOut = &prompt
 	b, _ := json.Marshal(prompt)
-	return string(b), true, nil
+	return string(b), true, false, nil
 }
 
 // ResolveBashApproval processes an operator's Approve or Deny click for a
@@ -769,7 +775,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			}
 			output, runErr = e.executeApprovedPodServices(svcCtx, freshPod, apr.Payload)
 		case model.BashApprovalToolWriteFile, model.BashApprovalToolEditFile:
-			output, runErr = e.runFileWrite(turnCtx, freshPod, bot, apr.Payload)
+			output, runErr = e.runFileWrite(turnCtx, freshPod, bot, apr.Payload, true)
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
@@ -813,6 +819,11 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		e.setExecuting(p.ApprovalID, false)
 		if serr != nil {
 			return false, ranApproved, serr
+		}
+		if runErr != nil && model.IsFileWriteTool(apr.Payload.Tool) {
+			// The card says "approved" and nothing of how it went, which for a write is
+			// all there is to know: it now says that the write failed.
+			e.appendApprovalDecisionMessage(ctx, apr, model.BashApprovalVerdictFailed, apr.DecidedBy, now, runErr.Error(), "")
 		}
 	}
 	return executedOrOther, ranApproved, nil

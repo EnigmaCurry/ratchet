@@ -3570,6 +3570,16 @@ func (m *SandboxManager) WriteWorkspaceFile(ctx context.Context, pod model.Pod, 
 
 // WriteFile writes content under /workspace, streaming it over exec stdin.
 func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
+	return m.writeFile(ctx, pod, path, content, pathFollow)
+}
+
+// WriteFileExact is WriteFile for a path that was decided on: it writes to exactly that
+// path, or fails and changes nothing when a link is in it.
+func (m *SandboxManager) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return m.writeFile(ctx, pod, path, content, pathExact)
+}
+
+func (m *SandboxManager) writeFile(ctx context.Context, pod model.Pod, path, content, links string) error {
 	clean, err := validatePath(path, workspaceDir)
 	if err != nil {
 		return err
@@ -3582,7 +3592,7 @@ func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, con
 	if err != nil {
 		return err
 	}
-	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(content), len(content))
+	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(content), len(content), links)
 }
 
 // WriteFileBytesIfActive writes raw bytes to a /workspace file only when the
@@ -3620,7 +3630,7 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		return false, err
 	}
 	m.touchPod(pod)
-	if err := m.writeFileAtomic(ctx, ps.containerID, clean, bytes.NewReader(data), len(data)); err != nil {
+	if err := m.writeFileAtomic(ctx, ps.containerID, clean, bytes.NewReader(data), len(data), pathFollow); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -3628,6 +3638,15 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 
 // EditFile replaces all occurrences of target in a /workspace file.
 func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return m.editFile(ctx, pod, path, target, replacement, pathFollow)
+}
+
+// EditFileExact is to EditFile what WriteFileExact is to WriteFile.
+func (m *SandboxManager) EditFileExact(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return m.editFile(ctx, pod, path, target, replacement, pathExact)
+}
+
+func (m *SandboxManager) editFile(ctx context.Context, pod model.Pod, path, target, replacement, links string) error {
 	if target == "" {
 		return errors.New("sandbox: edit_file target is empty")
 	}
@@ -3643,6 +3662,11 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 	if err != nil {
 		return err
 	}
+	if links == pathExact { // so that the error is not one about the text behind a link
+		if err := m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(""), 0, pathCheck); err != nil {
+			return err
+		}
+	}
 	// Bounded (backlog #112); a missing file has no target, as before.
 	rd, err := m.readUserFile(ctx, containerID, clean, userFileEditMax, true, false)
 	if err != nil && !errors.Is(err, errUserFileMissing) {
@@ -3653,10 +3677,17 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 		return fmt.Errorf("sandbox: edit_file target not found in %s", path)
 	}
 	updated := strings.ReplaceAll(current, target, replacement)
-	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(updated), len(updated))
+	return m.writeFileAtomic(ctx, containerID, clean, strings.NewReader(updated), len(updated), links)
 }
 
-// atomicWriteScript (args PATH SIZE NONCE, data on stdin, run through
+// How atomicWriteScript treats links in the path.
+const (
+	pathFollow = ""      // writes through them
+	pathExact  = "exact" // refuses them
+	pathCheck  = "check" // as pathExact, but only looks
+)
+
+// atomicWriteScript (args PATH SIZE NONCE LINKS, data on stdin, run through
 // userShellExec) replaces a file so that no abort or cancel can leave it
 // truncated or half-written: the data goes to a temporary file next to the
 // target first, is checked to be exactly SIZE bytes (a stdin cut short by a
@@ -3673,10 +3704,44 @@ func (m *SandboxManager) EditFile(ctx context.Context, pod model.Pod, path, targ
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
 // removes the temporary file once it is ours.
+//
+// With LINKS=exact the data lands at PATH or nowhere. The script goes down to the folder
+// one step at a time, refusing links, and from then on names files relative to it, so that
+// a folder swapped later does not lead it elsewhere. It looks again just before the rename,
+// which replaces a link rather than following it (-T: also one to a folder). Nothing is
+// rewritten in place, as opening the file would follow a link and reach other hard links:
+// the latter are cut, and a file of another owner or in a folder without write access is
+// refused. What remains: a process of the bot that moves the folder itself (or one above it)
+// between that last look and the rename takes the write along.
 const atomicWriteScript = `# ratchet-atomic-write
-t=$1 n=$2 tmp=
+t=$1 n=$2 links=$4 tmp=
 fail() { [ -z "$tmp" ] || rm -f -- "$tmp"; printf '%s\n' "$*" >&2; exit 1; }
-if [ -L "$t" ]; then
+leads() {
+	r=$(readlink -f -- "$1") || r=
+	fail "$1 is not a plain path now, it leads to ${r:-another place}: only $1 itself was allowed, so nothing was written. To write there, ask for that path"
+}
+# readlink, not pwd -P: dash remembers what that said. The x keeps newlines at the end.
+in_dir() { [ "$(readlink -f -- . && echo x)" = "$1
+x" ]; }
+if [ -n "$links" ]; then
+	cd / || fail "cannot enter /"
+	at= rest=${t#/}
+	while :; do
+		c=${rest%%/*}
+		[ ! -L "./$c" ] || leads "$1"
+		[ "$c" != "$rest" ] || break
+		rest=${rest#*/}
+		if [ ! -e "./$c" ]; then
+			[ "$links" != check ] || exit 0
+			mkdir -- "./$c" || fail "cannot create $at/$c"
+		fi
+		cd -P "./$c" || fail "cannot enter $at/$c"
+		at=$at/$c
+		in_dir "$at" || leads "$1"
+	done
+	[ "$links" != check ] || exit 0
+	t=./$c # not resolved below: a link that comes from now on is refused at the end
+elif [ -L "$t" ]; then
 	r=$(readlink -f -- "$t") || r=
 	[ -n "$r" ] || fail "cannot resolve symlink $t"
 	t=$r
@@ -3702,19 +3767,29 @@ b=${t##*/}
 # A name too long to take the suffix within NAME_MAX (255 bytes) gets the
 # short form, which the sweep accepts too. Bytes, not characters: wc -c.
 if [ $(($(printf '%s' "$b" | wc -c))) -gt 200 ]; then b=; else b=.$b; fi
-if [ -w "$d" ]; then t1=$d/$b.ratchet-tmp-$$-$3; else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
-(set -C; : > "$t1") 2>/dev/null || fail "cannot create a temporary file for $t"
-tmp=$t1
-cat > "$tmp" || fail "cannot stage $t"
+if [ -w "$d" ]; then t1=$d/$b.ratchet-tmp-$$-$3; elif [ -n "$links" ]; then fail "no write access to the folder of $1"
+else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
+# Created and filled through one open, so that it cannot be swapped for a link in between.
+(set -C; { cat || exit 9; } > "$t1")
+case $? in
+0) tmp=$t1 ;;
+9) tmp=$t1; fail "cannot stage $t" ;;
+*) fail "cannot create a temporary file for $t" ;;
+esac
 got=$(($(wc -c < "$tmp"))) || fail "cannot size $tmp"
 [ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
 if [ -e "$t" ]; then
-	if [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
+	if [ -n "$links" ]; then
+		[ -O "$t" ] || fail "$1 belongs to another user"
+	elif [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
 	if [ -z "$inplace" ]; then
 		m=$(stat -c %a -- "$t") && chmod "$m" -- "$tmp" || fail "cannot copy the mode of $t"
 	fi
 fi
-if [ -n "$inplace" ]; then
+if [ -n "$links" ]; then
+	[ ! -L "$t" ] && in_dir "$at" || leads "$1"
+	mv -fT -- "$tmp" "$t" || fail "cannot rename over $1"
+elif [ -n "$inplace" ]; then
 	cat -- "$tmp" > "$t" || fail "cannot write $t"
 	rm -f -- "$tmp"
 else
@@ -3726,8 +3801,8 @@ fi
 // bytes on stdin: a userShellExec (an empty environment, so neither the
 // image's ENV nor the Pod's Env reaches the shell, and a per-call sentinel)
 // with a random 16-hex-digit nonce in the temporary file's name.
-func writeFileExec(path string, size int) ExecConfig {
-	ec := userShellExec(atomicWriteScript, path, strconv.Itoa(size), randomHex(8))
+func writeFileExec(path string, size int, links string) ExecConfig {
+	ec := userShellExec(atomicWriteScript, path, strconv.Itoa(size), randomHex(8), links)
 	ec.AttachStdin, ec.AttachStdout, ec.AttachStderr = true, true, true
 	return ec
 }
@@ -3736,8 +3811,8 @@ func writeFileExec(path string, size int) ExecConfig {
 // (atomicWriteScript): an aborted or cancelled write leaves the old file. It
 // succeeds only when the script exits 0 and its sentinel is on stdout: an
 // image ENV such as LD_TRACE_LOADED_OBJECTS makes sh exit 0 without running.
-func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path string, data io.Reader, size int) error {
-	ec := writeFileExec(path, size)
+func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path string, data io.Reader, size int, links string) error {
+	ec := writeFileExec(path, size, links)
 	execID, err := m.docker.CreateExec(ctx, containerID, ec)
 	if err != nil {
 		return err

@@ -1912,7 +1912,7 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		return "", "", 0
 	}
-	if strings.Contains(script, ".ratchet-tmp-$$") {
+	if strings.Contains(script, ".ratchet-tmp-$$") && !strings.Contains(script, "# ratchet-atomic-write") {
 		if len(cmd) < 5 {
 			return "", "sh: bad args", 1
 		}
@@ -1975,10 +1975,13 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		return f.runSecretWrite(cmd, stdin)
 	}
 	if strings.Contains(script, "# ratchet-atomic-write") {
-		// writeFileAtomic: sh -c SCRIPT sh PATH SIZE NONCE; a short stdin
+		// writeFileAtomic: sh -c SCRIPT sh PATH SIZE NONCE LINKS; a short stdin
 		// leaves the file as it was.
 		if len(cmd) < 7 {
 			return "", "sh: bad args", 1
+		}
+		if len(cmd) > 7 && cmd[7] == pathCheck {
+			return "", "", 0
 		}
 		n, _ := strconv.Atoi(cmd[5])
 		if len(stdin) != n {

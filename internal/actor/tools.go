@@ -908,22 +908,27 @@ func (e *Engine) gatedFileWrite(tc *toolCtx, w model.BashApprovalPayload) (strin
 	}
 	w.Command = bashgate.FileWriteCommand(w.Tool, w.FilePath)
 	w.Cwd = resolveToolCwd("", tc.bot.DefaultCwd)
-	promptJSON, gated, err := e.checkBashApprovalGate(tc, w)
+	promptJSON, gated, byRule, err := e.checkGate(tc, w)
 	if err != nil {
 		return "", err
 	}
 	if gated {
 		return promptJSON, nil
 	}
-	return e.runFileWrite(tc.ctx, tc.pod, tc.bot, w)
+	return e.runFileWrite(tc.ctx, tc.pod, tc.bot, w, byRule)
 }
 
-// runFileWrite does what w says and nothing else, now or after an approval.
-func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot, w model.BashApprovalPayload) (string, error) {
+// runFileWrite does what w says and nothing else, now or after an approval. With exact
+// (the owner or a rule allowed this path) it fails if a link leads the path elsewhere.
+func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot, w model.BashApprovalPayload, exact bool) (string, error) {
+	write, edit := e.deps.Sandbox.WriteFile, e.deps.Sandbox.EditFile
+	if exact {
+		write, edit = e.deps.Sandbox.WriteFileExact, e.deps.Sandbox.EditFileExact
+	}
 	path, result := w.FilePath, "Edit applied."
 	switch {
 	case w.Tool == model.BashApprovalToolEditFile:
-		if err := e.deps.Sandbox.EditFile(ctx, pod, path, w.EditTarget, w.EditReplacement); err != nil {
+		if err := edit(ctx, pod, path, w.EditTarget, w.EditReplacement); err != nil {
 			return "", err
 		}
 	case w.FileAppend:
@@ -937,12 +942,12 @@ func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot,
 			existing = nil
 		}
 		combined := string(existing) + w.FileContent
-		if err := e.deps.Sandbox.WriteFile(ctx, pod, path, combined); err != nil {
+		if err := write(ctx, pod, path, combined); err != nil {
 			return "", err
 		}
 		result = fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(w.FileContent), path, len(combined))
 	default:
-		if err := e.deps.Sandbox.WriteFile(ctx, pod, path, w.FileContent); err != nil {
+		if err := write(ctx, pod, path, w.FileContent); err != nil {
 			return "", err
 		}
 		result = fmt.Sprintf("Wrote %d bytes to %s.", len(w.FileContent), path)

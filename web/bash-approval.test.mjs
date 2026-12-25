@@ -866,10 +866,19 @@ test("the card of a file write shows the file and the change, and says what it l
   assert.match(edit, /in every place where it stands.*aria-label="Old text".*aria-label="New text".*The new text is empty/s);
 
   const cut = card({ file_texts: [{ kind: "content", text: "a".repeat(8000), chars: 9000, cut: 1000, lines: 1 }] });
-  assert.match(cut, /The new content is longer than this box: 1 line, 9000 characters\. The last 1000 characters are NOT shown/);
+  assert.match(cut, /The new content is longer than this box: 1 line, 9000 characters\. The last 1000 characters are NOT shown, and Approve covers them too\.<\/div>/);
   assert.match(card({ file_texts: [{ kind: "content", text: "a\u202eb", chars: 3, lines: 1 }] }), /Contains hidden characters.*\\u202E/s);
   assert.match(card({ opaque: true, can_always_allow: false, file_texts: [] }), /no rule can allow this write/);
   assert.match(card({ mode: "all", can_always_allow: false, file_texts: [] }), /rules do not count then\. Approve writes it once/);
+});
+
+test("an approved file write that failed says so, on the card and in the timeline", () => {
+  const msg = (verdict, extra = {}) => ({ event_type: "bash_approval_decision", content: JSON.stringify({ approval_id: "a1", tool: "write_file", command: "write_file /workspace/.npmrc", verdict, who: "alice", ...extra }) });
+  const failed = { reason: "it leads to /workspace/<x>" };
+  const { decisionsById } = computeBashApprovalState({ messages: [msg("approved"), msg("failed", failed)] });
+  const info = formatDecisionBadge(decisionsById.get("a1"));
+  assert.deepEqual(info, { label: "Approved by alice, but the write failed", cls: "danger", detail: "Error: it leads to /workspace/<x>" });
+  assert.match(renderBashApprovalCardHTML({ id: "a1", tool: "write_file", file_path: "/workspace/.npmrc", file_texts: [] }, { decision: decisionsById.get("a1") }), /but the write failed/);
 });
 
 test("a rule for a file tool says whether it counts", () => {

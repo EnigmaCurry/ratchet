@@ -1733,6 +1733,10 @@ func (s *r4FreshServicesSandbox) WriteFile(_ context.Context, _ model.Pod, path,
 	return nil
 }
 
+func (s *r4FreshServicesSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return s.WriteFile(ctx, pod, path, content)
+}
+
 func (s *r4FreshServicesSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
 	return podsvc.Status{PodID: pod.ID, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ContainerRunning: true}, nil
 }

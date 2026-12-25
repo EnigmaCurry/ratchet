@@ -1229,6 +1229,10 @@ func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, pat
 func (f *fakeSandbox) EditFile(context.Context, model.Pod, string, string, string) error {
 	return nil
 }
+func (f *fakeSandbox) WriteFileExact(context.Context, model.Pod, string, string) error { return nil }
+func (f *fakeSandbox) EditFileExact(context.Context, model.Pod, string, string, string) error {
+	return nil
+}
 func (f *fakeSandbox) ReadRawFileIfActive(context.Context, model.Pod, string) (string, bool, error) {
 	return "", false, nil
 }

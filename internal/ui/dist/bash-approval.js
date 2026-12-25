@@ -1388,6 +1388,12 @@ export function formatDecisionBadge(decision) {
         cls: "warn",
         detail: "",
       };
+    case "failed":
+      return {
+        label: `Approved by ${who}, but the write failed`,
+        cls: "danger",
+        detail: decision.reason ? `Error: ${decision.reason}` : "",
+      };
     case "cancelled":
       return {
         label: "Cancelled",

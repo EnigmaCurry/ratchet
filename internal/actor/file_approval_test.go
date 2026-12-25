@@ -450,6 +450,77 @@ func TestFileApprovalLockAfterApproval(t *testing.T) {
 	}
 }
 
+// TestFileWriteExact: a write that the owner or a rule allowed is for that path only. If a
+// link has come in between, nothing is written, the bot is told, and the card says so.
+func TestFileWriteExact(t *testing.T) {
+	const old = "OLD\n"
+	calls := map[string]model.ToolCall{"write": writeCall(sshConfig, "NEW", false), "append": writeCall(sshConfig, "NEW", true), "edit": editCall(sshConfig, "OLD", "NEW")}
+	writes := func(g *fileGate) []string {
+		g.sandbox.mu.Lock()
+		defer g.sandbox.mu.Unlock()
+		return g.sandbox.exactWrites
+	}
+	failed := func(t *testing.T, g *fileGate) (list []model.BashApprovalDecision) {
+		msgs, err := g.st.ListMessagesAfterSeq(context.Background(), g.bot.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range msgs {
+			var d model.BashApprovalDecision
+			if m.EventType == model.EventBashApprovalDecision && json.Unmarshal([]byte(m.Content), &d) == nil && d.Verdict == model.BashApprovalVerdictFailed {
+				list = append(list, d)
+			}
+		}
+		return list
+	}
+	for name, call := range calls {
+		for _, link := range []bool{false, true} {
+			for _, by := range []string{"owner", "rule"} {
+				var rules []model.BashApprovalRule
+				if by == "rule" {
+					rules = append(rules, model.BashApprovalRule{Action: "allow", Pattern: call.Function.Name + " " + sshConfig})
+				}
+				g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy(rules...)}, nil)
+				g.put(sshConfig, old)
+				swap := func() {
+					if link {
+						g.sandbox.mu.Lock()
+						g.sandbox.links = map[string]string{sshConfig: "/workspace/other"}
+						g.sandbox.mu.Unlock()
+					}
+				}
+				id := ""
+				if by == "owner" {
+					g.say(t, model.BotStateWaitingInput, call)
+					id = g.one(t).ID
+					swap()
+					g.resolve(t, model.BashApprovalActionRequest{Decision: "approve"})
+				} else {
+					swap()
+					g.say(t, model.BotStateSleeping, call)
+				}
+				s, _ := g.file(sshConfig)
+				if len(writes(g)) != 1 || link != (s == old) {
+					t.Errorf("%s by %s, link %v: content %q, exact writes %q", name, by, link, s, writes(g))
+				}
+				if told := strings.Contains(g.told(t), "error: sandbox: write "+sshConfig+" failed (exit 1): it leads to /workspace/other"); told != link {
+					t.Errorf("%s by %s, link %v: told %v\n%s", name, by, link, told, g.told(t))
+				}
+				marks := failed(t, g)
+				if want := link && by == "owner"; want != (len(marks) == 1) || want && (marks[0].ApprovalID != id || !strings.Contains(marks[0].Reason, "it leads to")) {
+					t.Errorf("%s by %s, link %v: marked %+v", name, by, link, marks)
+				}
+			}
+		}
+	}
+
+	g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+	g.say(t, model.BotStateSleeping, writeCall("/workspace/a.go", "OLD", false), editCall("/workspace/a.go", "OLD", "NEW"))
+	if s, _ := g.file("/workspace/a.go"); s != "NEW" || len(writes(g)) != 0 {
+		t.Errorf("an ordinary write: %q, exact %q", s, writes(g))
+	}
+}
+
 type unreadableSandbox struct {
 	*fakeSandbox
 	err error

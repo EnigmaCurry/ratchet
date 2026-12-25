@@ -458,6 +458,11 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 	}
 }
 
+// BashApprovalVerdictFailed is the verdict of a second decision message, behind that of the
+// approval: the approved file write failed. It is no status of the approval, which is
+// executed.
+const BashApprovalVerdictFailed = "failed"
+
 // BashApprovalDecision is stored as JSON in a role="system",
 // event_type="bash_approval_decision" message to record every approval decision
 // in the bot's durable timeline.
@@ -467,7 +472,7 @@ type BashApprovalDecision struct {
 	Command            string    `json:"command"`
 	Cwd                string    `json:"cwd"`
 	Background         bool      `json:"background,omitempty"`
-	Verdict            string    `json:"verdict"` // "approved" | "denied" | "expired" | "cancelled"
+	Verdict            string    `json:"verdict"` // "approved" | "denied" | "expired" | "cancelled" | "failed"
 	Who                string    `json:"who"`
 	When               time.Time `json:"when"`
 	Reason             string    `json:"reason,omitempty"`

@@ -147,6 +147,12 @@ func (m *memSandbox) WriteFileBytesIfActive(_ context.Context, pod model.Pod, pa
 	m.files[pod.ID+":"+path] = string(data)
 	return true, nil
 }
+func (m *memSandbox) WriteFileExact(ctx context.Context, pod model.Pod, path, content string) error {
+	return m.WriteFile(ctx, pod, path, content)
+}
+func (m *memSandbox) EditFileExact(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return m.EditFile(ctx, pod, path, target, replacement)
+}
 func (m *memSandbox) EditFile(_ context.Context, pod model.Pod, path, target, replacement string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
