@@ -588,18 +588,18 @@ func (s *SQLiteStore) CountPendingBashApprovalsByPodMap(ctx context.Context, now
 // ApproveBashApproval atomically transitions a pending, non-expired approval
 // belonging to botID to "approved", checking optional expectedHash and
 // verifying the unsealed payload's canonical command hash.
-func (s *SQLiteStore) ApproveBashApproval(ctx context.Context, id, botID, decidedBy, expectedHash, alwaysAllowPattern string, now time.Time) (model.BashApproval, error) {
-	return s.decideBashApproval(ctx, id, botID, model.BashApprovalStatusApproved, decidedBy, expectedHash, "", alwaysAllowPattern, now)
+func (s *SQLiteStore) ApproveBashApproval(ctx context.Context, id, botID, decidedBy, expectedHash, alwaysAllowPattern string, now time.Time, record model.BashApprovalRecorder) (model.BashApproval, error) {
+	return s.decideBashApproval(ctx, id, botID, model.BashApprovalStatusApproved, decidedBy, expectedHash, "", alwaysAllowPattern, now, record)
 }
 
 // DenyBashApproval atomically transitions a pending, non-expired approval
 // belonging to botID to "denied" and records the optional reason inside the
 // (sealed on encrypted Pods) payload.
-func (s *SQLiteStore) DenyBashApproval(ctx context.Context, id, botID, decidedBy, reason string, now time.Time) (model.BashApproval, error) {
-	return s.decideBashApproval(ctx, id, botID, model.BashApprovalStatusDenied, decidedBy, "", reason, "", now)
+func (s *SQLiteStore) DenyBashApproval(ctx context.Context, id, botID, decidedBy, reason string, now time.Time, record model.BashApprovalRecorder) (model.BashApproval, error) {
+	return s.decideBashApproval(ctx, id, botID, model.BashApprovalStatusDenied, decidedBy, "", reason, "", now, record)
 }
 
-func (s *SQLiteStore) decideBashApproval(ctx context.Context, id, botID, targetStatus, decidedBy, expectedHash, denyReason, alwaysAllowPattern string, now time.Time) (model.BashApproval, error) {
+func (s *SQLiteStore) decideBashApproval(ctx context.Context, id, botID, targetStatus, decidedBy, expectedHash, denyReason, alwaysAllowPattern string, now time.Time, record model.BashApprovalRecorder) (model.BashApproval, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.BashApproval{}, err
@@ -670,14 +670,47 @@ func (s *SQLiteStore) decideBashApproval(ctx context.Context, id, botID, targetS
 	if n, _ := res.RowsAffected(); n != 1 {
 		return model.BashApproval{}, model.ErrBashApprovalNotPending
 	}
-	if err := tx.Commit(); err != nil {
-		return model.BashApproval{}, err
-	}
-
 	raw.status = targetStatus
 	raw.decidedBy = decidedBy
 	raw.decidedAt = nowNanos
-	return raw.toModel(payload), nil
+	apr := raw.toModel(payload)
+	if err := writeApprovalRecord(ctx, tx, apr, record, encFlag, dek); err != nil {
+		return model.BashApproval{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.BashApproval{}, err
+	}
+	return apr, nil
+}
+
+// writeApprovalRecord writes what record makes of apr, sealed with dek if encFlag is set.
+func writeApprovalRecord(ctx context.Context, tx *sql.Tx, apr model.BashApproval, record model.BashApprovalRecorder, encFlag bool, dek []byte) error {
+	if record == nil {
+		return nil
+	}
+	rec := record(apr)
+	if rec == nil {
+		return nil
+	}
+	if rec.Event != nil {
+		payload, err := string(rec.Event.Payload), error(nil)
+		if encFlag {
+			if payload, err = vault.SealPodText(dek, apr.PodID, "mailbox.payload", payload); err != nil {
+				return err
+			}
+		}
+		if err := insertEvent(ctx, tx, *rec.Event, payload); err != nil {
+			return err
+		}
+	}
+	for i, msg := range rec.Messages {
+		saved, err := storeWithEvents(ctx, tx, msg, encFlag, dek)
+		if err != nil {
+			return err
+		}
+		rec.Messages[i] = saved
+	}
+	return nil
 }
 
 // ClaimApprovedBashApprovalForRun atomically transitions an "approved" row to
@@ -748,20 +781,51 @@ func (s *SQLiteStore) MarkBashApprovalExecuted(ctx context.Context, id string) e
 }
 
 // MarkBashApprovalInterrupted transitions a running approval to interrupted
-// during crash recovery (never re-executes).
-func (s *SQLiteStore) MarkBashApprovalInterrupted(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE bash_approvals SET status = ? WHERE id = ? AND status = ?`,
-		model.BashApprovalStatusInterrupted, id, model.BashApprovalStatusRunning,
-	)
-	return err
+// during crash recovery (never re-executes). On a locked encrypted Pod it returns
+// model.ErrPodLocked and leaves the row, so that this is done at unlock.
+func (s *SQLiteStore) MarkBashApprovalInterrupted(ctx context.Context, id string, record model.BashApprovalRecorder) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	raw, err := scanRawBashApproval(tx.QueryRowContext(ctx, `SELECT `+bashApprovalColumns+` FROM bash_approvals WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if raw.status != model.BashApprovalStatusRunning {
+		return model.ErrBashApprovalNotApproved
+	}
+	var encInt int
+	if err := tx.QueryRowContext(ctx, `SELECT encrypted FROM pods WHERE id = ?`, raw.podID).Scan(&encInt); err != nil {
+		return err
+	}
+	encFlag, dek, err := s.resolveDEK(raw.podID, encInt != 0)
+	if err != nil {
+		return err
+	}
+	defer vault.ZeroBytes(dek)
+	payload, err := openApprovalPayload(encFlag, dek, raw.podID, raw.payloadRaw)
+	if err != nil {
+		return err
+	}
+	raw.status = model.BashApprovalStatusInterrupted
+	if _, err := tx.ExecContext(ctx, `UPDATE bash_approvals SET status = ? WHERE id = ?`, raw.status, id); err != nil {
+		return err
+	}
+	if err := writeApprovalRecord(ctx, tx, raw.toModel(payload), record, encFlag, dek); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ExpireBashApproval atomically transitions a pending approval whose
 // expires_at <= now to "expired" (decided_by = "system:timeout") and returns
 // the unsealed approval. On a locked encrypted Pod it returns model.ErrPodLocked
 // without mutating the row so expiry completes on unlock.
-func (s *SQLiteStore) ExpireBashApproval(ctx context.Context, id string, now time.Time) (model.BashApproval, bool, error) {
+func (s *SQLiteStore) ExpireBashApproval(ctx context.Context, id string, now time.Time, record model.BashApprovalRecorder) (model.BashApproval, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return model.BashApproval{}, false, err
@@ -808,14 +872,17 @@ func (s *SQLiteStore) ExpireBashApproval(ctx context.Context, id string, now tim
 	if n, _ := res.RowsAffected(); n != 1 {
 		return model.BashApproval{}, false, nil
 	}
-	if err := tx.Commit(); err != nil {
-		return model.BashApproval{}, false, err
-	}
-
 	raw.status = model.BashApprovalStatusExpired
 	raw.decidedBy = "system:timeout"
 	raw.decidedAt = nowNanos
-	return raw.toModel(payload), true, nil
+	apr := raw.toModel(payload)
+	if err := writeApprovalRecord(ctx, tx, apr, record, encFlag, dek); err != nil {
+		return model.BashApproval{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.BashApproval{}, false, err
+	}
+	return apr, true, nil
 }
 
 // ListExpiredPendingBashApprovalRefs returns lock-safe references to pending

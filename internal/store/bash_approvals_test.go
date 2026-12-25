@@ -301,18 +301,18 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 		t.Fatalf("HasPending locked = (%v, %v), want (true, nil)", has, err)
 	}
 	// Expiry while locked returns ErrPodLocked and leaves row pending.
-	if _, expired, err := st.ExpireBashApproval(ctx, apr.ID, exp.Add(time.Minute)); !errors.Is(err, model.ErrPodLocked) || expired {
+	if _, expired, err := st.ExpireBashApproval(ctx, apr.ID, exp.Add(time.Minute), nil); !errors.Is(err, model.ErrPodLocked) || expired {
 		t.Fatalf("ExpireBashApproval locked = (%v, %v), want ErrPodLocked", expired, err)
 	}
 
 	// Unlock again.
 	kr.unlock(pod.ID, dek)
 	// Hash mismatch rejected.
-	if _, err := st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", "deadbeef", "", now.Add(time.Minute)); !errors.Is(err, model.ErrBashApprovalHashMismatch) {
+	if _, err := st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", "deadbeef", "", now.Add(time.Minute), nil); !errors.Is(err, model.ErrBashApprovalHashMismatch) {
 		t.Fatalf("Approve hash mismatch = %v, want ErrBashApprovalHashMismatch", err)
 	}
 	// Late approve after expires_at refused!
-	if _, err := st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", apr.CommandSHA256, "", exp.Add(time.Second)); !errors.Is(err, model.ErrBashApprovalExpired) {
+	if _, err := st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", apr.CommandSHA256, "", exp.Add(time.Second), nil); !errors.Is(err, model.ErrBashApprovalExpired) {
 		t.Fatalf("Approve after expiry = %v, want ErrBashApprovalExpired", err)
 	}
 
@@ -326,9 +326,9 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 			defer wg.Done()
 			var rerr error
 			if idx%2 == 0 {
-				_, rerr = st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", apr.CommandSHA256, "", now.Add(time.Minute))
+				_, rerr = st.ApproveBashApproval(ctx, apr.ID, bot.ID, "alice", apr.CommandSHA256, "", now.Add(time.Minute), nil)
 			} else {
-				_, rerr = st.DenyBashApproval(ctx, apr.ID, bot.ID, "alice", "nope", now.Add(time.Minute))
+				_, rerr = st.DenyBashApproval(ctx, apr.ID, bot.ID, "alice", "nope", now.Add(time.Minute), nil)
 			}
 			if rerr == nil {
 				mu.Lock()
@@ -362,7 +362,7 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval apr2: %v", err)
 	}
-	if _, err := st.ApproveBashApproval(ctx, apr2.ID, task.ID, "alice", apr2.CommandSHA256, "rm -rf /workspace/*", now.Add(time.Minute)); err != nil {
+	if _, err := st.ApproveBashApproval(ctx, apr2.ID, task.ID, "alice", apr2.CommandSHA256, "rm -rf /workspace/*", now.Add(time.Minute), nil); err != nil {
 		t.Fatalf("Approve apr2: %v", err)
 	}
 	claimed, err := st.ClaimApprovedBashApprovalForRun(ctx, apr2.ID, task.ID)
@@ -388,7 +388,7 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval apr3: %v", err)
 	}
-	expApr, didExpire, err := st.ExpireBashApproval(ctx, apr3.ID, exp.Add(time.Minute))
+	expApr, didExpire, err := st.ExpireBashApproval(ctx, apr3.ID, exp.Add(time.Minute), nil)
 	if err != nil || !didExpire || expApr.Status != model.BashApprovalStatusExpired || expApr.DecidedBy != "system:timeout" {
 		t.Fatalf("ExpireBashApproval = (%+v, %v, %v)", expApr, didExpire, err)
 	}
@@ -441,5 +441,128 @@ func TestBashApprovalsLifecycleRacesEncryptionAndCleanup(t *testing.T) {
 	_ = st.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM bash_approvals WHERE pod_id = ?`, pod.ID).Scan(&rem)
 	if rem != 0 {
 		t.Fatalf("ResetPodHistory left %d bash_approvals rows", rem)
+	}
+}
+
+// What a decision leaves is stored with it, sealed on an encrypted Pod. If it cannot be
+// stored, or the key is gone, nothing is decided.
+func TestBashApprovalRecord(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "approvals.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	kr := &staticKeyring{keys: map[string][]byte{}}
+	st.SetKeyring(kr)
+	pod, err := st.CreatePod(ctx, model.Pod{ID: "p1", OwnerUserID: "u1", Slug: "p1", Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek := []byte(strings.Repeat("k", 32))
+	kr.unlock(pod.ID, dek)
+	if _, err := st.CreateBot(ctx, model.Bot{ID: "b1", PodID: pod.ID, Name: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	exp := now.Add(time.Minute)
+	for _, c := range []struct {
+		name   string
+		status string // before the decision
+		decide func(id string, rec model.BashApprovalRecorder) error
+		want   string
+	}{
+		{"deny", model.BashApprovalStatusPending, func(id string, rec model.BashApprovalRecorder) error {
+			_, err := st.DenyBashApproval(ctx, id, "b1", "u1", "SECRET reason", now, rec)
+			return err
+		}, model.BashApprovalStatusDenied},
+		{"approve", model.BashApprovalStatusPending, func(id string, rec model.BashApprovalRecorder) error {
+			_, err := st.ApproveBashApproval(ctx, id, "b1", "u1", "", "", now, rec)
+			return err
+		}, model.BashApprovalStatusApproved},
+		{"expire", model.BashApprovalStatusPending, func(id string, rec model.BashApprovalRecorder) error {
+			_, _, err := st.ExpireBashApproval(ctx, id, exp.Add(time.Second), rec)
+			return err
+		}, model.BashApprovalStatusExpired},
+		{"interrupt", model.BashApprovalStatusRunning, func(id string, rec model.BashApprovalRecorder) error {
+			return st.MarkBashApprovalInterrupted(ctx, id, rec)
+		}, model.BashApprovalStatusInterrupted},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := model.BashApprovalPayload{Tool: "bash", Command: "echo SECRET", Cwd: "/workspace"}
+			apr, err := st.CreateBashApproval(ctx, model.BashApproval{PodID: "p1", BotID: "b1", Status: c.status, ExpiresAt: &exp,
+				CommandSHA256: model.ComputeBashApprovalHash("p1", "b1", p), Payload: p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evID := "ev-" + c.name
+			count := func() (n int) {
+				if err := st.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM mailbox_events) + (SELECT count(*) FROM messages)`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			var rec model.BashApprovalRecord
+			record := func(got model.BashApproval) *model.BashApprovalRecord {
+				if got.Status != c.want || got.Payload.Command != p.Command {
+					t.Errorf("recorded for %q of status %q, want %s", got.Payload.Command, got.Status, c.want)
+				}
+				rec = model.BashApprovalRecord{
+					Messages: []model.Message{{BotID: "b1", PodID: "p1", Role: "user", Content: "SECRET notice", OfEvent: evID}},
+					Event:    &model.MailboxEvent{ID: evID, BotID: "b1", PodID: "p1", EventType: model.EventBashApprovalResponse, Payload: []byte(`{"content":"SECRET notice"}`), Status: model.MailboxPending, CreatedAt: now},
+				}
+				return &rec
+			}
+			unchanged := func(why string, err error, before int) {
+				t.Helper()
+				var status string
+				if serr := st.db.QueryRowContext(ctx, `SELECT status FROM bash_approvals WHERE id = ?`, apr.ID).Scan(&status); serr != nil {
+					t.Fatal(serr)
+				}
+				if err == nil || status != c.status || count() != before {
+					t.Errorf("%s: err = %v, status %q, %d rows more; want an error, %s and 0", why, err, status, count()-before, c.status)
+				}
+			}
+			before := count()
+			kr.lock("p1")
+			err = c.decide(apr.ID, record)
+			unchanged("locked", err, before)
+			if !errors.Is(err, model.ErrPodLocked) {
+				t.Errorf("locked: %v", err)
+			}
+			kr.unlock("p1", dek)
+			for _, table := range []string{"messages", "mailbox_events"} {
+				if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER broken BEFORE INSERT ON `+table+` BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
+					t.Fatal(err)
+				}
+				unchanged(table, c.decide(apr.ID, record), before)
+				if _, err := st.db.ExecContext(ctx, `DROP TRIGGER broken`); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := c.decide(apr.ID, record); err != nil {
+				t.Fatal(err)
+			}
+			var payload, content string
+			if err := st.db.QueryRowContext(ctx, `SELECT e.payload_json, m.content FROM mailbox_events e, messages m WHERE e.id = ? AND m.seq = ?`, evID, rec.Messages[0].Seq).Scan(&payload, &content); err != nil {
+				t.Fatal(err)
+			}
+			for _, raw := range []string{payload, content} {
+				if !strings.HasPrefix(raw, "enc:v1:") {
+					t.Errorf("not sealed: %q", raw)
+				}
+			}
+			ev, err := st.ClaimNextMailbox(ctx, "b1")
+			if err != nil || ev == nil || ev.ID != evID || !strings.Contains(string(ev.Payload), `"already_appended":true`) || !strings.Contains(string(ev.Payload), "SECRET notice") {
+				t.Errorf("event %+v, %v", ev, err)
+			}
+			if err := c.decide(apr.ID, func(model.BashApproval) *model.BashApprovalRecord {
+				t.Error("recorded twice")
+				return nil
+			}); err == nil && c.name != "expire" {
+				t.Error("decided twice")
+			}
+		})
 	}
 }

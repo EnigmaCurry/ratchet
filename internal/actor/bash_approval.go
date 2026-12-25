@@ -11,6 +11,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+	"github.com/google/uuid"
 )
 
 // ErrBashApprovalOwnerRequired is returned when a non-owner attempts to use
@@ -448,13 +449,20 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		if rerr != nil {
 			return model.BashApprovalActionResponse{}, rerr
 		}
-		denied, derr := aprStore.DenyBashApproval(ctx, approvalID, bot.ID, who, reason, now)
+		// In one with the decision: if the Pod is locked now, either the card stays open
+		// or the bot is told at unlock.
+		var rec model.BashApprovalRecord
+		denied, derr := aprStore.DenyBashApproval(ctx, approvalID, bot.ID, who, reason, now, func(apr model.BashApproval) *model.BashApprovalRecord {
+			rec.Messages = []model.Message{approvalDecisionMessage(apr, apr.Status, who, now, reason, "")}
+			e.addRefusal(&rec, pod, apr, who, formatDenyNotice(apr, who, reason), now)
+			return &rec
+		})
 		if derr != nil {
 			return model.BashApprovalActionResponse{}, derr
 		}
-		e.appendApprovalDecisionMessage(ctx, pod, bot, denied, model.BashApprovalStatusDenied, who, now, reason, "")
+		e.publishApprovalRecord(&rec)
 		e.publishPodApprovalCountUpdate(ctx, pod.ID)
-		e.enqueueApprovalRefusalWake(ctx, pod, bot, denied, formatDenyNotice(denied, who, reason), now)
+		e.wake(bot.ID)
 		return model.BashApprovalActionResponse{
 			ApprovalID: denied.ID,
 			Status:     model.BashApprovalStatusDenied,
@@ -492,10 +500,19 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		}
 	}
 
-	approved, aerr := aprStore.ApproveBashApproval(ctx, approvalID, bot.ID, who, strings.TrimSpace(req.CommandSHA256), alwaysPattern, now)
+	var rec model.BashApprovalRecord
+	approved, aerr := aprStore.ApproveBashApproval(ctx, approvalID, bot.ID, who, strings.TrimSpace(req.CommandSHA256), alwaysPattern, now, func(apr model.BashApproval) *model.BashApprovalRecord {
+		ev := approvalEvent(apr, who, now)
+		rec.Event = &ev
+		if !req.AlwaysAllow { // otherwise the policy decides what it says
+			rec.Messages = []model.Message{approvalDecisionMessage(apr, apr.Status, who, now, "", "")}
+		}
+		return &rec
+	})
 	if aerr != nil {
 		return model.BashApprovalActionResponse{}, aerr
 	}
+	e.publishApprovalRecord(&rec)
 
 	var updatedPolicy *model.PodBashApprovalPolicy
 	if req.AlwaysAllow && alwaysPattern != "" {
@@ -515,11 +532,11 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		}
 	}
 
-	e.appendApprovalDecisionMessage(ctx, pod, bot, approved, model.BashApprovalStatusApproved, who, now, "", alwaysPattern)
-	e.publishPodApprovalCountUpdate(ctx, pod.ID)
-	if err := e.enqueueApprovedExecutionWake(ctx, pod, bot, approved, now); err != nil {
-		return model.BashApprovalActionResponse{}, err
+	if req.AlwaysAllow {
+		e.appendApprovalDecisionMessage(ctx, approved, approved.Status, who, now, "", alwaysPattern)
 	}
+	e.publishPodApprovalCountUpdate(ctx, pod.ID)
+	e.wake(bot.ID)
 
 	return model.BashApprovalActionResponse{
 		ApprovalID:         approved.ID,
@@ -529,7 +546,8 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 	}, nil
 }
 
-func (e *Engine) appendApprovalDecisionMessage(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, verdict, who string, when time.Time, reason, alwaysAllowPattern string) {
+// approvalDecisionMessage is the row that shows a decision in the bot's log.
+func approvalDecisionMessage(apr model.BashApproval, verdict, who string, when time.Time, reason, alwaysAllowPattern string) model.Message {
 	dec := model.BashApprovalDecision{
 		ApprovalID:         apr.ID,
 		Tool:               apr.Payload.Tool,
@@ -543,9 +561,9 @@ func (e *Engine) appendApprovalDecisionMessage(ctx context.Context, pod model.Po
 		AlwaysAllowPattern: alwaysAllowPattern,
 	}
 	raw, _ := json.Marshal(dec)
-	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
-		BotID:     bot.ID,
-		PodID:     pod.ID,
+	return model.Message{
+		BotID:     apr.BotID,
+		PodID:     apr.PodID,
 		Role:      "system",
 		EventType: model.EventBashApprovalDecision,
 		Sender:    who,
@@ -553,80 +571,70 @@ func (e *Engine) appendApprovalDecisionMessage(ctx context.Context, pod model.Po
 		HopCount:  apr.Payload.HopCount,
 		Content:   string(raw),
 		CreatedAt: when.UTC(),
-	})
+	}
+}
+
+func (e *Engine) appendApprovalDecisionMessage(ctx context.Context, apr model.BashApproval, verdict, who string, when time.Time, reason, alwaysAllowPattern string) {
+	saved, err := e.deps.Store.AppendMessage(ctx, approvalDecisionMessage(apr, verdict, who, when, reason, alwaysAllowPattern))
 	if err == nil {
-		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		e.publish(model.SSEEvent{Type: "message_created", PodID: apr.PodID, BotID: apr.BotID, Payload: saved})
 	}
 }
 
-func (e *Engine) enqueueApprovedExecutionWake(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, now time.Time) error {
-	wake := apr.Payload.WakeSource
+// approvalEvent is the event that wakes the bot for a decided approval, of which
+// decidedBy is what it is told.
+func approvalEvent(apr model.BashApproval, decidedBy string, now time.Time) model.MailboxEvent {
 	payload, _ := json.Marshal(inboxPayload{
-		Sender:             apr.DecidedBy,
-		AlreadyAppended:    true, // execution output message will be appended by runTurn after running
-		ApprovalID:         apr.ID,
-		ApprovalDecision:   model.BashApprovalStatusApproved,
-		ApprovalWakeSource: &wake,
-		ApprovalRequester:  apr.Payload.Requester,
-	})
-	_, err := e.deps.Store.EnqueueMailbox(ctx, model.MailboxEvent{
-		BotID:     bot.ID,
-		PodID:     pod.ID,
-		EventType: model.EventBashApprovalResponse,
-		Payload:   payload,
-		ChainID:   apr.Payload.ChainID,
-		HopCount:  apr.Payload.HopCount,
-		Status:    model.MailboxPending,
-		CreatedAt: now,
-	})
-	if err != nil {
-		return err
-	}
-	e.wake(bot.ID)
-	return nil
-}
-
-func (e *Engine) enqueueApprovalRefusalWake(ctx context.Context, pod model.Pod, bot model.Bot, apr model.BashApproval, body string, now time.Time) {
-	envelope := formatEnvelope(model.EventBashApprovalResponse, pod.Slug, apr.DecidedBy, "", "", false, apr.Payload.HopCount, e.maxHops(), "", "", "", now, body)
-	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
-		BotID:     bot.ID,
-		PodID:     pod.ID,
-		Role:      "user",
-		EventType: model.EventBashApprovalResponse,
-		Sender:    apr.DecidedBy,
-		ChainID:   apr.Payload.ChainID,
-		HopCount:  apr.Payload.HopCount,
-		Content:   envelope,
-		CreatedAt: now,
-	})
-	if err != nil {
-		return
-	}
-	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
-
-	wake := apr.Payload.WakeSource
-	payload, _ := json.Marshal(inboxPayload{
-		Content:            envelope,
-		Sender:             apr.DecidedBy,
-		AlreadyAppended:    true,
-		MessageSeq:         saved.Seq,
+		Sender:             decidedBy,
+		AlreadyAppended:    true, // for an approved command runTurn appends the output
 		ApprovalID:         apr.ID,
 		ApprovalDecision:   apr.Status,
-		ApprovalWakeSource: &wake,
+		ApprovalWakeSource: &apr.Payload.WakeSource,
 		ApprovalRequester:  apr.Payload.Requester,
 	})
-	_, err = e.deps.Store.EnqueueMailbox(ctx, model.MailboxEvent{
-		BotID:     bot.ID,
-		PodID:     pod.ID,
+	return model.MailboxEvent{
+		ID:        uuid.NewString(),
+		BotID:     apr.BotID,
+		PodID:     apr.PodID,
 		EventType: model.EventBashApprovalResponse,
 		Payload:   payload,
 		ChainID:   apr.Payload.ChainID,
 		HopCount:  apr.Payload.HopCount,
 		Status:    model.MailboxPending,
 		CreatedAt: now,
-	})
-	if e.noteIfDropped(pod, bot, err) == nil {
-		e.wake(bot.ID)
+	}
+}
+
+// approvalNotice is the message that tells the bot what became of an approval.
+func (e *Engine) approvalNotice(pod model.Pod, apr model.BashApproval, decidedBy, body string, now time.Time) model.Message {
+	return model.Message{
+		BotID:     apr.BotID,
+		PodID:     apr.PodID,
+		Role:      "user",
+		EventType: model.EventBashApprovalResponse,
+		Sender:    decidedBy,
+		ChainID:   apr.Payload.ChainID,
+		HopCount:  apr.Payload.HopCount,
+		Content:   formatEnvelope(model.EventBashApprovalResponse, pod.Slug, decidedBy, "", "", false, apr.Payload.HopCount, e.maxHops(), "", "", "", now, body),
+		CreatedAt: now,
+	}
+}
+
+// addRefusal adds to rec the notice that a command did not run, and the event for it.
+func (e *Engine) addRefusal(rec *model.BashApprovalRecord, pod model.Pod, apr model.BashApproval, decidedBy, body string, now time.Time) {
+	ev := approvalEvent(apr, decidedBy, now)
+	notice := e.approvalNotice(pod, apr, decidedBy, body, now)
+	// The payload carries the text too: compaction can take the message out of the prompt.
+	p := parseInboxPayload(ev.Payload)
+	p.Content = notice.Content
+	ev.Payload, _ = json.Marshal(p)
+	notice.OfEvent = ev.ID
+	rec.Messages, rec.Event = append(rec.Messages, notice), &ev
+}
+
+func (e *Engine) publishApprovalRecord(rec *model.BashApprovalRecord) {
+	for _, m := range rec.Messages {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
 	}
 }
 
@@ -1033,31 +1041,33 @@ func (e *Engine) sweepExpiredApprovalsFiltered(ctx context.Context, podID, botID
 			// Locked encrypted Pod: defer decision timeline & wake until unlock.
 			continue
 		}
-		apr, didExpire, eerr := aprStore.ExpireBashApproval(ctx, ref.ID, now)
-		if eerr != nil {
-			if errors.Is(eerr, model.ErrPodLocked) {
-				continue
-			}
-			continue
+		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
+		gone := errors.Is(berr, model.ErrNotFound)
+		if berr != nil && !gone {
+			continue // it stays pending for the next sweep
 		}
-		if !didExpire {
+		skipWake := gone || e.shouldSkipRecoveryWake(ctx, bot)
+		var rec model.BashApprovalRecord
+		_, didExpire, eerr := aprStore.ExpireBashApproval(ctx, ref.ID, now, func(apr model.BashApproval) *model.BashApprovalRecord {
+			if !gone {
+				rec.Messages = []model.Message{approvalDecisionMessage(apr, apr.Status, apr.DecidedBy, now, "approval timed out", "")}
+			}
+			if !skipWake {
+				e.addRefusal(&rec, pod, apr, apr.DecidedBy, formatExpiryNotice(apr), now)
+			}
+			return &rec
+		})
+		if eerr != nil || !didExpire {
 			continue
 		}
 		expiredCount++
 		affectedPods[pod.ID] = true
-
-		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
-		if berr != nil {
-			continue
+		e.publishApprovalRecord(&rec)
+		if !skipWake {
+			e.wake(bot.ID)
+		} else if bot.State == model.BotStateWaitingInput {
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
 		}
-		e.appendApprovalDecisionMessage(ctx, pod, bot, apr, model.BashApprovalStatusExpired, "system:timeout", now, "approval timed out", "")
-		if e.shouldSkipRecoveryWake(ctx, bot) {
-			if bot.State == model.BotStateWaitingInput {
-				e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
-			}
-			continue
-		}
-		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, formatExpiryNotice(apr), now)
 	}
 	for pid := range affectedPods {
 		e.publishPodApprovalCountUpdate(ctx, pid)
@@ -1092,18 +1102,26 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 		if gerr != nil || apr.Status != model.BashApprovalStatusRunning {
 			continue
 		}
-		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID); err != nil {
-			continue
-		}
 		bot, berr := e.deps.Store.GetBot(ctx, ref.BotID)
-		if berr != nil || e.shouldSkipRecoveryWake(ctx, bot) {
+		gone := errors.Is(berr, model.ErrNotFound)
+		if berr != nil && !gone {
 			continue
 		}
-		notice := fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
-			apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
-		apr.Status = model.BashApprovalStatusInterrupted
-		apr.DecidedBy = "ratchet"
-		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, notice, now)
+		skipWake := gone || e.shouldSkipRecoveryWake(ctx, bot)
+		var rec model.BashApprovalRecord
+		if err := aprStore.MarkBashApprovalInterrupted(ctx, ref.ID, func(apr model.BashApproval) *model.BashApprovalRecord {
+			if !skipWake {
+				e.addRefusal(&rec, pod, apr, "ratchet", fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
+					apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command), now)
+			}
+			return &rec
+		}); err != nil {
+			continue
+		}
+		e.publishApprovalRecord(&rec)
+		if !skipWake {
+			e.wake(bot.ID)
+		}
 	}
 }
 
@@ -1152,7 +1170,7 @@ func (e *Engine) emitCancelledApprovalDecisions(ctx context.Context, pod model.P
 		if berr != nil {
 			continue
 		}
-		e.appendApprovalDecisionMessage(ctx, pod, bot, got, model.BashApprovalStatusCancelled, who, now, reason, "")
+		e.appendApprovalDecisionMessage(ctx, got, got.Status, who, now, reason, "")
 		if bot.State == model.BotStateWaitingInput {
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
 		}

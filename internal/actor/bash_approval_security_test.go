@@ -253,7 +253,7 @@ func TestSecurityApprovedRowCancelledOnPodLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval A: %v", err)
 	}
-	approved, err := h.st.ApproveBashApproval(ctx, aprA.ID, botA.ID, "u1", aprA.CommandSHA256, "", h.curNow())
+	approved, err := h.st.ApproveBashApproval(ctx, aprA.ID, botA.ID, "u1", aprA.CommandSHA256, "", h.curNow(), nil)
 	if err != nil {
 		t.Fatalf("ApproveBashApproval: %v", err)
 	}
@@ -890,13 +890,13 @@ func TestSecurityHashTamperReplayAndCrashRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", "0000badhash", "", h.curNow()); !errors.Is(err, model.ErrBashApprovalHashMismatch) {
+	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", "0000badhash", "", h.curNow(), nil); !errors.Is(err, model.ErrBashApprovalHashMismatch) {
 		t.Fatalf("expected ErrBashApprovalHashMismatch, got %v", err)
 	}
-	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", apr.CommandSHA256, "", h.curNow()); err != nil {
+	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", apr.CommandSHA256, "", h.curNow(), nil); err != nil {
 		t.Fatalf("ApproveBashApproval: %v", err)
 	}
-	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", apr.CommandSHA256, "", h.curNow()); !errors.Is(err, model.ErrBashApprovalNotPending) {
+	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u1", apr.CommandSHA256, "", h.curNow(), nil); !errors.Is(err, model.ErrBashApprovalNotPending) {
 		t.Fatalf("expected ErrBashApprovalNotPending on replay, got %v", err)
 	}
 	if _, err := h.st.ClaimApprovedBashApprovalForRun(ctx, apr.ID, bot.ID); err != nil {
@@ -1312,7 +1312,7 @@ func TestSecurityR2CancelConfidentialityLockedAndOutsider(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval: %v", err)
 	}
-	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u-owner", apr.CommandSHA256, "", h.engine.now()); err != nil {
+	if _, err := h.st.ApproveBashApproval(ctx, apr.ID, bot.ID, "u-owner", apr.CommandSHA256, "", h.engine.now(), nil); err != nil {
 		t.Fatalf("ApproveBashApproval: %v", err)
 	}
 

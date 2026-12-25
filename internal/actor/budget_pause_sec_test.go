@@ -161,9 +161,10 @@ func TestSec164S2_ApprovedBashTurnDroppedAfterIter0BudgetPause(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval: %v", err)
 	}
-	if err := f.eng.enqueueApprovedExecutionWake(ctx, f.pod, f.bot, apr, now); err != nil {
-		t.Fatalf("enqueueApprovedExecutionWake: %v", err)
+	if _, err := f.st.EnqueueMailbox(ctx, approvalEvent(apr, "alice", now)); err != nil {
+		t.Fatalf("EnqueueMailbox: %v", err)
 	}
+	f.eng.wake(f.bot.ID)
 
 	waitUntil(t, 5*time.Second, "paused after approved bash at iter 0", func() bool {
 		p, _ := f.st.GetBotBudgetPause(ctx, f.bot.ID)

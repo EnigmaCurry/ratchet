@@ -24,6 +24,21 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// lateApproval calls approve once, right after the approved commands were cancelled.
+type lateApproval struct {
+	*actor.Engine
+	approve func()
+}
+
+func (a *lateApproval) CancelApprovedBashApprovalsForPod(ctx context.Context, podID, by string) int {
+	n := a.Engine.CancelApprovedBashApprovalsForPod(ctx, podID, by)
+	if f := a.approve; f != nil {
+		a.approve = nil
+		f()
+	}
+	return n
+}
+
 func TestSecurityServerApprovalsACLsIDORCSRFAndEncryptionAtRest(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "ratchet.db")
@@ -74,13 +89,14 @@ func TestSecurityServerApprovalsACLsIDORCSRFAndEncryptionAtRest(t *testing.T) {
 	}
 	defer engCancel()
 
+	late := &lateApproval{Engine: eng}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
 		Sandbox:         sb,
 		Vault:           vt,
 		Hub:             hub,
-		Actor:           eng,
+		Actor:           late,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
 		UIHandler:       ui.Handler(),
@@ -167,7 +183,7 @@ func TestSecurityServerApprovalsACLsIDORCSRFAndEncryptionAtRest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBashApproval B: %v", err)
 	}
-	if _, err := st.ApproveBashApproval(ctx, aprB.ID, botB.ID, owner.ID, aprB.CommandSHA256, "", time.Now().UTC()); err != nil {
+	if _, err := st.ApproveBashApproval(ctx, aprB.ID, botB.ID, owner.ID, aprB.CommandSHA256, "", time.Now().UTC(), nil); err != nil {
 		t.Fatalf("ApproveBashApproval B: %v", err)
 	}
 
@@ -245,6 +261,22 @@ func TestSecurityServerApprovalsACLsIDORCSRFAndEncryptionAtRest(t *testing.T) {
 		t.Fatalf("cross-origin CSRF policy edit expected 403, got %d: %s", rr.Code, rr.Body.String())
 	}
 
+	// One more is approved while the Pod is being locked.
+	if _, err := st.CreateBot(ctx, model.Bot{ID: "bot-c", PodID: encPod.ID, Name: "botc"}); err != nil {
+		t.Fatal(err)
+	}
+	payloadB.Command = "echo approved-late"
+	aprC, err := st.CreateBashApproval(ctx, model.BashApproval{PodID: encPod.ID, BotID: "bot-c", Status: model.BashApprovalStatusPending,
+		CommandSHA256: model.ComputeBashApprovalHash(encPod.ID, "bot-c", payloadB), Payload: payloadB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	late.approve = func() {
+		if _, err := st.ApproveBashApproval(ctx, aprC.ID, "bot-c", owner.ID, "", "", time.Now().UTC(), nil); err != nil {
+			t.Error(err)
+		}
+	}
+
 	// 6. Lock encrypted Pod via HTTP endpoint -> verify approved-not-yet-run cancelled (D3),
 	// pending stays pending (sealed), 423 on all sensitive paths, and zero leaks in GET /api/pods!
 	rr = doReq(owner.ID, "POST", "/api/pods/"+encPod.ID+"/lock", `{}`, "https://ratchet.example")
@@ -256,6 +288,14 @@ func TestSecurityServerApprovalsACLsIDORCSRFAndEncryptionAtRest(t *testing.T) {
 	_ = rawDB.QueryRow(`SELECT status FROM bash_approvals WHERE id = ?`, aprB.ID).Scan(&statusB)
 	if statusA != model.BashApprovalStatusPending {
 		t.Fatalf("pending approval must stay pending across lock, got %q", statusA)
+	}
+	if got, err := st.GetBashApproval(ctx, aprC.ID); err == nil {
+		t.Errorf("approval of a locked Pod can be read: %v", got.Status)
+	}
+	var statusC string
+	_ = rawDB.QueryRow(`SELECT status FROM bash_approvals WHERE id = ?`, aprC.ID).Scan(&statusC)
+	if statusC != model.BashApprovalStatusCancelled {
+		t.Errorf("approval given as the Pod was locked is %q, want it cancelled", statusC)
 	}
 	if statusB != model.BashApprovalStatusCancelled {
 		t.Fatalf("approved-not-yet-run approval must be cancelled on lock, got %q", statusB)
