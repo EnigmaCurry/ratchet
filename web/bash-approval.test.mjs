@@ -933,18 +933,22 @@ test("the styles keep a long path inside the card, with its spaces", () => {
 });
 
 test("a write that failed has the last word, whichever answer comes first", async () => {
-  const run = async (tool, verdict, failFirst, alwaysAllow = false) => {
+  const run = async (tool, verdict, failFirst, alwaysAllow = false, answer = { policy: {} }) => {
     const toasts = [];
     const card = { dataset: { approvalTool: tool }, querySelector: (s) => (s.includes("pattern") ? { value: "write_file /workspace/.npmrc", readOnly: true } : null) };
     let context;
     const event = () => context.note({ approval_id: "a1", tool, verdict });
     context = {
-      state: { bashApprovalDrafts: new Map(), approvedHere: new Set(), failedWrites: new Set() },
+      state: { bashApprovalDrafts: new Map(), approvedHere: new Map() },
       document: { querySelector: () => card }, CSS: { escape: (s) => s },
       focusedBashApprovalControl: () => null, restoreBashApprovalFocus() {}, renderBotTimelineEverywhere() {}, dropPendingBashApproval() {}, findPodForBot: () => null,
       patternSubsumesAskRule: () => false, decisionToast, writeFailedToast,
       toast: (text, kind) => toasts.push(`${kind}: ${text}`),
-      api: async () => (failFirst && event(), alwaysAllow ? { policy: {} } : {}),
+      api: async () => {
+        if (failFirst) event();
+        if (answer instanceof Error) throw answer;
+        return alwaysAllow ? answer : {};
+      },
     };
     vm.runInNewContext(`${extractAppFunction(appJS, "noteFailedWrite")}\nasync ${extractAppFunction(appJS, "submitBashApprovalDecision")}\nglobalThis.note = noteFailedWrite; globalThis.submit = submitBashApprovalDecision;`, context);
     event(); // somebody else's approval says nothing here
@@ -955,7 +959,10 @@ test("a write that failed has the last word, whichever answer comes first", asyn
   };
   const failed = "error: The approved write_file failed: see the card";
   assert.deepEqual(await run("write_file", "failed", true), [failed]);
-  assert.deepEqual(await run("write_file", "failed", true, true), [failed]);
+  assert.deepEqual(await run("write_file", "failed", true, true), [`${failed}. The allow rule was added.`]);
+  assert.deepEqual(await run("write_file", "failed", false, true), ["ok: Approved & allow rule added", failed]);
+  assert.deepEqual(await run("write_file", "failed", true, true, {}), ["warn: Approved once. No rule was added, because the Pod's rules changed.", failed]);
+  assert.equal((await run("write_file", "failed", true, false, new Error("connection lost")))[0], failed);
   assert.deepEqual(await run("write_file", "failed", false), ["ok: File write approved", failed]);
   assert.deepEqual(await run("write_file", "approved", true), ["ok: File write approved"]);
   assert.deepEqual(await run("bash", "approved", true), ["ok: Command approved"]);

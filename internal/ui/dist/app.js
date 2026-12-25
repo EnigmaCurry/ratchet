@@ -378,8 +378,7 @@ const state = {
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   bootApprovals: null, // Startup Files dialog: { podId, data, drafts: Map(askId -> { submitting, error }) }
-  approvedHere: new Set(), // approvals given in this tab, which is told when the write fails
-  failedWrites: new Set(), // those of them of which it was told
+  approvedHere: new Map(), // approvalId -> { answered, failed }: approvals given in this tab, which is told when the write fails
   bashApprovalDrafts: new Map(), // approvalId -> { denyReason, allowPattern, submitting, error }
   dismissingAlerts: new Set(), // alertId currently being dismissed
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
@@ -21428,13 +21427,14 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   }
 }
 
-// noteFailedWrite tells the tab that approved a write that it failed. That can be before the
-// answer to the approval is here.
+// noteFailedWrite tells the tab that approved a write that it failed. If the answer to the
+// approval is not here yet, the message waits for it, as that says whether a rule was added.
 function noteFailedWrite(d) {
   const text = writeFailedToast(d);
-  if (!text || !state.approvedHere.has(d.approval_id) || state.failedWrites.has(d.approval_id)) return;
-  state.failedWrites.add(d.approval_id);
-  toast(text, "error");
+  const here = state.approvedHere.get(d.approval_id);
+  if (!text || !here || here.failed) return;
+  here.failed = text;
+  if (here.answered) toast(text, "error");
 }
 
 async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAllow, cmdHash) {
@@ -21476,7 +21476,8 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     return;
   }
   state.bashApprovalDrafts.set(approvalId, { denyReason, allowPattern, submitting: true, error: "" });
-  if (decision === "approve") state.approvedHere.add(approvalId); // before the answer: the write may be faster
+  const here = { answered: false, failed: "" };
+  if (decision === "approve") state.approvedHere.set(approvalId, here); // before the answer: the write may be faster
   renderBotTimelineEverywhere(botId);
   try {
     const body = { decision };
@@ -21499,11 +21500,15 @@ async function submitBashApprovalDecision(botId, approvalId, decision, alwaysAll
     }
     const ruleAdded = Boolean(alwaysAllow && resp && resp.policy);
     if (alwaysAllow && !ruleAdded) toast("Approved once. No rule was added, because the Pod's rules changed.", "warn");
-    else if (!state.failedWrites.has(approvalId)) toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok"); // else the failure stays the last word
+    else if (!here.failed) toast(decisionToast(decision, card && card.dataset.approvalTool, ruleAdded), "ok");
+    here.answered = true;
+    if (here.failed) toast(here.failed + (ruleAdded ? ". The allow rule was added." : ""), "error");
     dropPendingBashApproval(botId, approvalId);
     renderBotTimelineEverywhere(botId);
     restoreBashApprovalFocus(botId, approvalId, focusedControl);
   } catch (err) {
+    if (!here.answered && here.failed) toast(here.failed, "error");
+    here.answered = true;
     const status = err && typeof err.status === "number" ? err.status : 0;
     if (status === 409 || status === 404) {
       // Stale card (already decided, expired, cancelled, or task/bot closed):
