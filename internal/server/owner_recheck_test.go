@@ -308,3 +308,32 @@ func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
 		})
 	}
 }
+
+// An import ends with ErrPodDeleted because somebody's delete of the Pod was begun, but that
+// failed: the Pod is there. Who began the import removes it only if they own it still.
+func TestImportEndedByADeleteThatFailed(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		b := newBootAPI(t)
+		if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
+			t.Fatal(err)
+		}
+		b.sb.gate, b.sb.lateErr = b.srv, model.ErrPodDeleted
+		b.sb.extracting = func() {
+			if lost {
+				if err := b.st.RemovePodMember(t.Context(), "p1", "u-editor"); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		_, owner, stop := b.hub.SubscribeClient("u-owner")
+		defer stop()
+		b.do("editor", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"}), 409)
+		if _, err := b.st.GetPod(t.Context(), "p1"); (err == nil) != lost || (b.sb.removals == 0) != lost {
+			t.Errorf("lost %v: the Pod: %v, removed %d times", lost, err, b.sb.removals)
+		}
+		ev := importEnds(owner)
+		if len(ev) != 1 || ev[0].Removed == lost || strings.Contains(ev[0].Error, "The Pod was not removed") != lost || strings.Contains(ev[0].Error, "environment") != lost {
+			t.Errorf("lost %v: the owner's events %+v", lost, ev)
+		}
+	}
+}

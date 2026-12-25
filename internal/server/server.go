@@ -4669,9 +4669,9 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		leave = archive.stillOwner(ctx)
 		return leave
 	}
-	if errors.Is(err, model.ErrPodDeleted) {
+	if s.podGone(pod.ID) {
 		may = nil // it is nobody's any more
-	}
+	} // else ErrPodDeleted says only that a delete was begun: it can fail, and the Pod stays
 	removed := false
 	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && leave == nil && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
@@ -4700,7 +4700,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		kept = " (The Pod was not removed: " + why + ".)" + kept
 	}
-	if errors.Is(err, model.ErrPodDeleted) {
+	if errors.Is(err, model.ErrPodDeleted) && (leave == nil || s.podGone(pod.ID)) {
 		kept = ""
 	}
 	status, msg := http.StatusInternalServerError, err.Error()+kept
