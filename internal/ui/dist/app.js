@@ -27829,9 +27829,9 @@ function settleBotForm(form, fn) {
     return;
   }
   const own = changedSettings(collectBotBody(form), st.saved);
-  const clean = untouched(form);
+  const clean = untouched(form).map((el) => [el, el._shown]);
   fn();
-  for (const el of clean) el._shown = controlValue(el);
+  for (const [el, shown] of clean) if (el._shown === shown) el._shown = controlValue(el); // else fn has noted it
   for (const [key, value] of Object.entries(collectBotBody(form))) if (!(key in own)) st.saved[key] = value;
 }
 
@@ -27843,6 +27843,9 @@ function followOpenBotDialog() {
   const pod = bot && findPodForBot(st.botId);
   if (!bot || !pod || isPodLocked(pod)) return;
   showDialogName(st.form, "Bot", bot.display_name || bot.name);
+  // The event of a save of this dialog can come before the answer. Until then nobody can tell
+  // it from what someone else saved: the fields follow once the save has ended.
+  if (st.sending) return;
   const seen = st.form._botRecord;
   if (!st.waits && settingsJSON(bot, BOT_FIELDS) === settingsJSON(seen, BOT_FIELDS)) return;
   const display = st.form.querySelector("#bot-display-name-input");
@@ -27932,7 +27935,7 @@ async function runBotAutosave(st) {
     return;
   }
   const sent = touched(st.form).map((el) => [el, controlValue(el)]);
-  st.saving = true;
+  st.saving = st.sending = true;
   if (botAutosave === st) setBotAutosaveStatus("Saving…");
   try {
     await onLatestBot(st, body);
@@ -27960,6 +27963,7 @@ async function runBotAutosave(st) {
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
+    st.sending = false;
     settleBotForm(st.form, () => {
       for (const [el, value] of sent) if (!(el.name === "display_name" && !("display_name" in body))) el._shown = value;
       const known = st.form._botRecord;
@@ -27998,6 +28002,10 @@ async function runBotAutosave(st) {
     toast(errText, "error");
   } finally {
     st.saving = false;
+    if (st.sending) { // it failed
+      st.sending = false;
+      if (botAutosave === st) followOpenBotDialog();
+    }
     if (st.again) {
       st.again = false;
       void runBotAutosave(st);

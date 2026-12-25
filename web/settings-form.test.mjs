@@ -146,6 +146,11 @@ function tab(known) {
     api: async (_url, { body } = {}) => {
       if (!body) return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}) };
       p.sent.push(JSON.parse(JSON.stringify(body)));
+      if (p.echo) { // the event of this save, before its answer
+        takeRecord(p.bot, { ...structuredClone(p.bot), created_at: "x", ...body }, BOT_FIELDS);
+        p.follow();
+        p.echo();
+      }
       if (p.fail) throw p.fail;
       return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}), ...body };
     },
@@ -288,6 +293,61 @@ test("the heading of a Pod's dialog follows its name, also of a locked Pod", () 
   vm.runInNewContext(`${fn("showDialogName")}\n${fn("followOpenPodDialog")}\nfollowOpenPodDialog();`, p);
   assert.equal(form.title.textContent, "Pod · A & <b>");
   assert.doesNotMatch(app, /openModal\([^\n]*`(?:Pod|Bot) · \$\{esc\(/, "openModal escapes the title itself");
+});
+
+test("the event of a save that comes before its answer is no change by someone else", async () => {
+  const p = tab({ ...EMPTY, name: "tester", display_name: "tester" });
+  p.echo = () => {};
+  p.document.activeElement = p.form.get("display_name"); // Tab was pressed after the slug
+  p.slug("abc");
+  await p.save();
+  assert.equal(p.form.get("display_name").value, "abc");
+  assert.equal(p.form.title.textContent, "Bot · abc");
+  await p.save(); // the dialog is closed
+  assert.deepEqual(p.sent, [{ display_name: "abc", name: "abc" }]);
+});
+
+test("so with every other field, with the caret in it or not", async () => {
+  for (const name of ["name", "display_name", "description", "system_prompt", "env", "rat_theme"]) for (const caret of [true, false]) {
+    const p = tab({ ...EMPTY });
+    p.echo = () => {};
+    const el = p.form.get(name);
+    if (caret) p.document.activeElement = el;
+    el.value = name === "env" ? "B=1\nA=2" : "new";
+    const { value } = el;
+    await p.save();
+    p.document.activeElement = null;
+    p.follow();
+    await p.save();
+    assert.equal(p.sent.length, 1, name);
+    assert.equal(el.value, value, name);
+  }
+});
+
+test("what is changed back while a save is under way is sent after it", async () => {
+  const p = tab({ ...EMPTY, description: "old", skills: ["s1"] });
+  const skill = p.form.get("skill");
+  p.form.get("description").value = "new";
+  skill.checked = false;
+  p.echo = () => { p.form.get("description").value = "old"; skill.checked = true; p.follow(); };
+  await p.save();
+  assert.equal(p.form.get("description").value, "old");
+  assert.equal(skill.checked, true);
+  p.echo = null;
+  await p.save();
+  assert.deepEqual(p.sent[1], { disabled_skills: [], description: "old" });
+});
+
+test("what others save while a save is under way is shown when it has ended, also when it failed", async () => {
+  for (const fail of [null, new Error("offline")]) {
+    const p = tab({ ...EMPTY });
+    p.echo = () => { takeRecord(p.bot, { ...structuredClone(p.bot), system_prompt: "theirs" }, BOT_FIELDS); p.follow(); };
+    p.fail = fail;
+    p.form.get("description").value = "mine";
+    await p.save();
+    assert.equal(p.form.get("system_prompt").value, "theirs");
+    assert.equal(p.form.get("description").value, "mine");
+  }
 });
 
 // opener is a page whose dialogs open on what api answers.
