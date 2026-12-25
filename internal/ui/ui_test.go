@@ -2095,6 +2095,13 @@ for (const [fails, seq] of [[false, 13], [true, 16]]) {
   assert.ok(html.includes('<span class="steps-stop-count">· ' + (fails ? 1 : 2) + ' stopped</span>'), html);
   assert.equal(html.includes("· 1 failed</span>"), fails, html);
   assert.equal(html.includes("has-failures"), fails, "only a failure makes the chip red");
+  sandbox.state.openGroups.add("act:bot-1:" + seq);
+  const opened = renderBotTurnHTML("bot-1");
+  sandbox.state.openGroups.clear();
+  assert.equal(opened.split('class="step-status write-stopped">— stopped</span>').length - 1, fails ? 1 : 2, opened);
+  assert.equal(opened.split("mono result write-stopped").length - 1, fails ? 1 : 2);
+  assert.equal(opened.includes("✕"), fails, "only a failure has a cross");
+  assert.equal(/class="[^"]*\bfailed\b/.test(opened), fails, "or the class of one");
 }
 
 // 3. Turn with zero failed tool calls omits .steps-fail-count and has-failures.

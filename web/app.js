@@ -7815,6 +7815,12 @@ function renderTurnInterimNotes(steps, botId = "") {
 // Detect failed tool calls from their persisted tool_result content:
 //   1) Go tool / argument errors ("error: ...") from Engine.executeTool
 //   2) Non-zero bash command exit codes ("exit_code: <non-zero>\n...")
+// stepClass is "failed", "write-stopped" for a file write that was stopped, or "".
+function stepClass(e) {
+  if (e.status !== "failed") return "";
+  return e.failure && e.failure.badge === "stopped" ? "write-stopped" : "failed";
+}
+
 function detectToolFailure(toolName, resultText) {
   const raw = String(resultText ?? "");
   if (!raw) return null;
@@ -7997,8 +8003,8 @@ function renderLiveCmdRowHTML(entry, actKey, legacyActKey, botId = "") {
     marker = `<span class="turn-live-dot"></span>`;
     verb = "Running";
   } else if (entry.status === "failed") {
-    stateCls = "failed";
-    marker = `<span class="turn-live-check" aria-hidden="true">✕</span>`;
+    stateCls = stepClass(entry);
+    marker = `<span class="turn-live-check" aria-hidden="true">${stateCls === "failed" ? "✕" : "—"}</span>`;
     verb = (entry.failure && entry.failure.badge) || "Failed";
   }
   const copyBtn = entry.argsText
@@ -8036,7 +8042,7 @@ function computeTurnHeaderParts(cfg) {
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
   const notDone = entries.filter((e) => e.status === "failed" && e.failure);
-  const stoppedCount = notDone.filter((e) => e.failure.badge === "stopped").length;
+  const stoppedCount = notDone.filter((e) => stepClass(e) === "write-stopped").length;
   const failedCount = notDone.length - stoppedCount;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
@@ -9306,6 +9312,8 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status awaiting">💬 awaiting answer</span>`;
   } else if (e.status === "stopped") {
     status = `<span class="step-status stopped">— stopped</span>`;
+  } else if (stepClass(e) === "write-stopped") {
+    status = `<span class="step-status write-stopped">— stopped</span>`;
   } else if (e.status === "failed") {
     status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
   } else {
@@ -9352,7 +9360,7 @@ function renderPairedStepBody(e) {
       toolCallId: e.toolCallId,
       label: "Copy tool output",
     });
-    html += `<div class="activity-step-subhead"><span>Result</span>${copyResultBtn}</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
+    html += `<div class="activity-step-subhead"><span>Result</span>${copyResultBtn}</div><div class="activity-step-body mono result ${stepClass(e)}">${esc(e.resultText)}</div>`;
   }
   return html;
 }
@@ -9366,7 +9374,7 @@ function activityStepKey(e) {
 
 function renderSingleActivityStep(e) {
   return `
-    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}" data-step-key="${escAttr(activityStepKey(e))}">
+    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${stepClass(e)}" data-step-key="${escAttr(activityStepKey(e))}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`;
