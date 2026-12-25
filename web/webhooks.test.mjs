@@ -97,10 +97,13 @@ test("the edit form sends only what was changed in it, and a secret only if ther
   const form = p.slot.form;
   assert.equal(p.create.hidden, true);
   await p.save();
+  assert.equal(form.status.textContent, "Nothing was changed");
   form.get("secret_value").value = "  ";
+  form.get("prompt_template").value = "";
   await p.save();
   assert.deepEqual(p.sent, []);
-  assert.equal(form.status.textContent, "Nothing was changed");
+  assert.match(form.status.textContent, /^Not saved: the new secret is only spaces/);
+  form.get("secret_value").value = "";
   form.get("slug").value = " ";
   await p.save();
   assert.equal(form.status.textContent, "Slug is required");
