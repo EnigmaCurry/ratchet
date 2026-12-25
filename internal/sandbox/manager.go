@@ -1121,8 +1121,12 @@ func (ps *podState) bootPendingError(cid string) string {
 // autostart services, no replayed bot renames. The error goes to the caller
 // and into the Pod's VM status; resumePendingBootLocked re-runs bootstrap
 // once bootstrap.sh changes (or the run was interrupted), at most as often
-// as bootstrapRetryDelay allows. Caller holds ps.mu.
+// as bootstrapRetryDelay allows. Without a container (fixOwnership) the next use of the Pod
+// starts a new one instead. Caller holds ps.mu.
 func (m *SandboxManager) failBootLocked(ctx context.Context, ps *podState, cid string, st model.PodVMStatus, prev *pendingBoot, err error) {
+	if ps.containerID == "" {
+		return
+	}
 	pb := &pendingBoot{
 		cid:         cid,
 		interrupted: ctx.Err() != nil || !definiteBootFailure(err),
@@ -1360,12 +1364,16 @@ func sortedEnv(m map[string]string) []string {
 //
 // It is never run for encrypted Pods: their mount script gives the ciphertext
 // directory to 1000:1000 instead.
-const ownershipScript = `set -eu
+//
+// One that takes longer than ownershipTimeout is killed. What it changed stays, so the next
+// start has less to change.
+var ownershipScript = `set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 mkdir -p /workspace
 if [ "$(stat -c '%u:%g' /workspace 2>/dev/null || true)" != "1000:1000" ] || [ "$(stat -c '%u:%g' ` + ownershipMarker + ` 2>/dev/null || true)" != "1000:1000" ]; then
-  chown -hR --from=0:0 1000:1000 /workspace
+  t=; command -v timeout >/dev/null && t="timeout -s KILL ` + strconv.Itoa(int(ownershipTimeout/time.Second)) + `"
+  $t chown -hR --from=0:0 1000:1000 /workspace
   chown -h 1000:1000 /workspace
   chown -h 1000:1000 /workspace/.ratchet 2>/dev/null || true
 fi
@@ -1416,17 +1424,8 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 	}
 	if !pod.Encrypted {
 		// Stage A — hardened root volume ownership fixup.
-		ec := rootShellExec(ownershipScript)
-		ec.AttachStdout, ec.AttachStderr = true, true
-		stdout, stderr, code, err := m.execInContainer(ctx, containerID, ec, false)
-		if err != nil {
+		if err := m.fixOwnership(ctx, pod, containerID); err != nil {
 			return err
-		}
-		if code != 0 {
-			return &bootstrapExitError{fmt.Errorf("workspace ownership fixup failed (exit %d): %s%s", code, stdout, stderr)}
-		}
-		if err := checkRootExec(ec, []byte(stdout), "workspace ownership fixup"); err != nil {
-			return &bootstrapExitError{err}
 		}
 	}
 
@@ -1471,6 +1470,46 @@ func (m *SandboxManager) bootstrap(ctx context.Context, pod model.Pod, container
 		return err
 	}
 	return m.runBootstrapScript(ctx, pod, containerID, cmd)
+}
+
+// fixOwnership runs ownershipScript. If that takes longer than ownershipTimeout, the boot
+// fails like one whose engine failed, and is retried. If nothing ended the script then (an
+// image without timeout, an engine that hangs), it can still run as root, so the container
+// is removed. Caller must hold ps.mu.
+func (m *SandboxManager) fixOwnership(ctx context.Context, pod model.Pod, containerID string) error {
+	const step = "workspace ownership fixup"
+	limit, start := ownershipTimeout, time.Now()
+	ec := rootShellExec(ownershipScript)
+	ec.AttachStdout, ec.AttachStderr = true, true
+	sctx, cancel := context.WithTimeout(ctx, limit+svcExecSlack)
+	stdout, stderr, code, err := m.execInContainer(sctx, containerID, ec, false)
+	cancel()
+	var over *stepLimitError
+	if err = ownLimit(ctx, err, "the "+step, limit); errors.As(err, &over) {
+		ps := m.getPodState(podKey(pod))
+		if derr := m.dropContainerLocked(ctx, ps, pod, containerID); derr != nil {
+			return fmt.Errorf("%w, and its container could not be removed: %w", err, derr)
+		}
+		m.removePodFirewallLocked(ctx, ps, pod)
+		ps.bootPending, ps.idleSince = nil, nil
+		resetStatsLocked(ps)
+		markJobsKilledLocked(ps)
+		m.fireBootErrorLocked(pod, err)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if code == 137 && time.Since(start) >= limit { // killed by timeout
+		return &stepLimitError{"the " + step, limit}
+	}
+	if code != 0 {
+		return &bootstrapExitError{fmt.Errorf("%s failed (exit %d): %s%s", step, code, stdout, stderr)}
+	}
+	if err := checkRootExec(ec, []byte(stdout), step); err != nil {
+		return &bootstrapExitError{err}
+	}
+	return nil
 }
 
 // runBootstrapScript runs stage C's command and waits for it.
@@ -1670,10 +1709,12 @@ func bootstrapScriptCmd(limit time.Duration) []string {
 	return []string{"/bin/sh", "-c", bootstrapScriptLauncher, strconv.Itoa(int(limit / time.Second))}
 }
 
-// bootstrapSetupTimeout bounds bootstrap's stage B and bootstrapScriptTimeout
-// the user's bootstrap.sh (stage C); both run under ps.mu on a fresh boot.
+// ownershipTimeout bounds the walk of bootstrap's stage A (ownershipScript),
+// bootstrapSetupTimeout stage B and bootstrapScriptTimeout the user's
+// bootstrap.sh (stage C); all run under ps.mu on a fresh boot.
 // Variables so tests can shorten them.
 var (
+	ownershipTimeout       = 10 * time.Minute
 	bootstrapSetupTimeout  = 60 * time.Second
 	bootstrapScriptTimeout = 15 * time.Minute
 )

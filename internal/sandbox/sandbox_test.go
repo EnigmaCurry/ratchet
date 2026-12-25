@@ -1421,7 +1421,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
 	}
-	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || ex.cfg.Tty || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "")) && f.shHandler != nil {
+	if len(ex.cfg.Cmd) >= 3 && (ex.cfg.Cmd[0] == "sh" || ex.cfg.Tty || isProcFileExec(ex.cfg, "") || isUserFileExec(ex.cfg, "") || ownershipFixupExec(ex.cfg)) && f.shHandler != nil {
 		if so, se, c, ok := f.shHandler(ex.cfg); ok {
 			stdout, stderr, code = so, se, c
 		}
