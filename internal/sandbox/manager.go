@@ -428,6 +428,19 @@ func (ps *podState) abortHolders() (done func()) {
 	}
 }
 
+// lockWithin takes ps.mu, or gives up when ctx ends. It asks again and again: whoever waits
+// in ps.mu.Lock cannot give up.
+func (ps *podState) lockWithin(ctx context.Context) error {
+	for !ps.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
 // tearingDown reports whether a teardown is aborting the Pod's ps.mu
 // holders (abortHolders).
 func (ps *podState) tearingDown() bool {
@@ -5449,8 +5462,9 @@ func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid 
 // ResetPodVM removes the stateless container (and its ratchet-fw sidecar),
 // preserving the workspace volume. It goes on without its client, but the wait
 // for the Pod counts as part of it (removalContext): requests that their clients
-// gave up do not hold the Pod one after the other. It returns an error if the container
-// or the workspace of an encrypted Pod may still be there.
+// gave up do not hold the Pod one after the other. If whoever uses the Pod does not let go
+// of it in that time, it gives up. It returns an error if the container or the workspace of
+// an encrypted Pod may still be there.
 func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
@@ -5465,8 +5479,11 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()
-	ps.mu.Lock()
+	err := ps.lockWithin(ctx)
 	doneAborting()
+	if err != nil {
+		return fmt.Errorf("sandbox: Pod %q is still in use: %w", podKey(pod), err)
+	}
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
