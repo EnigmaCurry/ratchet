@@ -20004,6 +20004,7 @@ async function loadPodVMPane(podId, root, { onlyTop = false } = {}) {
   if (!pane) return;
   const nth = (pane._asked = (pane._asked || 0) + 1);
   if (!onlyTop) {
+    pane._since = Date.now();
     // Measured apart (and in parallel) so a slow du never delays the tab.
     void loadPodVolumeUsage(podId);
     // Read again for the panel: it is the one place that shows every service.
@@ -20013,10 +20014,17 @@ async function loadPodVMPane(podId, root, { onlyTop = false } = {}) {
     let vm = await api(`/api/pods/${podId}/top`);
     if (nth !== pane._asked) return; // a newer one is under way
     const unknown = Boolean(vm && vm.state === "unknown");
-    if (vm && vm.processes_pending) {
-      setTimeout(() => {
-        if (nth === pane._asked && pane.isConnected) void loadPodVMPane(podId, root, { onlyTop: true });
-      }, 1000);
+    vm = withListTime(podId, vm);
+    // A list, or a failure, from after the tab was opened will do.
+    const failed = vm.processes_error && Date.now() - (vm.processes_error_age_seconds || 0) * 1000 >= pane._since;
+    const listed = vm.processes && !vm.processes_before_kill && vm.processes_at >= pane._since;
+    if (vm.processes_pending && !failed && !listed) {
+      const again = () => {
+        if (nth !== pane._asked || !pane.isConnected) return;
+        if (pane.hidden) setTimeout(again, 1000); // another tab is shown
+        else void loadPodVMPane(podId, root, { onlyTop: true });
+      };
+      setTimeout(again, 1000);
     }
     if (unknown) pane.dataset.lastKnown = podId; // loaded again with the next answer
     else delete pane.dataset.lastKnown;
@@ -20049,6 +20057,7 @@ async function loadPodVMPane(podId, root, { onlyTop = false } = {}) {
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
       ${renderPodServicesPanel(podId)}
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
+      ${!isLocked ? podTopNotes(vm).map((note) => `<div class="muted small" style="margin-top:8px">${note}</div>`).join("") : ""}
       <div class="pod-top-table-wrap" style="margin-top:8px">
         <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
       </div>
@@ -22328,11 +22337,16 @@ function podTopFilteredSorted(vm, pt) {
 // The kills that the server has not answered yet, by "pod:pid": a sandbox can hang.
 const killsWaiting = new Set();
 
+// The signals sent of which no list has shown the effect yet, by "pod:pid".
+const killsSent = new Map();
+
 function killButtonsHTML(podId, pid) {
   const waits = killsWaiting.has(`${podId}:${pid}`);
   const btn = (cls, signal, title, label) =>
     `<button type="button" class="btn small ${cls} kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="${signal}" title="${title}" ${waits ? "disabled" : ""}>${label}</button>`;
-  return `<div class="action-btns">${btn("danger", "TERM", "SIGTERM (Shift+click for SIGKILL)", "Kill")}${btn("ghost", "KILL", "SIGKILL", "Force")}</div>${waits ? `<div class="muted small" role="status">waiting for the sandbox…</div>` : ""}`;
+  const sent = killsSent.get(`${podId}:${pid}`);
+  const says = waits ? "waiting for the sandbox…" : sent ? `${sent} sent, waiting for a fresh list` : "";
+  return `<div class="action-btns">${btn("danger", "TERM", "SIGTERM (Shift+click for SIGKILL)", "Kill")}${btn("ghost", "KILL", "SIGKILL", "Force")}</div>${says ? `<div class="muted small" role="status">${says}</div>` : ""}`;
 }
 
 // setKillWaiting shows in every table with the process whether a kill of it waits.
@@ -22350,7 +22364,7 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
   return procs
     .map((p) => {
       const pid = p.pid ?? "—";
-      const killable = !isSystemProc(p) && p.running !== false;
+      const killable = !isSystemProc(p) && p.running !== false && !vm.processes_from_engine;
       const cpu = Number(p.cpu_percent) || 0;
       const mem = Number(p.mem_percent) || 0;
       const rss = fmtBytes(p.rss_bytes ?? 0);
@@ -22386,13 +22400,30 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
 // withoutProcesses is a status without the processes in it: those of a list of the Pods or of an
 // event have the engine's PIDs, which are not those that Kill takes.
 function withoutProcesses(vm) {
-  return vm && { ...vm, processes: undefined };
+  return vm && { ...vm, processes: undefined, processes_error: undefined, processes_before_kill: undefined, processes_from_engine: undefined };
 }
 
-// podProcsUnknown: the page has no list of the processes. It is not that there are none, as
-// what runs has at least the one that keeps the container.
+// withListTime is an answer to a request for the processes of a Pod, with the time of its list,
+// which is there also if it is empty.
+function withListTime(podId, vm) {
+  if (!vm || vm.state === "unknown" || (vm.processes_pending && !vm.processes_age_seconds)) return vm;
+  if (!vm.processes_before_kill) for (const key of killsSent.keys()) if (key.startsWith(`${podId}:`)) killsSent.delete(key);
+  return { ...vm, processes: vm.processes || [], processes_at: Date.now() - (vm.processes_age_seconds || 0) * 1000 };
+}
+
+// podTopNotes says what is special about the list of processes of vm.
+function podTopNotes(vm) {
+  if (vm.stale) return [];
+  return [
+    vm.processes_error ? `Could not gather the processes: ${esc(vm.processes_error)}` : "",
+    vm.processes_before_kill && vm.processes ? "A process was sent a signal since this list: waiting for a fresh one" : "",
+    vm.processes_from_engine ? "This list is from the container engine, as there was none from inside the container: its PIDs are others, so nothing can be killed from it" : "",
+  ].filter(Boolean);
+}
+
+// podProcsUnknown: the page has no list of the processes. It is not that there are none.
 function podProcsUnknown(vm) {
-  return !(vm.processes || []).length && !["reaped", "locked"].includes(vm.state) && !vm.locked;
+  return !vm.processes && !["reaped", "locked"].includes(vm.state) && !vm.locked;
 }
 
 function noPodProcsText(vm) {
@@ -22564,6 +22595,7 @@ function renderPodTopTableOnly() {
   if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
   const age = vm.processes_pending && all.length ? Math.round((Date.now() - vm.processes_at) / 1000) : 0;
   const notes = [
+    ...podTopNotes(vm),
     !vm.stale && age > 4 ? `gathering… (list ${age} s old)` : "",
     vm.stale && !podProcsUnknown(vm) ? "Processes when last known: the sandbox does not answer" : "",
     systemHidden > 0 ? `${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden` : "",
@@ -22579,6 +22611,7 @@ async function killPodPid(el, pid, signal) {
   setKillWaiting(podId, pid, true);
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
+    killsSent.set(`${podId}:${pid}`, signal);
     takeTop(podId, vm);
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
@@ -27214,7 +27247,7 @@ async function compactBot(botId) {
 async function resetVM(podId) {
   try {
     const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
-    if (st) takeTop(podId, st);
+    if (st) takeTop(podId, { ...withoutProcesses(st), processes_pending: true }); // it is no list
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -27380,7 +27413,7 @@ async function recreatePodWorkspace(id) {
 // transcripts from it starts fresh.
 async function recreatePodWorkspaceAfter(id, pod, res) {
   if (podTop.podId === id && res && res.vm_status) {
-    podTop.vm = res.vm_status;
+    podTop.vm = withoutProcesses(res.vm_status);
     renderPodTopUI();
   }
   await purgePodHistoryClientState(id, { vmStatus: res && res.vm_status });
@@ -42666,13 +42699,13 @@ function followVMStatus(pod) {
 function takeTop(podId, vm) {
   const pod = state.pods.find((p) => p.id === podId);
   const top = podTop.podId === podId ? podTop.vm : null;
-  const { processes, processes_at, user_procs } = top || {};
-  if (vm.processes) vm = { ...vm, processes_at: Date.now() - (vm.processes_age_seconds || 0) * 1000 };
+  const { processes, processes_at, user_procs, processes_from_engine } = top || {};
+  vm = withListTime(podId, vm);
   // One that the server has not kept, while it gathers a newer one.
-  else if (vm.processes_pending && processes && top.container_id === vm.container_id) vm = { ...vm, processes, processes_at, user_procs };
+  if (vm.processes_pending && !vm.processes && processes && top.container_id === vm.container_id) vm = { ...vm, processes, processes_at, user_procs, processes_from_engine };
   if (pod) {
     const before = pod.vm_status;
-    takeVMStatus(pod, vm, before && { ...before, processes, processes_at });
+    takeVMStatus(pod, vm, before && { ...before, processes, processes_at, processes_from_engine });
     vm = pod.vm_status;
     syncPodSettingsHints();
     showVMStatus(pod, before);

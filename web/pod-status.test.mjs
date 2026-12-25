@@ -275,7 +275,7 @@ test("a paused live top is marked also when the list of the Pods tells it", asyn
 });
 
 test("the button that has the focus in the header has it again when the header is redrawn", () => {
-  const button = (attrs, id = "") => ({ tagName: "BUTTON", id, attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })) });
+  const button = (attrs, id = "", part = null) => ({ tagName: "BUTTON", id, closest: () => part, attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })) });
   const p = { document: {}, CSS: { escape: (s) => s.replace(/"/g, '\\"') } };
   const again = slice("function renderHeader()", "// headerFocusSelector finds");
   assert.match(again, /const focused = headerFocusSelector\(head\);\n  head\.innerHTML = /);
@@ -359,8 +359,103 @@ test("the Container tab asks again until there is a list", async () => {
   assert.equal(measured, 1, "the volume is not measured again");
   p.top = BUSY;
   await p.loadPodVMPane("p", root);
+  p.pane.hidden = true; // another tab is shown
+  await p.timers[1]();
+  assert.equal(p.timers.length, 3, "only looked again");
+  assert.match(p.pane.innerHTML, /Gathering/);
   p.pane.isConnected = false; // closed
   p.top = ACTIVE;
-  await p.timers[1]();
+  await p.timers[2]();
+  assert.equal(p.timers.length, 3);
   assert.match(p.pane.innerHTML, /Gathering/);
+});
+
+const LIST = { ...BUSY, processes: ACTIVE.processes, user_procs: 1 };
+
+test("the Container tab stops asking with a list or a failure from after it was opened", async () => {
+  for (const [first, then, says] of [
+    [{ ...LIST, processes_age_seconds: 30 }, { ...LIST, processes_age_seconds: 0.001 }, /tmux/],
+    [{ ...LIST, processes_age_seconds: 0.001, processes_before_kill: true }, { ...LIST, processes_age_seconds: 0.001 }, /tmux/],
+    [{ ...BUSY, processes_error: "an old one", processes_error_age_seconds: 30 }, { ...BUSY, processes_error: "cannot start", processes_error_age_seconds: 0.001 }, /Could not gather the processes: cannot start/],
+  ]) {
+    const p = open({ state: "active" }, { live: false, tab: true });
+    p.pane.isConnected = true;
+    p.top = first;
+    await p.loadPodVMPane("p", p.$("#modal-root"));
+    assert.equal(p.timers.length, 1, "older");
+    await new Promise((r) => setTimeout(r, 5));
+    p.top = then;
+    await p.timers[0]();
+    await new Promise((r) => setTimeout(r));
+    assert.match(p.pane.innerHTML, says);
+    assert.equal(p.timers.length, 1, "newer");
+  }
+});
+
+test("why a gathering failed stays in the live top until one succeeds", async () => {
+  const p = open({ state: "active" });
+  const note = () => p.els["#pod-top-note"].innerHTML;
+  for (const list of [BUSY, { ...LIST, processes_age_seconds: 3 }]) {
+    for (let i = 0; i < 2; i++) {
+      await p.ask({ ...list, processes_error: "cannot start the script", processes_error_age_seconds: 1 });
+      assert.match(note(), /Could not gather the processes: cannot start the script/);
+    }
+    assert.match(p.els["#pod-top-tbody"].innerHTML, list === BUSY ? /Gathering/ : /tmux[^]*kill-pod-pid/);
+  }
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  assert.equal(note(), "");
+});
+
+test("a completed list without processes says so, also while the next one is gathered", async () => {
+  const p = open({ state: "active" });
+  await p.ask({ state: "active", container_id: "c1" });
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /No processes\./);
+  await p.ask(BUSY);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /No processes\./);
+  const fresh = open({ state: "active" });
+  await fresh.ask({ ...BUSY, processes_age_seconds: 2 });
+  assert.match(fresh.els["#pod-top-tbody"].innerHTML, /No processes\./);
+  const tab = open({ state: "active" }, { live: false, tab: true });
+  tab.top = { state: "active", container_id: "c1" };
+  await tab.loadPodVMPane("p", tab.$("#modal-root"));
+  assert.match(tab.pane.innerHTML, /No processes\./);
+  assert.equal(tab.timers.length, 0);
+});
+
+test("a list from before a kill is marked until there is a newer one", async () => {
+  const p = open({ state: "active" });
+  const rows = () => p.els["#pod-top-tbody"].innerHTML;
+  const old = { ...LIST, processes_age_seconds: 1, processes_before_kill: true };
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  const api = p.api;
+  p.api = async (url, opts) => (opts ? old : api(url));
+  await p.killPodPid({ dataset: { podId: "p" } }, "7", "TERM");
+  assert.match(p.killButtonsHTML("p", 7), /TERM sent, waiting for a fresh list/);
+  await p.ask(UNKNOWN);
+  await p.ask(old);
+  assert.match(rows(), /TERM sent, waiting for a fresh list/);
+  assert.doesNotMatch(rows(), /disabled>/, "Force can follow");
+  assert.match(p.els["#pod-top-note"].innerHTML, /waiting for a fresh one/);
+  const other = open({ state: "active" }); // another page
+  await other.ask(old);
+  assert.match(other.els["#pod-top-note"].innerHTML, /waiting for a fresh one/);
+  await p.ask({ ...LIST, processes_age_seconds: 1 });
+  assert.doesNotMatch(rows() + p.els["#pod-top-note"].innerHTML, /sent|fresh/);
+  assert.match(rows(), /tmux/);
+});
+
+test("nothing can be killed from a list of the engine, and the page says why", async () => {
+  const p = open({ state: "active" }, { tab: true });
+  const engine = { ...ACTIVE, container_id: "c1", processes_from_engine: true };
+  await p.ask(engine);
+  await p.ask(BUSY); // the server has it no more
+  p.top = engine;
+  await p.loadPodVMPane("p", p.$("#modal-root"));
+  for (const html of [p.els["#pod-top-tbody"].innerHTML + p.els["#pod-top-note"].innerHTML, p.pane.innerHTML]) {
+    assert.match(html, /tmux/);
+    assert.match(html, /from the container engine/);
+    assert.doesNotMatch(html, /kill-pod-pid/);
+  }
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /kill-pod-pid/);
 });
