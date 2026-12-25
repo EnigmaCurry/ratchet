@@ -902,6 +902,13 @@ The same holds for a Pod that was locked when its time was over while the contai
 unlocked once the engine works again. Ratchet tries again every 15 seconds and logs
 `the auto-lock of pod ... is not finished` with the reason; there is nothing else to do.
 
+## Auto-lock and suspend
+
+The auto-lock time of an encrypted Pod does not go on while the machine that Ratchet runs on
+is suspended: a Pod with 2 hours left before the suspend has 2 hours left after it, whatever
+time the web UI shows. If the machine can be suspended, use **Lock Pod** before, or
+restart Ratchet: that locks all Pods.
+
 ## After a Vault reset
 
 `just vault-reset` deletes the encrypted Pods and then restarts Ratchet. If you run
