@@ -188,7 +188,7 @@ func (v *Vault) UnlockBegins(ctx context.Context) context.Context {
 // stillBegunLocked fails if the Pod was locked since UnlockBegins.
 func (v *Vault) stillBegunLocked(ctx context.Context, podID string) error {
 	if v.lastLock[podID] > ctx.Value(unlockBegunKey{}).(uint64) {
-		return fmt.Errorf("%w: it was locked meanwhile", ErrStaysLocked)
+		return fmt.Errorf("%w: it was locked meanwhile: %w", ErrStaysLocked, model.ErrPodLocked)
 	}
 	return nil
 }

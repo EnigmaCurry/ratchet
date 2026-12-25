@@ -435,13 +435,17 @@ func TestReupHasTimeStoredMeanwhile(t *testing.T) {
 func TestLockWhileKeyIsChecked(t *testing.T) {
 	h := newLockHarness(t)
 	pod, touch := h.newPodWithKey(t)
+	var logged bytes.Buffer
+	before := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(before)
 	unlock := func() int {
 		body, _ := json.Marshal(touch("/api/security/webauthn/authenticate/begin"))
 		return h.api(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", string(body)).Code
 	}
 	h.used = func() { h.call(t, "/api/pods/"+pod.ID+"/lock", nil, new(any)) }
-	if code := unlock(); code == http.StatusOK {
-		t.Error("unlocked")
+	if code := unlock(); code != http.StatusLocked || logged.Len() > 0 {
+		t.Errorf("%d, want 423 and nothing in the log:\n%s", code, logged.String())
 	}
 	if _, usable := h.vt.PeekPodDEK(pod.ID); usable {
 		t.Error("the key can be used")
