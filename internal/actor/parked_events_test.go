@@ -975,3 +975,74 @@ func TestPauseThatCannotBeRead(t *testing.T) {
 		t.Errorf("%d model calls, want one with both messages", n)
 	}
 }
+
+// A sweep that hangs on the store for a bot to be tried again ends with the engine.
+func TestSweepEndsWithEngine(t *testing.T) {
+	f, st, _ := newSpentBudget(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var reads atomic.Int32
+	st.onRead = func(ctx context.Context) error {
+		reads.Add(1)
+		cancel()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for _, id := range []string{"x", "y", "z"} {
+		f.eng.retryLater(id)
+	}
+	ended := make(chan struct{})
+	go func() { f.eng.SweepBudgetPauses(ctx); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep goes on")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("%d reads, want 1", n)
+	}
+}
+
+// Of a deleted bot no state is remembered.
+func TestStateOfDeletedBotIsForgotten(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	eng := h.newEngine()
+	startEngine(t, eng)
+	task, err := h.st.CreateTask(ctx, model.Bot{PodID: bot.PodID, Name: "helper--t1", ParentBotID: bot.ID, TaskTitle: "work", TaskStatus: model.TaskStatusOpen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inTurn := make(chan struct{}, 2)
+	h.llm.respond = func(model.ChatRequest) (model.ChatResponse, bool) {
+		inTurn <- struct{}{}
+		time.Sleep(20 * time.Millisecond)
+		return model.ChatResponse{Content: "done"}, true
+	}
+	for _, id := range []string{bot.ID, task.ID} {
+		if _, err := eng.SendUserMessage(ctx, id, "u1", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		<-inTurn
+	}
+	known := func(id string) bool {
+		_, ordered := eng.stateOrders.Load(id)
+		eng.liveMu.Lock()
+		defer eng.liveMu.Unlock()
+		return ordered || eng.live[id] != nil
+	}
+	if !known(bot.ID) || !known(task.ID) {
+		t.Fatal("no state yet")
+	}
+	release := eng.EndBot(bot.ID)
+	if err := h.st.DeleteBot(ctx, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	for _, id := range []string{bot.ID, task.ID} {
+		waitFor(t, func() bool { return !h.isRunning(eng, id) && !known(id) }, "the state to be forgotten")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if known(bot.ID) || known(task.ID) {
+		t.Error("remembered again")
+	}
+}

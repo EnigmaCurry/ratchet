@@ -1538,6 +1538,14 @@ func (e *Engine) setState(ctx context.Context, podID, botID, state, activity str
 	e.setStateAt(ctx, e.nextStateSeq(), podID, botID, state, activity)
 }
 
+// forgetBotState drops what is remembered of the state of a bot that is deleted.
+func (e *Engine) forgetBotState(botID string) {
+	e.stateOrders.Delete(botID)
+	e.liveMu.Lock()
+	delete(e.live, botID)
+	e.liveMu.Unlock()
+}
+
 // setStateAt writes a bot's state, unless one of a later place has been written. The writes
 // for one bot wait for each other, so that the latest is also the last in the store. Do not
 // hold e.mu: a write can wait for another process.
@@ -1550,7 +1558,11 @@ func (e *Engine) setStateAt(ctx context.Context, at stateSeq, podID, botID, stat
 		return
 	}
 	order.last = at
-	_ = e.deps.Store.UpdateBotState(ctx, botID, state)
+	if err := e.deps.Store.UpdateBotState(ctx, botID, state); errors.Is(err, model.ErrNotFound) {
+		order.mu.Unlock()
+		e.forgetBotState(botID)
+		return
+	}
 
 	e.liveMu.Lock()
 	e.liveSeq++
