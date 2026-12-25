@@ -139,18 +139,31 @@ func TestKeyDoesNotFollowRedirects(t *testing.T) {
 }
 
 // TestErrorsDoNotShowTheKey: an image server that puts the key in its error does not make
-// it visible to whoever asked for the image.
+// it visible to whoever asked for the image, wherever the text is cut.
 func TestErrorsDoNotShowTheKey(t *testing.T) {
+	const key = "server/key-abcdefgh"
+	var write func(key string) string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "bad header "+r.Header.Get("Authorization"), http.StatusBadRequest)
+		http.Error(w, write(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")), http.StatusBadRequest)
 	}))
 	defer srv.Close()
-	c := imagegen.NewClient(srv.URL, "server-key", "gpt-image-1", nil)
-	_, _, lerr := c.ListModels(t.Context(), "", "")
-	_, gerr := c.Generate(t.Context(), model.ImageGenRequest{Prompt: "p"})
-	for _, err := range []error{lerr, gerr} {
-		if err == nil || strings.Contains(err.Error(), "server-key") || !strings.Contains(err.Error(), "bad header") {
-			t.Errorf("%v", err)
+	c := imagegen.NewClient(srv.URL, key, "gpt-image-1", nil)
+	for name, f := range map[string]func(string) string{
+		"plain": func(k string) string { return "bad header " + k },
+		"JSON": func(k string) string {
+			return `{"error":{"message":"bad header ` + strings.ReplaceAll(k, "/", `\/`) + `"}}`
+		},
+		"other JSON":    func(k string) string { return `{"detail":"bad header ` + strings.ReplaceAll(k, "/", `\/`) + `"}` },
+		"at the cut":    func(k string) string { return "bad header " + strings.Repeat(".", 4096-11-10) + k },
+		"after the cut": func(k string) string { return "bad header " + strings.Repeat(k, 1000) },
+	} {
+		write = f
+		_, _, lerr := c.ListModels(t.Context(), "", "")
+		_, gerr := c.Generate(t.Context(), model.ImageGenRequest{Prompt: "p"})
+		for _, err := range []error{lerr, gerr} {
+			if err == nil || strings.Contains(err.Error(), "server") || strings.Contains(err.Error(), "key") || !strings.Contains(err.Error(), "bad header") {
+				t.Errorf("%s: %.200v", name, err)
+			}
 		}
 	}
 }

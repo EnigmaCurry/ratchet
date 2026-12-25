@@ -82,7 +82,7 @@ func (c *Client) keyFor(baseURL, key string) string {
 
 // statusError is the error for an answer that is not a success.
 func statusError(resp *http.Response, raw []byte, apiKey string) error {
-	message := secrets.ScrubSecrets(extractUpstreamError(raw, resp.Status), apiKey) // it can echo the request
+	message := extractUpstreamError(raw, resp.Status, apiKey)
 	if apiKey == "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 		message += " — " + NoKey
 	}
@@ -569,17 +569,18 @@ func imageModelRank(id string) int {
 }
 
 // extractUpstreamError surfaces a clean upstream error message, extracting the
-// OpenAI {"error":{"message":...}} field and capping the snippet at 4 KiB.
-func extractUpstreamError(raw []byte, status string) string {
+// OpenAI {"error":{"message":...}} field and capping the snippet at 4 KiB. The
+// answer can echo the request, so apiKey is taken out, before a cut can split it.
+func extractUpstreamError(raw []byte, status, apiKey string) string {
 	var parsed struct {
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Error.Message) != "" {
-		return "imagegen: upstream " + status + ": " + parsed.Error.Message
+		return "imagegen: upstream " + status + ": " + secrets.ScrubSecrets(parsed.Error.Message, apiKey)
 	}
-	snippet := strings.TrimSpace(string(raw))
+	snippet := strings.TrimSpace(secrets.ScrubSecrets(string(raw), apiKey))
 	if len(snippet) > 4096 {
 		snippet = snippet[:4096]
 	}

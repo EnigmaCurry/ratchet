@@ -180,6 +180,9 @@ func TestSecRegression_MaskAPIKeyThresholdAndScrubEncodings(t *testing.T) {
 	if scrubbed := ScrubSecrets("https://api.example/v1/"+pathEnc, keyWithSpecial); strings.Contains(scrubbed, pathEnc) {
 		t.Fatalf("ScrubSecrets failed to redact URL-path-escaped secret: %q", scrubbed)
 	}
+	if scrubbed := ScrubSecrets(`{"key":"`+strings.ReplaceAll(keyWithSpecial, "/", `\/`)+`"}`, keyWithSpecial); scrubbed != `{"key":"[redacted]"}` {
+		t.Fatalf("ScrubSecrets failed to redact JSON-escaped secret: %q", scrubbed)
+	}
 	if scrubbed := ScrubSecrets("Authorization: Basic "+b64Enc, keyWithSpecial); strings.Contains(scrubbed, b64Enc) {
 		t.Fatalf("ScrubSecrets failed to redact base64-encoded secret: %q", scrubbed)
 	}

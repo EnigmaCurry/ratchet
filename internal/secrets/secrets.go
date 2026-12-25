@@ -395,7 +395,7 @@ func MaskAPIKey(key string) string {
 
 // ScrubSecrets replaces any occurrence of secret values (length >= 6 after
 // trimming) — including raw, bare-Bearer, URL-query-escaped, URL-path-escaped,
-// and Base64-encoded variants — in text with "[redacted]". Longer candidates
+// JSON-escaped ("\/") and Base64-encoded variants — in text with "[redacted]". Longer candidates
 // are replaced first so shared substrings never leave fragments behind.
 func ScrubSecrets(text string, secretValues ...string) string {
 	if text == "" || len(secretValues) == 0 {
@@ -419,6 +419,7 @@ func ScrubSecrets(text string, secretValues ...string) string {
 		add(s)
 		add(url.QueryEscape(s))
 		add(url.PathEscape(s))
+		add(strings.ReplaceAll(s, "/", `\/`)) // as some write it in JSON
 		add(base64.StdEncoding.EncodeToString([]byte(s)))
 		add(base64.RawStdEncoding.EncodeToString([]byte(s)))
 	}
