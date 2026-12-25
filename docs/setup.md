@@ -845,10 +845,11 @@ file and what is wrong with it.
   stopped, make a new file, as the user that the server runs as:
 
   ```bash
-  (umask 077; set -C; head -c 32 /dev/urandom > <DataDir>/auth/secrets.key)
+  (umask 077; set -C; mkdir -p <DataDir>/auth && head -c 32 /dev/urandom > <DataDir>/auth/secrets.key)
   ```
 
-  `set -C` keeps it from overwriting a file that is still there. Then start the server, enter
+  This also makes the folder, with mode `0700`, if that is gone too, and `set -C` keeps it
+  from overwriting a file that is still there. Then start the server, enter
   the API keys and webhook secrets again and pair push devices again. Everything else,
   encrypted Pods too, does not depend on this file.
 
