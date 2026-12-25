@@ -38,6 +38,12 @@ const (
 
 	maxStderrKept = 4096 // bytes of stderr held in memory: the last ones
 	maxStderrText = 1024 // bytes of it quoted in an error: the last ones, where ssh gives its reason
+
+	// MaxURL is the longest URL of a service, in bytes, that a user may save.
+	MaxURL = 2048
+	// maxAnswer is the longest error text, in bytes, that PublicError looks for an address in:
+	// that takes time for each byte of both. The clients quote 4 KiB of an answer or less.
+	maxAnswer = 8192
 )
 
 type conn struct {
@@ -111,10 +117,12 @@ type sshError struct {
 func (e *sshError) Error() string { return e.text + " (" + e.err.Error() + ")" }
 func (e *sshError) Unwrap() error { return e.err }
 
+var errNoDetails = errors.New("the server's connection to this service failed; an administrator finds the reason in the server's log")
+
 // PublicError returns err, of a request to baseURL, as someone may read it who must not know
 // more of an ssh:// address of the server's than its host: an error of the tunnel, or of the
 // request itself, is only logged, and an answer of the service behind it loses the user and
-// the path of the address.
+// the path of the address. If either is too long to look for these, it is only logged too.
 func PublicError(baseURL string, err error) error {
 	address, ok := strings.CutPrefix(TrimURL(baseURL), "ssh://")
 	if err == nil || !ok {
@@ -124,20 +132,27 @@ func PublicError(baseURL string, err error) error {
 	var ofRequest *url.Error // has the URL, and all that ssh said
 	if errors.As(err, &ofSSH) || errors.As(err, &ofRequest) {
 		log.Printf("ratchet [ERROR] a request through an ssh tunnel failed: %v", err)
-		return errors.New("the server's connection to this service failed; an administrator finds the reason in the server's log")
+		return errNoDetails
 	}
-	text := hideAddress(address, err.Error())
-	if text == err.Error() {
+	answer := err.Error()
+	public := errNoDetails
+	if len(address) <= MaxURL && len(answer) <= maxAnswer {
+		if text, err := hideAddress(address, answer); err == nil {
+			public = errors.New(text)
+		}
+	}
+	if public.Error() == answer {
 		return err
 	}
-	log.Printf("ratchet [ERROR] a service behind an ssh tunnel answered: %v", err)
-	return errors.New(text)
+	log.Printf("ratchet [ERROR] a service behind an ssh tunnel answered: %s", strings.ToValidUTF8(answer[:min(len(answer), maxAnswer)], ""))
+	return public
 }
 
 // hideAddress returns text without the user and the path of address, [user@]host[:port][/path]:
 // neither the whole path nor a part of it, in upper or lower case, with any character written
 // as it is, percent-encoded (also more than once) or as JSON may write it. A part named v1 stays.
-func hideAddress(address, text string) string {
+// It fails if the address is too long for a regular expression.
+func hideAddress(address, text string) (string, error) {
 	hostPort, path, _ := strings.Cut(address, "/")
 	words := []string{hostPort[:max(strings.LastIndex(hostPort, "@"), 0)]}
 	whole, after := "", ""
@@ -149,16 +164,24 @@ func hideAddress(address, text string) string {
 		}
 	}
 	if whole != "" {
-		text = regexp.MustCompile("(?i)"+whole+after).ReplaceAllString(text, "/…")
+		expr, err := regexp.Compile("(?i)" + whole + after)
+		if err != nil {
+			return "", err
+		}
+		text = expr.ReplaceAllString(text, "/…")
 	}
 	slices.SortFunc(words, func(a, b string) int { return len(b) - len(a) })
 	for _, word := range words {
 		if word != "" {
 			before, after := around(word)
-			text = regexp.MustCompile("(?i)"+before+spellings(word)+after).ReplaceAllString(text, "${1}…")
+			expr, err := regexp.Compile("(?i)" + before + spellings(word) + after)
+			if err != nil {
+				return "", err
+			}
+			text = expr.ReplaceAllString(text, "${1}…")
 		}
 	}
-	return text
+	return text, nil
 }
 
 // spellings is a regular expression for word.

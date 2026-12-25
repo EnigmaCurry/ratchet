@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAddress(t *testing.T) {
@@ -79,5 +81,39 @@ func TestPublicError(t *testing.T) {
 	}
 	if text := PublicError(address, said).Error(); text == said.Error() || !errors.Is(said, io.ErrUnexpectedEOF) {
 		t.Errorf("%q", text)
+	}
+}
+
+// TestPublicErrorIsBounded: an address or an answer of any length ends no process and takes no
+// long time. What is too long to be searched is not shown.
+func TestPublicErrorIsBounded(t *testing.T) {
+	general := errNoDetails.Error()
+	long := func(address string) string { return address + strings.Repeat("x", MaxURL-len(address)) }
+	parts := "me@home/" + strings.Repeat("ab%/", MaxURL)[:MaxURL-len("me@home/")-1] + "z"
+	answer := func(text string, size int) string { return strings.Repeat(text, size/len(text)+1)[:size] }
+	for name, c := range map[string]struct {
+		address, answer string
+		general         bool
+	}{
+		"longest address":           {long("me@home/"), "414: /" + long("me@home/")[len("me@home/"):], false},
+		"longer address":            {long("me@home/") + "x", "414", true},
+		"address for no expression": {"me@home/" + strings.Repeat("🙂", 125000), "414", true},
+		"longest answer":            {"me@home/secret", answer("secret me ", maxAnswer), false},
+		"longer answer":             {"me@home/secret", answer("secret me ", maxAnswer+1), true},
+		"huge answer":               {"me@home/" + strings.Repeat("h", 200), answer("h", 10<<20), true},
+		"both, one word":            {long("me@home/"), answer("x", maxAnswer), false},
+		"both, percent signs":       {long("me@home/"), answer("%25", maxAnswer), false},
+		"both, many parts":          {parts, answer("/ab%25", maxAnswer), false},
+	} {
+		began := time.Now()
+		got := PublicError("ssh://"+c.address, errors.New(c.answer)).Error()
+		took := time.Since(began)
+		t.Logf("%s: %v", name, took)
+		if (got == general) != c.general || strings.Contains(got, "secret") || took > 10*time.Second {
+			t.Errorf("%s: %v, %.80q", name, took, got)
+		}
+	}
+	if text, err := hideAddress("me@home/"+strings.Repeat("🙂", 125000), "414"); err == nil {
+		t.Errorf("%.80q", text)
 	}
 }

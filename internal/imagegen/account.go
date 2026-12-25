@@ -3,11 +3,13 @@ package imagegen
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/origin"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
 // SameServer reports whether two base URLs reach the same image server, so that a key for
@@ -34,6 +36,9 @@ func IsSSH(baseURL string) bool {
 
 // CheckURL returns an error if a user must not save baseURL, trimmed, as an image address.
 func CheckURL(baseURL string) error {
+	if len(baseURL) > sshconn.MaxURL {
+		return fmt.Errorf("image_base_url must not be longer than %d bytes", sshconn.MaxURL)
+	}
 	if strings.HasPrefix(baseURL, "ssh://") {
 		_, _, _, err := parseSSHURL(baseURL)
 		return err

@@ -190,3 +190,27 @@ func TestGenerateImageToolTunnelError(t *testing.T) {
 		}
 	}
 }
+
+// TestGenerateImageToolLongAddress: a bot whose server answers an error is told only that when
+// the address is too long to be taken out of the answer.
+func TestGenerateImageToolLongAddress(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\nread -r line\nprintf 'HTTP/1.1 414 URI Too Long\\r\\nConnection: close\\r\\nContent-Length: 8\\r\\n\\r\\ntunneler'\nexec cat >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for size, want := range map[int]string{9: "414 URI Too Long: …", 300_000: "administrator"} {
+		env, ctx := newTestEnv(t)
+		cfg := &env.engine.deps.Cfg
+		cfg.ImageBaseURL = "ssh://tunneler@home/" + strings.Repeat("p", size)
+		env.engine.deps.ImageGen = imagegen.NewClient(cfg.ImageBaseURL, "", "m", nil)
+		pod := model.Pod{ID: "pod-1", Slug: "p1", CreatedBy: "ryan"}
+		if _, err := env.store.CreatePod(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: env.addBot("bot-1", "pod-1", "worker"), chainID: "c"}
+		if _, err := env.engine.toolGenerateImage(tc, map[string]any{"prompt": "p"}); err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "tunneler") {
+			t.Errorf("path of %d: %.300v", size, err)
+		}
+	}
+}

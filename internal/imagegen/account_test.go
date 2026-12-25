@@ -217,3 +217,15 @@ func TestSSHHost(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckURLLength(t *testing.T) {
+	for _, scheme := range []string{"ssh://h/", "http://h/", "https://h/"} {
+		longest := scheme + strings.Repeat("x", 2048-len(scheme))
+		if err := imagegen.CheckURL(longest); err != nil {
+			t.Errorf("%s of 2048 bytes: %v", scheme, err)
+		}
+		if err := imagegen.CheckURL(longest + "x"); err == nil {
+			t.Errorf("%s of 2049 bytes is accepted", scheme)
+		}
+	}
+}

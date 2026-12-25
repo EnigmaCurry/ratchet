@@ -296,7 +296,7 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 	env := newStaleEnv(t)
 	started := fakeSSH(t)
 	bot := env.useImages(t, "", "")
-	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "ssh://host:-L1", "ssh://host:0", "ssh://::1", "https://", "https:///v1"} {
+	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "ssh://host:-L1", "ssh://host:0", "ssh://::1", "https://", "https:///v1", "ssh://host/" + strings.Repeat("x", 2048), "https://host/" + strings.Repeat("x", 2048)} {
 		body, err := json.Marshal(map[string]string{"image_base_url": u, "image_model": ""})
 		if err != nil {
 			t.Fatal(err)
