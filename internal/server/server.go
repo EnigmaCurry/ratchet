@@ -1809,7 +1809,12 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		// The wait can have been long, and the client may be gone.
 		r = r.WithContext(context.WithoutCancel(r.Context()))
 	}
-	if setsLimits || body.BashApprovalPolicy != nil { // other settings can be saved since
+	if setsLimits || body.BashApprovalPolicy != nil {
+		// The wait can have been long: the user may not own the Pod any more.
+		if _, _, ok := s.requirePodAccess(w, r, existing.ID, model.PodRoleOwner); !ok {
+			return
+		}
+		// Other settings can be saved since.
 		if existing, err = s.deps.Store.GetPod(r.Context(), existing.ID); err != nil {
 			s.writeStoreError(w, notSaved(err))
 			return

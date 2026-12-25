@@ -118,6 +118,10 @@ func (s *Server) FirewallWritePods() int {
 	return len(s.firewallWrites.pods)
 }
 
+// HoldPodPolicy and HoldPodLimits are a change of those settings of a Pod that takes until unlock.
+func (s *Server) HoldPodPolicy(podID string) (unlock func()) { return s.lockPodPolicy(podID) }
+func (s *Server) HoldPodLimits(podID string) (unlock func()) { return s.lockPodLimits(podID) }
+
 // CacheTTSSummary puts the summary of a bot's message into the cache.
 func (s *Server) CacheTTSSummary(pod model.Pod, botID, summary string) error {
 	return s.cacheTTSSummary(pod, botID+":1", summary)
