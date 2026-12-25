@@ -605,15 +605,21 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 // pauseStore calls its hooks around accesses to budget pauses.
 type pauseStore struct {
 	*store.SQLiteStore
+	onRead      func(ctx context.Context) error
 	afterRead   func()       // a pause that is there was read
 	onUpsert    func() error // before a pause is stored
 	afterUpsert func()
-	afterDelete func()
+	afterEnd    func()       // of a pause
 	failResume  atomic.Int32 // the first calls that fail
 	failGetBot  atomic.Int32
 }
 
 func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
+	if s.onRead != nil {
+		if err := s.onRead(ctx); err != nil {
+			return nil, err
+		}
+	}
 	p, err := s.SQLiteStore.GetBotBudgetPause(ctx, botID)
 	if p != nil && s.afterRead != nil {
 		s.afterRead()
@@ -634,12 +640,15 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 	return err
 }
 
-func (s *pauseStore) DeleteBotBudgetPause(ctx context.Context, botID string) error {
-	err := s.SQLiteStore.DeleteBotBudgetPause(ctx, botID)
-	if s.afterDelete != nil {
-		s.afterDelete()
+func (s *pauseStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+	if s.failResume.Add(-1) >= 0 {
+		return 0, errBrokenStore
 	}
-	return err
+	n, err := s.SQLiteStore.EndBudgetPause(ctx, botID)
+	if s.afterEnd != nil {
+		s.afterEnd()
+	}
+	return n, err
 }
 
 func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
@@ -851,17 +860,12 @@ func TestFailedResumeIsRepeated(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		resumed int // at once
-		row     bool
 		prepare func(st *pauseStore, cancel func())
 	}{
-		{"bot not read", 0, true, func(st *pauseStore, _ func()) { st.failGetBot.Store(1) }},
-		{"request cut off", 1, false, func(st *pauseStore, cancel func()) { st.afterDelete = cancel }},
-		{"events not resumed twice", 1, false, func(st *pauseStore, _ func()) { st.failResume.Store(2) }},
-		{"events not resumed", 0, true, func(st *pauseStore, _ func()) { st.failResume.Store(3) }},
-		{"pause not put back", 0, false, func(st *pauseStore, _ func()) {
-			st.failResume.Store(3)
-			st.onUpsert = func() error { return errBrokenStore }
-		}},
+		{"bot not read", 0, func(st *pauseStore, _ func()) { st.failGetBot.Store(1) }},
+		{"request cut off", 1, func(st *pauseStore, cancel func()) { st.afterEnd = cancel }},
+		{"events not resumed twice", 1, func(st *pauseStore, _ func()) { st.failResume.Store(2) }},
+		{"events not resumed", 0, func(st *pauseStore, _ func()) { st.failResume.Store(3) }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -882,7 +886,7 @@ func TestFailedResumeIsRepeated(t *testing.T) {
 				t.Errorf("%d bots resumed, want %d", n, c.resumed)
 			}
 			if c.resumed == 0 {
-				f.queued(t, 0, 1, c.row)
+				f.queued(t, 0, 1, true)
 				f.eng.SweepBudgetPauses(ctx)
 			}
 			waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
@@ -926,5 +930,48 @@ func TestParkedEventResumedBySweep(t *testing.T) {
 			f.waitLoopEnd(t)
 			f.queued(t, 0, 0, false)
 		})
+	}
+}
+
+// While it cannot be read whether a bot is paused, its newer events do not overtake those
+// that the pause has parked.
+func TestPauseThatCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	f, st, raise := newSpentBudget(t)
+	var broken atomic.Bool
+	st.onRead = func(context.Context) error {
+		if broken.Load() {
+			return errBrokenStore
+		}
+		return nil
+	}
+	startEngine(t, f.eng)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 1, true)
+	if _, err := f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 50000, model.BudgetPeriodDay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: f.bot.ID, PodID: f.pod.ID, EventType: model.EventUserMessage, Payload: []byte(`{"content":"second"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	f.eng.wake(f.bot.ID)
+	f.waitLoopEnd(t)
+	broken.Store(false)
+	f.queued(t, 1, 1, true)
+	if n := f.hits.Load(); n != 0 {
+		t.Errorf("%d model calls while it is not known whether the bot is paused", n)
+	}
+	if raise() != 1 {
+		t.Error("not resumed")
+	}
+	waitFor(t, func() bool { return f.hits.Load() > 0 }, "a model call")
+	f.waitLoopEnd(t)
+	f.queued(t, 0, 0, false)
+	if n := f.hits.Load(); n != 1 {
+		t.Errorf("%d model calls, want one with both messages", n)
 	}
 }

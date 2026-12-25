@@ -1892,6 +1892,9 @@ type Store interface {
 	UpsertBotBudgetPause(ctx context.Context, pause BotBudgetPause) error
 	GetBotBudgetPause(ctx context.Context, botID string) (*BotBudgetPause, error)
 	DeleteBotBudgetPause(ctx context.Context, botID string) error
+	// EndBudgetPause deletes a bot's pause and queues the events parked for it, together,
+	// and returns how many those are.
+	EndBudgetPause(ctx context.Context, botID string) (int, error)
 	ListBotBudgetPauses(ctx context.Context) ([]BotBudgetPause, error)
 	ListBotBudgetPausesByGrant(ctx context.Context, spenderUserID, llmModelID string) ([]BotBudgetPause, error)
 	ListBotBudgetPausesByPod(ctx context.Context, podID string) ([]BotBudgetPause, error)

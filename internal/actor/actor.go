@@ -215,7 +215,19 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		// Hold mailbox processing while a durable budget pause is active so
 		// no wake path can retry in a loop until the budget is raised or the
 		// period rolls over.
-		if bp, paused := e.isBotBudgetPaused(ctx, botID); paused {
+		var bp *model.BotBudgetPause
+		if err := retryStore(ctx, func(ctx context.Context) (err error) {
+			bp, err = e.deps.Store.GetBotBudgetPause(ctx, botID)
+			return err
+		}); err != nil {
+			// Not run either: later events would overtake those that a pause has parked.
+			if ctx.Err() == nil {
+				e.recordLog("error", "actor", model.Pod{}, model.Bot{ID: botID}, "Failed to read whether the bot is paused; its events stay queued and are tried again", err.Error())
+			}
+			e.endLoopForNow(ctx, botID)
+			return
+		}
+		if bp != nil {
 			if !bp.ResetAt.IsZero() && !e.now().Before(bp.ResetAt) {
 				_ = e.tryResumeBudgetPausedBot(ctx, *bp, false)
 			}
@@ -249,14 +261,19 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		}
 
 		if stop := e.runTurn(ctx, botID, ev); stop {
-			e.mu.Lock()
-			seq := e.clearRunningLocked(botID)
-			e.mu.Unlock()
-			e.setIdleState(ctx, seq, botID)
-			e.retryLater(botID)
+			e.endLoopForNow(ctx, botID)
 			return
 		}
 	}
+}
+
+// endLoopForNow ends a loop because the store fails. The next wake or sweep begins one.
+func (e *Engine) endLoopForNow(ctx context.Context, botID string) {
+	e.mu.Lock()
+	seq := e.clearRunningLocked(botID)
+	e.mu.Unlock()
+	e.setIdleState(ctx, seq, botID)
+	e.retryLater(botID)
 }
 
 // setIdleState writes the state of a bot that has nothing to do now, for a loop that has

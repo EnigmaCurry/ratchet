@@ -742,25 +742,17 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		}
 	}
 
-	// From here on it is completed also if ctx ends (a request whose browser went away):
-	// without the row, only this resumes the events. retryStore sets the time limits.
+	// This is completed also if ctx ends (a request whose browser went away). retryStore
+	// sets the time limits.
 	ctx = context.WithoutCancel(ctx)
-	if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.DeleteBotBudgetPause(ctx, bot.ID) }); err != nil {
-		return false
-	}
-	e.setInFlightReserveNeeded(bot.ID, 0)
 	resumedEvents := 0
 	if err := retryStore(ctx, func(ctx context.Context) (err error) {
-		resumedEvents, err = e.deps.Store.ResumeBudgetPausedMailbox(ctx, bot.ID)
+		resumedEvents, err = e.deps.Store.EndBudgetPause(ctx, bot.ID)
 		return err
 	}); err != nil {
-		// Its events are still parked: keep the row, so that the next sweep tries again.
-		if err := retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpsertBotBudgetPause(ctx, pause) }); err != nil {
-			e.recordLog("error", "actor", pod, bot, "Failed to resume events after a budget pause; it is tried again", err.Error())
-			e.retryLater(bot.ID)
-		}
-		return false
+		return false // it stays paused, and the next sweep tries again
 	}
+	e.setInFlightReserveNeeded(bot.ID, 0)
 
 	e.publish(model.SSEEvent{
 		Type:  "bot_budget_pause",

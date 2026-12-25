@@ -498,7 +498,11 @@ func (s *SQLiteStore) ListBudgetPausedMailbox(ctx context.Context, botID string)
 // (preserving hop_count so budget pauses cannot bypass hop limits), returning
 // the number updated.
 func (s *SQLiteStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
-	res, err := s.db.ExecContext(ctx,
+	return resumeBudgetPaused(ctx, s.db, botID)
+}
+
+func resumeBudgetPaused(ctx context.Context, exe dbExecer, botID string) (int, error) {
+	res, err := exe.ExecContext(ctx,
 		`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status = ?`,
 		model.MailboxPending, botID, model.MailboxPausedBudget,
 	)

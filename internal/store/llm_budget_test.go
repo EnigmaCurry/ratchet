@@ -353,9 +353,25 @@ func TestBotBudgetPauseCRUDAndResetPodHistory(t *testing.T) {
 	if err != nil || len(paused) != 1 || paused[0].ID != ev.ID {
 		t.Fatalf("ListBudgetPausedMailbox = %+v, err=%v", paused, err)
 	}
-	n, err := st.ResumeBudgetPausedMailbox(ctx, bot.ID)
+	// The events and the pause end together, or neither.
+	if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER broken BEFORE UPDATE ON mailbox_events BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.EndBudgetPause(ctx, bot.ID); err == nil {
+		t.Fatalf("EndBudgetPause = %d, want an error", n)
+	}
+	if got, err := st.GetBotBudgetPause(ctx, bot.ID); err != nil || got == nil {
+		t.Fatalf("pause after a failed end = %+v, err=%v", got, err)
+	}
+	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER broken`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.EndBudgetPause(ctx, bot.ID)
 	if err != nil || n != 1 {
-		t.Fatalf("ResumeBudgetPausedMailbox = %d, err=%v", n, err)
+		t.Fatalf("EndBudgetPause = %d, err=%v", n, err)
+	}
+	if got, err := st.GetBotBudgetPause(ctx, bot.ID); err != nil || got != nil {
+		t.Fatalf("pause after its end = %+v, err=%v", got, err)
 	}
 	claimed, err := st.ClaimNextMailbox(ctx, bot.ID)
 	if err != nil || claimed == nil || claimed.HopCount != 3 {
@@ -363,6 +379,9 @@ func TestBotBudgetPauseCRUDAndResetPodHistory(t *testing.T) {
 	}
 
 	// ResetPodHistory clears bot_budget_pauses cleanly.
+	if err := st.UpsertBotBudgetPause(ctx, model.BotBudgetPause{BotID: bot.ID, PodID: pod.ID, SpenderID: owner.ID, LLMModelID: "m1"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.ResetPodHistory(ctx, pod.ID); err != nil {
 		t.Fatalf("ResetPodHistory: %v", err)
 	}
