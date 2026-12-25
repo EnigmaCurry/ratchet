@@ -47,6 +47,13 @@ func TestResetOfEncryptedPodWithEngineDown(t *testing.T) {
 	if err := m.ResetPodVM(ctx, pod); err == nil {
 		t.Error("the reset reports no error although the crypt helper is still there")
 	}
+	f.mu.Lock() // the engine lets the Pod's container go before its helper
+	delete(f.byID, f.containers[PodContainerName(pod)].id)
+	delete(f.containers, PodContainerName(pod))
+	f.mu.Unlock()
+	if err := m.ResetPodVM(ctx, pod); err == nil {
+		t.Error("the reset reports no error although only the crypt helper is still there")
+	}
 	set(nil)
 	if err := m.DetachEncryptedWorkspace(ctx, pod); err != nil {
 		t.Error(err)
