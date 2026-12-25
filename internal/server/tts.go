@@ -268,30 +268,19 @@ func (s *Server) handleUpdateAccountTTSPronunciations(w http.ResponseWriter, r *
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	settings := model.UserSettings{User: user}
-	if existing != nil {
-		settings.ImageBaseURL = existing.ImageBaseURL
-		settings.ImageAPIKey = existing.ImageAPIKey
-		settings.ImageModel = existing.ImageModel
-		settings.PushPrefsJSON = existing.PushPrefsJSON
-	}
-	if req.ResetDefaults {
-		settings.TTSPronunciationsJSON = ""
-	} else {
+	stored := "" // the defaults
+	if !req.ResetDefaults {
 		normalized := tts.NormalizePronunciations(req.Rules)
 		b, merr := json.Marshal(normalized)
 		if merr != nil {
 			writeError(w, http.StatusInternalServerError, merr.Error())
 			return
 		}
-		settings.TTSPronunciationsJSON = string(b)
+		stored = string(b)
 	}
-	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+	if _, _, err := s.deps.Store.EditUserSettings(r.Context(), user, func(model.UserSettings) (model.UserSettingsChange, error) {
+		return model.UserSettingsChange{TTSPronunciationsJSON: &stored}, nil
+	}); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
@@ -302,7 +291,7 @@ func (s *Server) handleUpdateAccountTTSPronunciations(w http.ResponseWriter, r *
 		defer cancel()
 		s.syncUserPodPronunciations(ctx, user)
 	}()
-	rules, isCustom := tts.ParsePronunciationsJSON(settings.TTSPronunciationsJSON)
+	rules, isCustom := tts.ParsePronunciationsJSON(stored)
 	writeJSON(w, http.StatusOK, model.AccountTTSPronunciationsResponse{
 		User:     user,
 		IsCustom: isCustom,

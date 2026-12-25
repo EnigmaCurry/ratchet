@@ -692,8 +692,8 @@ func (f *fakeStore) GetWebhookBySlug(ctx context.Context, slug string) (model.We
 func (f *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]model.Webhook, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
-	return wh, nil
+func (f *fakeStore) EditWebhook(context.Context, string, func(model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	return before, after, model.ErrNotFound
 }
 func (f *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
 	return nil
@@ -935,8 +935,8 @@ func (f *fakeStore) ListLoginCredentialsForUser(ctx context.Context, user string
 func (f *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
-	return nil
+func (f *fakeStore) EditUserSettings(context.Context, string, func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
+	return before, after, nil
 }
 func (f *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
 	return nil, nil
@@ -960,8 +960,8 @@ func (f *fakeStore) ListPushDevicesByUser(ctx context.Context, user string) ([]m
 func (f *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevice, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
-	return dev, nil
+func (f *fakeStore) EditPushDevice(context.Context, string, func(model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	return before, after, model.ErrNotFound
 }
 func (f *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {
 	return nil

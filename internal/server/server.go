@@ -659,21 +659,23 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		s.writeStoreError(w, err)
 		return
 	}
+	var found model.UserSettings
+	if existing != nil {
+		found = *existing
+	}
 	settings := model.UserSettings{
-		User:         user,
 		ImageBaseURL: strings.TrimRight(req.ImageBaseURL, "/"),
+		ImageAPIKey:  found.ImageAPIKey,
 		ImageModel:   req.ImageModel,
 	}
-	if existing != nil {
-		settings.ImageAPIKey = existing.ImageAPIKey
-		settings.TTSPronunciationsJSON = existing.TTSPronunciationsJSON
-		settings.PushPrefsJSON = existing.PushPrefsJSON
-	}
+	var change model.UserSettingsChange
 	switch {
 	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):
 		settings.ImageAPIKey = ""
+		change.ImageAPIKey = &settings.ImageAPIKey
 	case req.ImageAPIKey != nil:
 		settings.ImageAPIKey = normalizeImageAPIKey(*req.ImageAPIKey)
+		change.ImageAPIKey = &settings.ImageAPIKey
 	}
 	if settings.ImageModel == "" {
 		effectiveBase := settings.ImageBaseURL
@@ -690,11 +692,26 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 			}
 		}
 	}
-	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+	// What is as it was found is not named, as in botChange: the page sends it along.
+	named(&change.ImageBaseURL, found.ImageBaseURL, settings.ImageBaseURL)
+	named(&change.ImageModel, found.ImageModel, settings.ImageModel)
+	_, saved, err := s.deps.Store.EditUserSettings(r.Context(), user, func(cur model.UserSettings) (model.UserSettingsChange, error) {
+		type pair struct{ url, key string }
+		return change, checkTogether(pair{found.ImageBaseURL, found.ImageAPIKey}, pair{cur.ImageBaseURL, cur.ImageAPIKey}, func(p *pair) bool {
+			setIfGiven(&p.url, change.ImageBaseURL)
+			setIfGiven(&p.key, change.ImageAPIKey)
+			return p.key != ""
+		})
+	})
+	if errors.Is(err, errChangedMeanwhile) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &settings))
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &saved))
 }
 
 func (s *Server) listImageModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error) {
@@ -5162,19 +5179,24 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "encrypted pods do not allow incoming webhooks")
 		return
 	}
-	var req model.Webhook
+	var req struct {
+		Slug           string  `json:"slug"`
+		TargetBotID    string  `json:"target_bot_id"`
+		SecretMode     string  `json:"secret_mode"`
+		SecretValue    string  `json:"secret_value"`
+		PromptTemplate *string `json:"prompt_template"`
+		Enabled        *bool   `json:"enabled"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.ID = existing.ID
-	req.PodID = existing.PodID
-	if strings.TrimSpace(req.Slug) == "" {
-		req.Slug = existing.Slug
+	// What is as it was found is not named, as in botChange.
+	var change model.WebhookChange
+	if strings.TrimSpace(req.Slug) != "" {
+		named(&change.Slug, existing.Slug, req.Slug)
 	}
-	if strings.TrimSpace(req.TargetBotID) == "" {
-		req.TargetBotID = existing.TargetBotID
-	} else {
+	if strings.TrimSpace(req.TargetBotID) != "" {
 		bot, err := s.deps.Store.GetBot(r.Context(), req.TargetBotID)
 		if err != nil || bot.PodID != existing.PodID {
 			writeError(w, http.StatusBadRequest, "target_bot_id must belong to this pod")
@@ -5184,18 +5206,39 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "webhook target cannot be a task")
 			return
 		}
+		named(&change.TargetBotID, existing.TargetBotID, req.TargetBotID)
 	}
-	if strings.TrimSpace(req.SecretMode) == "" {
-		req.SecretMode = existing.SecretMode
+	if strings.TrimSpace(req.SecretMode) != "" {
+		named(&change.SecretMode, existing.SecretMode, req.SecretMode)
 	}
-	if strings.TrimSpace(req.SecretValue) == "" {
-		req.SecretValue = existing.SecretValue
+	if strings.TrimSpace(req.SecretValue) != "" {
+		change.SecretValue = &req.SecretValue
 	}
-	req.LastTriggeredAt = existing.LastTriggeredAt
-	req.CreatedAt = existing.CreatedAt
+	if req.PromptTemplate != nil {
+		named(&change.PromptTemplate, existing.PromptTemplate, *req.PromptTemplate)
+	}
+	if req.Enabled != nil {
+		named(&change.Enabled, existing.Enabled, *req.Enabled)
+	}
 
-	updated, err := s.deps.Store.UpdateWebhook(r.Context(), req)
-	if err != nil {
+	_, updated, err := s.deps.Store.EditWebhook(r.Context(), existing.ID, func(cur model.Webhook) (model.WebhookChange, error) {
+		// Who knows a secret may reach the target that it was given for, and no other.
+		type access struct{ target, mode, secret string }
+		return change, checkTogether(access{existing.TargetBotID, existing.SecretMode, existing.SecretValue}, access{cur.TargetBotID, cur.SecretMode, cur.SecretValue}, func(a *access) bool {
+			setIfGiven(&a.target, change.TargetBotID)
+			setIfGiven(&a.mode, change.SecretMode)
+			setIfGiven(&a.secret, change.SecretValue)
+			return true
+		})
+	})
+	switch {
+	case errors.Is(err, errChangedMeanwhile):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, model.ErrNotFound):
+		s.writeStoreError(w, err)
+		return
+	case err != nil:
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

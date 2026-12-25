@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -466,38 +468,53 @@ func (s *Server) handleUpdateNotifications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	existing := model.DefaultPushPreferences()
-	var us *model.UserSettings
-	if us, err = s.deps.Store.GetUserSettings(r.Context(), user); err != nil {
+	found := model.DefaultPushPreferences()
+	us, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	if us != nil {
-		existing = model.NormalizePushPreferences(us.PushPrefsJSON)
+		found = model.NormalizePushPreferences(us.PushPrefsJSON)
 	}
-	merged, err := mergePushPreferences(existing, body)
+	want, err := mergePushPreferences(found, body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	settings := model.UserSettings{User: user, PushPrefsJSON: string(raw)}
-	if us != nil {
-		settings.ImageBaseURL = us.ImageBaseURL
-		settings.ImageAPIKey = us.ImageAPIKey
-		settings.ImageModel = us.ImageModel
-		settings.TTSPronunciationsJSON = us.TTSPronunciationsJSON
-	}
-	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+	var saved model.PushPreferences
+	if _, _, err := s.deps.Store.EditUserSettings(r.Context(), user, func(cur model.UserSettings) (c model.UserSettingsChange, _ error) {
+		saved = changePushPreferences(model.NormalizePushPreferences(cur.PushPrefsJSON), found, want)
+		raw, err := json.Marshal(saved)
+		prefs := string(raw)
+		c.PushPrefsJSON = &prefs
+		return c, err
+	}); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, merged)
+	writeJSON(w, http.StatusOK, saved)
+}
+
+// changePushPreferences returns cur with what makes want of found. What is as it was found
+// stays as it is now: the page sends it along.
+func changePushPreferences(cur, found, want model.PushPreferences) model.PushPreferences {
+	if want.Enabled != found.Enabled {
+		cur.Enabled = want.Enabled
+	}
+	if want.RepliesMode != found.RepliesMode {
+		cur.RepliesMode = want.RepliesMode
+	}
+	if want.AlwaysPushAlerts != found.AlwaysPushAlerts {
+		cur.AlwaysPushAlerts = want.AlwaysPushAlerts
+	}
+	if want.RedactEncryptedPods != found.RedactEncryptedPods {
+		cur.RedactEncryptedPods = want.RedactEncryptedPods
+	}
+	if !slices.Equal(want.MutedBotIDs, found.MutedBotIDs) {
+		cur.MutedBotIDs = want.MutedBotIDs
+	}
+	return cur
 }
 
 // mergePushPreferences overlays a partial JSON patch onto existing preferences,
@@ -652,8 +669,8 @@ func (s *Server) handlePushDeviceRegister(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handlePushDeviceUpdate rotates endpoint/p256dh/auth/label, resetting the
-// device to active (UnifiedPush onNewEndpoint flow).
+// handlePushDeviceUpdate rotates endpoint/p256dh/auth/label. A new endpoint or
+// key resets the device to active (UnifiedPush onNewEndpoint flow).
 func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	dev, err := s.deps.Store.GetPushDevice(r.Context(), id)
@@ -675,17 +692,24 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The device knows its own endpoint and keys, so all that it sends counts, also what is
+	// as it was found.
+	var change model.PushDeviceChange
+	found := dev
 	if v := strings.TrimSpace(req.Endpoint); v != "" {
 		dev.Endpoint = v
+		change.Endpoint = &dev.Endpoint
 	}
 	if v := strings.TrimSpace(req.Label); v != "" {
-		dev.Label = v
+		change.Label = &v
 	}
 	if v := strings.TrimSpace(req.P256DH); v != "" {
 		dev.P256DH = v
+		change.P256DH = &dev.P256DH
 	}
 	if v := strings.TrimSpace(req.Auth); v != "" {
 		dev.AuthSecret = v
+		change.AuthSecret = &dev.AuthSecret
 	}
 
 	if _, err := push.DecodeP256DH(dev.P256DH); err != nil {
@@ -700,7 +724,20 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.deps.Store.UpdatePushDevice(r.Context(), dev); err != nil {
+	_, _, err = s.deps.Store.EditPushDevice(r.Context(), id, func(cur model.PushDevice) (model.PushDeviceChange, error) {
+		type subscription struct{ endpoint, key, auth string }
+		return change, checkTogether(subscription{found.Endpoint, found.P256DH, found.AuthSecret}, subscription{cur.Endpoint, cur.P256DH, cur.AuthSecret}, func(p *subscription) bool {
+			setIfGiven(&p.endpoint, change.Endpoint)
+			setIfGiven(&p.key, change.P256DH)
+			setIfGiven(&p.auth, change.AuthSecret)
+			return true
+		})
+	})
+	if errors.Is(err, errChangedMeanwhile) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}

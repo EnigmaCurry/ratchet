@@ -722,11 +722,8 @@ func (s *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mode
 	}
 	return out, nil
 }
-func (s *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.webhooks[wh.ID] = wh
-	return wh, nil
+func (s *fakeStore) EditWebhook(context.Context, string, func(model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	return before, after, model.ErrNotFound
 }
 func (s *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
 	s.mu.Lock()
@@ -1336,6 +1333,11 @@ func (s *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.Us
 	return &us, nil
 }
 
+func (s *fakeStore) EditUserSettings(context.Context, string, func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
+	return before, after, nil
+}
+
+// UpsertUserSettings is for tests.
 func (s *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1437,14 +1439,8 @@ func (s *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevi
 	return out, nil
 }
 
-func (s *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	dev.Status = model.PushDeviceStatusActive
-	dev.LastError = ""
-	dev.UpdatedAt = time.Now().UTC()
-	s.pushDevices[dev.ID] = dev
-	return dev, nil
+func (s *fakeStore) EditPushDevice(context.Context, string, func(model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	return before, after, model.ErrNotFound
 }
 
 func (s *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {
@@ -1617,16 +1613,8 @@ func (s *fakeStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID str
 	return out, nil
 }
 
-func (s *fakeStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.llmEndpoints[ep.ID]
-	if !ok || cur.OwnerUserID != ep.OwnerUserID {
-		return model.LLMEndpoint{}, errFakeNotFound
-	}
-	ep.HasAPIKey = ep.APIKeyEnc != ""
-	s.llmEndpoints[ep.ID] = ep
-	return ep, nil
+func (s *fakeStore) EditLLMEndpoint(context.Context, string, string, func(model.LLMEndpoint) (model.LLMEndpointChange, error)) (before, after model.LLMEndpoint, err error) {
+	return before, after, errFakeNotFound
 }
 
 func (s *fakeStore) UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error {
@@ -1733,15 +1721,8 @@ func (s *fakeStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID stri
 	return out, nil
 }
 
-func (s *fakeStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.llmModels[m.ID]
-	if !ok || cur.OwnerUserID != m.OwnerUserID {
-		return model.LLMModel{}, errFakeNotFound
-	}
-	s.llmModels[m.ID] = m
-	return m, nil
+func (s *fakeStore) EditLLMModel(context.Context, string, string, func(model.LLMModel) (model.LLMModelChange, error)) (before, after model.LLMModel, err error) {
+	return before, after, errFakeNotFound
 }
 
 func (s *fakeStore) UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error {

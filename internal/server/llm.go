@@ -1090,16 +1090,17 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ep := existing
-	if strings.TrimSpace(req.Name) != "" {
-		ep.Name = strings.TrimSpace(req.Name)
+	// What is as it was found is not named, as in botChange: the page sends it along.
+	var change model.LLMEndpointChange
+	if name := strings.TrimSpace(req.Name); name != "" {
+		named(&change.Name, existing.Name, name)
 	}
 	if strings.TrimSpace(req.APIType) != "" {
 		if strings.TrimSpace(req.APIType) != model.LLMAPITypeOpenAIChat {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported api_type %q", req.APIType))
 			return
 		}
-		ep.APIType = strings.TrimSpace(req.APIType)
+		named(&change.APIType, existing.APIType, strings.TrimSpace(req.APIType))
 	}
 	if strings.TrimSpace(req.BaseURL) != "" {
 		normURL, verr := llm.ValidateEndpointURL(r.Context(), req.BaseURL, s.urlPolicyForUser(u))
@@ -1107,55 +1108,50 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, verr.Error())
 			return
 		}
-		if !llm.SameOrigin(normURL, existing.BaseURL) {
-			hasKey := existing.APIKeyEnc != ""
-			keyHandled := req.ClearAPIKey || (req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "")
-			hasHdrs := existing.HeadersEnc != ""
-			hdrsHandled := req.ClearHeaders || req.Headers != nil
-			if (hasKey && !keyHandled) || (hasHdrs && !hdrsHandled) {
-				writeError(w, http.StatusBadRequest, "changing endpoint base_url origin requires replacing or clearing stored credentials in the same request")
-				return
-			}
-		}
-		ep.BaseURL = normURL
+		named(&change.BaseURL, existing.BaseURL, normURL)
 	}
 	if req.ClearAPIKey {
-		ep.APIKeyEnc = ""
-		ep.APIKeyHint = ""
+		change.APIKey = &model.SealedAPIKey{}
 	} else if req.APIKey != nil && strings.TrimSpace(*req.APIKey) != "" {
-		keyEnc, keyHint, serr := s.sealEndpointAPIKey(u.ID, ep.ID, *req.APIKey)
+		keyEnc, keyHint, serr := s.sealEndpointAPIKey(u.ID, existing.ID, *req.APIKey)
 		if serr != nil {
 			writeSecretsOrStoreError(w, serr)
 			return
 		}
-		ep.APIKeyEnc = keyEnc
-		ep.APIKeyHint = keyHint
+		change.APIKey = &model.SealedAPIKey{Enc: keyEnc, Hint: keyHint}
 	}
 	if req.ClearHeaders {
-		ep.HeadersEnc = ""
-		ep.HeaderNames = nil
+		change.Headers = &model.SealedHeaders{}
 	} else if req.Headers != nil {
-		hdrEnc, hdrNames, serr := s.sealEndpointHeaders(u.ID, ep.ID, req.Headers)
+		hdrEnc, hdrNames, serr := s.sealEndpointHeaders(u.ID, existing.ID, req.Headers)
 		if serr != nil {
 			writeSecretsOrStoreError(w, serr)
 			return
 		}
-		ep.HeadersEnc = hdrEnc
-		ep.HeaderNames = hdrNames
+		change.Headers = &model.SealedHeaders{Enc: hdrEnc, Names: hdrNames}
 	}
 	if req.MaxConcurrent != nil {
 		if *req.MaxConcurrent < 0 || *req.MaxConcurrent > 64 {
 			writeError(w, http.StatusBadRequest, "max_concurrent must be between 0 and 64")
 			return
 		}
-		ep.MaxConcurrent = *req.MaxConcurrent
+		named(&change.MaxConcurrent, existing.MaxConcurrent, *req.MaxConcurrent)
 	}
 	if req.Enabled != nil {
-		ep.Enabled = *req.Enabled
+		named(&change.Enabled, existing.Enabled, *req.Enabled)
 	}
 
-	updated, err := s.deps.Store.UpdateLLMEndpoint(r.Context(), ep)
-	if err != nil {
+	before, updated, err := s.deps.Store.EditLLMEndpoint(r.Context(), u.ID, existing.ID, func(cur model.LLMEndpoint) (model.LLMEndpointChange, error) {
+		return change, checkEndpointOrigin(existing, cur, change)
+	})
+	switch {
+	case errors.Is(err, errOriginNeedsCredentials):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, errChangedMeanwhile):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	case err != nil:
 		s.writeStoreError(w, err)
 		return
 	}
@@ -1163,13 +1159,31 @@ func (s *Server) handleUpdateLLMEndpoint(w http.ResponseWriter, r *http.Request)
 		s.deps.LLMRouter.InvalidateEndpoint(updated.ID)
 	}
 	// Endpoint enable/disable affects the owner and any live grantees of its models.
-	if updated.Enabled != existing.Enabled {
+	if updated.Enabled != before.Enabled {
 		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForEndpoint(r.Context(), updated.ID)
 		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	} else {
 		s.publishAccountLLMUpdated(u.ID)
 	}
 	writeAccountLLMJSON(w, http.StatusOK, updated)
+}
+
+var errOriginNeedsCredentials = errors.New("changing endpoint base_url origin requires replacing or clearing stored credentials in the same request")
+
+// checkEndpointOrigin says whether change, of a request that found the endpoint as found,
+// may be made to cur, the endpoint as it is now: a stored key or header goes to no other
+// origin than the one it was stored for, whichever requests brought the two.
+func checkEndpointOrigin(found, cur model.LLMEndpoint, change model.LLMEndpointChange) error {
+	if change.BaseURL != nil {
+		if !llm.SameOrigin(*change.BaseURL, cur.BaseURL) && (cur.APIKeyEnc != "" && change.APIKey == nil || cur.HeadersEnc != "" && change.Headers == nil) {
+			return errOriginNeedsCredentials
+		}
+		return nil
+	}
+	if (change.APIKey != nil && change.APIKey.Enc != "" || change.Headers != nil && change.Headers.Enc != "") && !llm.SameOrigin(found.BaseURL, cur.BaseURL) {
+		return errChangedMeanwhile // the key or header is for the origin that was found
+	}
+	return nil
 }
 
 func (s *Server) handleDeleteLLMEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -1593,35 +1607,33 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m := existing
-	if strings.TrimSpace(req.ModelID) != "" {
-		m.ModelID = strings.TrimSpace(req.ModelID)
+	// What is as it was found is not named, as in botChange: the page sends it along.
+	var change model.LLMModelChange
+	if modelID := strings.TrimSpace(req.ModelID); modelID != "" {
+		named(&change.ModelID, existing.ModelID, modelID)
 	}
 	if req.DisplayName != nil {
-		m.DisplayName = strings.TrimSpace(*req.DisplayName)
-		if m.DisplayName == "" {
-			m.DisplayName = m.ModelID
-		}
+		named(&change.DisplayName, existing.DisplayName, strings.TrimSpace(*req.DisplayName))
 	}
 	if req.ContextWindow != nil {
 		if *req.ContextWindow < 0 {
 			writeError(w, http.StatusBadRequest, "context_window must be >= 0")
 			return
 		}
-		m.ContextWindow = *req.ContextWindow
+		named(&change.ContextWindow, existing.ContextWindow, *req.ContextWindow)
 	}
 	if req.MaxTokens != nil {
 		if *req.MaxTokens < 0 {
 			writeError(w, http.StatusBadRequest, "max_tokens must be >= 0")
 			return
 		}
-		m.MaxTokens = *req.MaxTokens
+		named(&change.MaxTokens, existing.MaxTokens, *req.MaxTokens)
 	}
 	if req.SupportsTools != nil {
-		m.SupportsTools = *req.SupportsTools
+		named(&change.SupportsTools, existing.SupportsTools, *req.SupportsTools)
 	}
 	if req.SupportsVision != nil {
-		m.SupportsVision = *req.SupportsVision
+		named(&change.SupportsVision, existing.SupportsVision, *req.SupportsVision)
 	}
 	if req.DefaultReasoningEffort != nil {
 		effort, err := normalizeReasoningEffort(*req.DefaultReasoningEffort)
@@ -1629,13 +1641,15 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		m.DefaultReasoningEffort = effort
+		named(&change.DefaultReasoningEffort, existing.DefaultReasoningEffort, effort)
 	}
 	if req.Enabled != nil {
-		m.Enabled = *req.Enabled
+		named(&change.Enabled, existing.Enabled, *req.Enabled)
 	}
 
-	updated, err := s.deps.Store.UpdateLLMModel(r.Context(), m)
+	before, updated, err := s.deps.Store.EditLLMModel(r.Context(), u.ID, existing.ID, func(model.LLMModel) (model.LLMModelChange, error) {
+		return change, nil
+	})
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			writeError(w, http.StatusConflict, err.Error())
@@ -1644,10 +1658,10 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.LLMRouter != nil && (updated.Enabled != existing.Enabled || updated.SupportsTools != existing.SupportsTools) {
+	if s.deps.LLMRouter != nil && (updated.Enabled != before.Enabled || updated.SupportsTools != before.SupportsTools) {
 		s.deps.LLMRouter.NotifyModelGrantsChanged(updated.ID)
 	}
-	if updated.Enabled != existing.Enabled {
+	if updated.Enabled != before.Enabled {
 		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), updated.ID)
 		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	} else {

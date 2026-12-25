@@ -202,26 +202,48 @@ func (s *SQLiteStore) ListActivePushDevices(ctx context.Context) ([]model.PushDe
 	return devs, rows.Err()
 }
 
-// UpdatePushDevice rotates the endpoint/p256dh/auth/label fields and resets the
-// device to active with a cleared last_error (UnifiedPush onNewEndpoint flow).
-func (s *SQLiteStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
-	if dev.ID == "" {
-		return model.PushDevice{}, fmt.Errorf("store: push device id must not be empty")
-	}
-	dev.Status = model.PushDeviceStatusActive
-	dev.LastError = ""
-	dev.UpdatedAt = nowUTC()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE push_devices SET label=?, endpoint=?, p256dh=?, auth_secret=?, status=?, last_error=?, updated_at=? WHERE id=?`,
-		dev.Label, dev.Endpoint, dev.P256DH, dev.AuthSecret, dev.Status, dev.LastError, toNanos(dev.UpdatedAt), dev.ID,
-	)
+// EditPushDevice writes the settings of a device that edit names, as model.Store says.
+func (s *SQLiteStore) EditPushDevice(ctx context.Context, id string, edit func(current model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.PushDevice{}, err
+		return before, after, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.PushDevice{}, ErrNotFound
+	defer tx.Rollback()
+	read := func(dev *model.PushDevice) error {
+		err := scanPushDevice(tx.QueryRowContext(ctx, `SELECT `+pushDeviceColumns+` FROM push_devices WHERE id = ?`, id), dev)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
 	}
-	return s.GetPushDevice(ctx, dev.ID)
+	if err := read(&before); err != nil {
+		return before, after, err
+	}
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	setIf(&columns, "label", c.Label)
+	setIf(&columns, "endpoint", c.Endpoint)
+	setIf(&columns, "p256dh", c.P256DH)
+	setIf(&columns, "auth_secret", c.AuthSecret)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	if c.Endpoint != nil || c.P256DH != nil || c.AuthSecret != nil {
+		columns.set("status", model.PushDeviceStatusActive)
+		columns.set("last_error", "")
+	}
+	columns.set("updated_at", toNanos(nowUTC()))
+	if err := columns.update(ctx, tx, "push_devices", "id", id); err != nil {
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
 }
 
 // MarkPushDeviceResult records a send outcome: status ("active" | "expired"),

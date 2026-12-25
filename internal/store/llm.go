@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -194,39 +195,77 @@ func (s *SQLiteStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID s
 	return out, rows.Err()
 }
 
-// UpdateLLMEndpoint updates mutable fields of an endpoint owned by ep.OwnerUserID.
-func (s *SQLiteStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
-	ep.ID = strings.TrimSpace(ep.ID)
-	ep.OwnerUserID = strings.TrimSpace(ep.OwnerUserID)
-	ep.Name = strings.TrimSpace(ep.Name)
-	ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
-	if ep.ID == "" || ep.OwnerUserID == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint id and owner_user_id must not be empty")
-	}
-	if ep.Name == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint name must not be empty")
-	}
-	if ep.BaseURL == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint base_url must not be empty")
-	}
-	if strings.TrimSpace(ep.APIType) == "" {
-		ep.APIType = model.LLMAPITypeOpenAIChat
-	}
-	ep.UpdatedAt = nowUTC()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_endpoints SET name=?, api_type=?, base_url=?, api_key_enc=?, api_key_hint=?, headers_enc=?, header_names_json=?, max_concurrent=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
-		ep.Name, ep.APIType, ep.BaseURL, ep.APIKeyEnc, ep.APIKeyHint,
-		ep.HeadersEnc, marshalStringSlice(ep.HeaderNames),
-		ep.MaxConcurrent, boolInt(ep.Enabled), toNanos(ep.UpdatedAt),
-		ep.ID, ep.OwnerUserID,
-	)
+// EditLLMEndpoint writes the settings of an endpoint that edit names, as model.Store says.
+func (s *SQLiteStore) EditLLMEndpoint(ctx context.Context, ownerUserID, id string, edit func(current model.LLMEndpoint) (model.LLMEndpointChange, error)) (before, after model.LLMEndpoint, err error) {
+	ownerUserID, id = strings.TrimSpace(ownerUserID), strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.LLMEndpoint{}, err
+		return before, after, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.LLMEndpoint{}, ErrNotFound
+	defer tx.Rollback()
+	read := func(ep *model.LLMEndpoint) error {
+		err := scanLLMEndpoint(tx.QueryRowContext(ctx, `SELECT `+llmEndpointColumns+` FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`, id, ownerUserID), ep)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
 	}
-	return s.GetLLMEndpointForOwner(ctx, ep.OwnerUserID, ep.ID)
+	if err := read(&before); err != nil {
+		return before, after, err
+	}
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	if c.Name != nil {
+		name := strings.TrimSpace(*c.Name)
+		if name == "" {
+			return before, after, fmt.Errorf("store: endpoint name must not be empty")
+		}
+		columns.set("name", name)
+	}
+	if c.APIType != nil {
+		columns.set("api_type", cmp.Or(strings.TrimSpace(*c.APIType), model.LLMAPITypeOpenAIChat))
+	}
+	if c.BaseURL != nil {
+		baseURL := strings.TrimRight(strings.TrimSpace(*c.BaseURL), "/")
+		if baseURL == "" {
+			return before, after, fmt.Errorf("store: endpoint base_url must not be empty")
+		}
+		columns.set("base_url", baseURL)
+	}
+	if c.APIKey != nil {
+		columns.set("api_key_enc", c.APIKey.Enc)
+		columns.set("api_key_hint", c.APIKey.Hint)
+	}
+	if c.Headers != nil {
+		columns.set("headers_enc", c.Headers.Enc)
+		columns.set("header_names_json", marshalStringSlice(c.Headers.Names))
+	}
+	setIf(&columns, "max_concurrent", c.MaxConcurrent)
+	setBoolIf(&columns, "enabled", c.Enabled)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	columns.set("updated_at", toNanos(nowUTC()))
+	if err := columns.update(ctx, tx, "llm_endpoints", "id", id); err != nil {
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
+}
+
+// UpdateLLMEndpoint writes all settings of an endpoint. For tests; see EditLLMEndpoint.
+func (s *SQLiteStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	_, ep, err := s.EditLLMEndpoint(ctx, ep.OwnerUserID, ep.ID, func(model.LLMEndpoint) (model.LLMEndpointChange, error) {
+		return model.LLMEndpointChange{Name: &ep.Name, APIType: &ep.APIType, BaseURL: &ep.BaseURL, APIKey: &model.SealedAPIKey{Enc: ep.APIKeyEnc, Hint: ep.APIKeyHint},
+			Headers: &model.SealedHeaders{Enc: ep.HeadersEnc, Names: ep.HeaderNames}, MaxConcurrent: &ep.MaxConcurrent, Enabled: &ep.Enabled}, nil
+	})
+	return ep, err
 }
 
 // UpdateLLMEndpointTestResult records the outcome of the latest endpoint test.
@@ -467,39 +506,71 @@ func (s *SQLiteStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID st
 	return out, rows.Err()
 }
 
-// UpdateLLMModel updates mutable fields of a model owned by m.OwnerUserID.
-func (s *SQLiteStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
-	m.ID = strings.TrimSpace(m.ID)
-	m.OwnerUserID = strings.TrimSpace(m.OwnerUserID)
-	m.ModelID = strings.TrimSpace(m.ModelID)
-	m.DisplayName = strings.TrimSpace(m.DisplayName)
-	if m.ID == "" || m.OwnerUserID == "" {
-		return model.LLMModel{}, fmt.Errorf("store: model id and owner_user_id must not be empty")
-	}
-	if m.ModelID == "" {
-		return model.LLMModel{}, fmt.Errorf("store: model_id must not be empty")
-	}
-	if m.DisplayName == "" {
-		m.DisplayName = m.ModelID
-	}
-	m.UpdatedAt = nowUTC()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_models SET model_id=?, display_name=?, context_window=?, max_tokens=?, supports_tools=?, supports_vision=?, default_reasoning_effort=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
-		m.ModelID, m.DisplayName, m.ContextWindow, m.MaxTokens,
-		boolInt(m.SupportsTools), boolInt(m.SupportsVision),
-		strings.TrimSpace(m.DefaultReasoningEffort), boolInt(m.Enabled),
-		toNanos(m.UpdatedAt), m.ID, m.OwnerUserID,
-	)
+// EditLLMModel writes the settings of a model that edit names, as model.Store says.
+func (s *SQLiteStore) EditLLMModel(ctx context.Context, ownerUserID, id string, edit func(current model.LLMModel) (model.LLMModelChange, error)) (before, after model.LLMModel, err error) {
+	ownerUserID, id = strings.TrimSpace(ownerUserID), strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return model.LLMModel{}, fmt.Errorf("store: model %q already exists on this endpoint", m.ModelID)
+		return before, after, err
+	}
+	defer tx.Rollback()
+	read := func(m *model.LLMModel) error {
+		err := scanLLMModel(tx.QueryRowContext(ctx, `SELECT `+llmModelColumns+` FROM llm_models WHERE id = ? AND owner_user_id = ?`, id, ownerUserID), m)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
 		}
-		return model.LLMModel{}, err
+		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.LLMModel{}, ErrNotFound
+	if err := read(&before); err != nil {
+		return before, after, err
 	}
-	return s.GetLLMModelForOwner(ctx, m.OwnerUserID, m.ID)
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	modelID := before.ModelID
+	if c.ModelID != nil {
+		if modelID = strings.TrimSpace(*c.ModelID); modelID == "" {
+			return before, after, fmt.Errorf("store: model_id must not be empty")
+		}
+		columns.set("model_id", modelID)
+	}
+	if c.DisplayName != nil {
+		columns.set("display_name", cmp.Or(strings.TrimSpace(*c.DisplayName), modelID))
+	}
+	setIf(&columns, "context_window", c.ContextWindow)
+	setIf(&columns, "max_tokens", c.MaxTokens)
+	setBoolIf(&columns, "supports_tools", c.SupportsTools)
+	setBoolIf(&columns, "supports_vision", c.SupportsVision)
+	if c.DefaultReasoningEffort != nil {
+		columns.set("default_reasoning_effort", strings.TrimSpace(*c.DefaultReasoningEffort))
+	}
+	setBoolIf(&columns, "enabled", c.Enabled)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	columns.set("updated_at", toNanos(nowUTC()))
+	if err := columns.update(ctx, tx, "llm_models", "id", id); err != nil {
+		if isUniqueViolation(err) {
+			return before, after, fmt.Errorf("store: model %q already exists on this endpoint", modelID)
+		}
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
+}
+
+// UpdateLLMModel writes all settings of a model. For tests; see EditLLMModel.
+func (s *SQLiteStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	_, m, err := s.EditLLMModel(ctx, m.OwnerUserID, m.ID, func(model.LLMModel) (model.LLMModelChange, error) {
+		return model.LLMModelChange{ModelID: &m.ModelID, DisplayName: &m.DisplayName, ContextWindow: &m.ContextWindow, MaxTokens: &m.MaxTokens,
+			SupportsTools: &m.SupportsTools, SupportsVision: &m.SupportsVision, DefaultReasoningEffort: &m.DefaultReasoningEffort, Enabled: &m.Enabled}, nil
+	})
+	return m, err
 }
 
 // UpdateLLMModelTestResult persists the latest test status/details and, when
@@ -508,22 +579,9 @@ func (s *SQLiteStore) UpdateLLMModelTestResult(ctx context.Context, id, status, 
 	if at.IsZero() {
 		at = nowUTC()
 	}
-	id = strings.TrimSpace(id)
-	cur, err := s.GetLLMModel(ctx, id)
-	if err != nil {
-		return err
-	}
-	tools := cur.SupportsTools
-	if supportsTools != nil {
-		tools = *supportsTools
-	}
-	vision := cur.SupportsVision
-	if supportsVision != nil {
-		vision = *supportsVision
-	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_models SET last_test_status=?, last_test_json=?, last_test_at=?, supports_tools=?, supports_vision=?, updated_at=? WHERE id=?`,
-		status, testJSON, toNanos(at), boolInt(tools), boolInt(vision), toNanos(nowUTC()), id,
+		`UPDATE llm_models SET last_test_status=?, last_test_json=?, last_test_at=?, supports_tools=COALESCE(?, supports_tools), supports_vision=COALESCE(?, supports_vision), updated_at=? WHERE id=?`,
+		status, testJSON, toNanos(at), supportsTools, supportsVision, toNanos(nowUTC()), strings.TrimSpace(id),
 	)
 	if err != nil {
 		return err

@@ -1837,7 +1837,8 @@ type Store interface {
 	GetWebhook(ctx context.Context, id string) (Webhook, error)
 	GetWebhookBySlug(ctx context.Context, slug string) (Webhook, error)
 	ListWebhooksByPod(ctx context.Context, podID string) ([]Webhook, error)
-	UpdateWebhook(ctx context.Context, wh Webhook) (Webhook, error)
+	// EditWebhook writes the settings that edit names, and no others, as EditPod does.
+	EditWebhook(ctx context.Context, id string, edit func(current Webhook) (WebhookChange, error)) (before, after Webhook, err error)
 	TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error
 	DeleteWebhook(ctx context.Context, id string) error
 
@@ -1866,7 +1867,9 @@ type Store interface {
 
 	// User Settings (account-level optional image generation & default LLM)
 	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
-	UpsertUserSettings(ctx context.Context, settings UserSettings) error
+	// EditUserSettings writes the settings that edit names, and no others, as EditPod does.
+	// A user who has none stored yet has empty ones, and a row with the first that is named.
+	EditUserSettings(ctx context.Context, user string, edit func(current UserSettings) (UserSettingsChange, error)) (before, after UserSettings, err error)
 	SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error
 	SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error
 	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
@@ -1877,7 +1880,8 @@ type Store interface {
 	GetLLMEndpoint(ctx context.Context, id string) (LLMEndpoint, error)
 	GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (LLMEndpoint, error)
 	ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]LLMEndpoint, error)
-	UpdateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)
+	// EditLLMEndpoint writes the settings that edit names, and no others, as EditPod does.
+	EditLLMEndpoint(ctx context.Context, ownerUserID, id string, edit func(current LLMEndpoint) (LLMEndpointChange, error)) (before, after LLMEndpoint, err error)
 	UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error
 	DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	CreateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
@@ -1886,7 +1890,8 @@ type Store interface {
 	GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (LLMModel, error)
 	ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]LLMModel, error)
 	ListLLMModelsByEndpoint(ctx context.Context, endpointID string) ([]LLMModel, error)
-	UpdateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
+	// EditLLMModel writes the settings that edit names, and no others, as EditPod does.
+	EditLLMModel(ctx context.Context, ownerUserID, id string, edit func(current LLMModel) (LLMModelChange, error)) (before, after LLMModel, err error)
 	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)
@@ -1936,7 +1941,8 @@ type Store interface {
 	GetPushDevice(ctx context.Context, id string) (PushDevice, error)
 	ListPushDevicesByUser(ctx context.Context, user string) ([]PushDevice, error)
 	ListActivePushDevices(ctx context.Context) ([]PushDevice, error)
-	UpdatePushDevice(ctx context.Context, dev PushDevice) (PushDevice, error)
+	// EditPushDevice writes the settings that edit names, and no others, as EditPod does.
+	EditPushDevice(ctx context.Context, id string, edit func(current PushDevice) (PushDeviceChange, error)) (before, after PushDevice, err error)
 	MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error
 	UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error
 	DeletePushDevice(ctx context.Context, id string) error

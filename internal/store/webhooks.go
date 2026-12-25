@@ -109,39 +109,53 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	return whs, rows.Err()
 }
 
-// UpdateWebhook persists mutable webhook fields (identified by ID).
-func (s *SQLiteStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
-	if wh.ID == "" {
-		return model.Webhook{}, fmt.Errorf("store: webhook id must not be empty")
-	}
-	if err := validateSlugOrName(wh.Slug, "webhook slug"); err != nil {
-		return model.Webhook{}, err
-	}
-
-	var dupID string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM webhooks WHERE slug = ? AND id != ?`, wh.Slug, wh.ID).Scan(&dupID)
-	if err == nil {
-		return model.Webhook{}, fmt.Errorf("store: webhook slug %q already exists", wh.Slug)
-	}
-	if err != sql.ErrNoRows {
-		return model.Webhook{}, err
-	}
-
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE webhooks SET slug=?, pod_id=?, target_bot_id=?, secret_mode=?, secret_value=?, prompt_template=?, enabled=? WHERE id=?`,
-		wh.Slug, wh.PodID, wh.TargetBotID, wh.SecretMode, wh.SecretValue,
-		wh.PromptTemplate, boolInt(wh.Enabled), wh.ID,
-	)
+// EditWebhook writes the settings of a webhook that edit names, as model.Store says.
+func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(current model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return model.Webhook{}, fmt.Errorf("store: webhook slug %q already exists", wh.Slug)
+		return before, after, err
+	}
+	defer tx.Rollback()
+	read := func(wh *model.Webhook) error {
+		err := scanWebhook(tx.QueryRowContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE id = ?`, id), wh)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
 		}
-		return model.Webhook{}, err
+		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.Webhook{}, ErrNotFound
+	if err := read(&before); err != nil {
+		return before, after, err
 	}
-	return s.GetWebhook(ctx, wh.ID)
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	if c.Slug != nil {
+		if err := validateSlugOrName(*c.Slug, "webhook slug"); err != nil {
+			return before, after, err
+		}
+		columns.set("slug", *c.Slug)
+	}
+	setIf(&columns, "target_bot_id", c.TargetBotID)
+	setIf(&columns, "secret_mode", c.SecretMode)
+	setIf(&columns, "secret_value", c.SecretValue)
+	setIf(&columns, "prompt_template", c.PromptTemplate)
+	setBoolIf(&columns, "enabled", c.Enabled)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	if err := columns.update(ctx, tx, "webhooks", "id", id); err != nil {
+		if isUniqueViolation(err) {
+			return before, after, fmt.Errorf("store: webhook slug %q already exists", *c.Slug)
+		}
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
 }
 
 // TouchWebhookTriggered records the last time a webhook fired.
