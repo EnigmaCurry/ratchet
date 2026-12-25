@@ -22295,9 +22295,27 @@ function podTopFilteredSorted(vm, pt) {
   return [...procs].sort((a, b) => key(b) - key(a));
 }
 
+// The kills that the server has not answered yet, by "pod:pid": a sandbox can hang.
+const killsWaiting = new Set();
+
+function killButtonsHTML(podId, pid) {
+  const waits = killsWaiting.has(`${podId}:${pid}`);
+  const btn = (cls, signal, title, label) =>
+    `<button type="button" class="btn small ${cls} kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="${signal}" title="${title}" ${waits ? "disabled" : ""}>${label}</button>`;
+  return `<div class="action-btns">${btn("danger", "TERM", "SIGTERM (Shift+click for SIGKILL)", "Kill")}${btn("ghost", "KILL", "SIGKILL", "Force")}</div>${waits ? `<div class="muted small" role="status">waiting for the sandbox…</div>` : ""}`;
+}
+
+// setKillWaiting shows in every table with the process whether a kill of it waits.
+function setKillWaiting(podId, pid, waits) {
+  const key = `${podId}:${pid}`;
+  if (waits) killsWaiting.add(key);
+  else killsWaiting.delete(key);
+  for (const cell of $$("[data-kill-cell]", $("#modal-root"))) if (cell.dataset.killCell === key) cell.innerHTML = killButtonsHTML(podId, pid);
+}
+
 function renderPodTopRows(procs, vm, podId, showActions = true) {
   if (!procs || !procs.length) {
-    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">No processes.</td></tr>`;
+    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">${podProcsUnknown(vm) ? "Not known: the sandbox does not answer." : "No processes."}</td></tr>`;
   }
   return procs
     .map((p) => {
@@ -22315,14 +22333,9 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
       const procChip = p.proc_id ? `<span class="proc-id-chip" title="${escAttr(p.proc_id)}">${esc(p.proc_id)}</span>` : "";
       let actionCell = "";
       if (showActions) {
-        actionCell = `<td class="action-cell">${
-          killable
-            ? `<div class="action-btns">
-                 <button type="button" class="btn small danger kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="TERM" title="SIGTERM (Shift+click for SIGKILL)">Kill</button>
-                 <button type="button" class="btn small ghost kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="KILL" title="SIGKILL">Force</button>
-               </div>`
-            : `<span class="muted small">—</span>`
-        }</td>`;
+        actionCell = killable
+          ? `<td class="action-cell" data-kill-cell="${escAttr(`${podId}:${pid}`)}">${killButtonsHTML(podId, pid)}</td>`
+          : `<td class="action-cell"><span class="muted small">—</span></td>`;
       }
       return `<tr>
         <td class="mono">${pid}</td>
@@ -22340,8 +22353,15 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
     .join("");
 }
 
+// podProcsUnknown: the sandbox does not answer, and never told the page the processes. What
+// runs has at least the one that keeps the container.
+function podProcsUnknown(vm) {
+  return vmStatusUnknown({ vm_status: vm }) && !(vm.processes || []).length && vm.state !== "reaped";
+}
+
 function renderPodTopGauges(vm) {
   const s = vm.state || "reaped";
+  const none = s === "unknown"; // its figures are no figures
   const stateCls = s === "idle_grace" ? "idle" : s;
   const cpu = Number(vm.cpu_percent) || 0;
   const cpuLimit = Number(vm.cpu_limit) || 0;
@@ -22357,14 +22377,14 @@ function renderPodTopGauges(vm) {
     <div class="pod-top-gauges">
       <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}${vm.stale ? " (last known)" : ""}</span></div>
       <div class="top-stat"><span class="top-stat-label">Container</span><span class="mono small">${esc(vm.container_name || "—")}</span></div>
-      <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${vm.active_turns ?? 0}</span></div>
-      <div class="top-stat"><span class="top-stat-label">User procs</span><span>${vm.user_procs ?? 0}</span></div>
+      <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${none ? "—" : vm.active_turns ?? 0}</span></div>
+      <div class="top-stat"><span class="top-stat-label">User procs</span><span>${podProcsUnknown(vm) ? "—" : vm.user_procs ?? 0}</span></div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>CPU</span><span class="mono">${cpu.toFixed(1)}% ${esc(cpuCapLabel)}</span></div>
+        <div class="top-gauge-head"><span>CPU</span><span class="mono">${none ? "—" : `${cpu.toFixed(1)}% ${esc(cpuCapLabel)}`}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill cpu" style="width:${cpuFill}%"></div></div>
       </div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>MEM</span><span class="mono">${esc(memLabel)}</span></div>
+        <div class="top-gauge-head"><span>MEM</span><span class="mono">${none ? "—" : esc(memLabel)}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill mem" style="width:${memPct}%"></div></div>
       </div>
     </div>`;
@@ -22501,7 +22521,7 @@ function renderPodTopTableOnly() {
   const filtered = podTopFilteredSorted(vm, podTop);
   if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
   const notes = [
-    vm.stale ? "Processes when last known: the sandbox does not answer" : "",
+    vm.stale && !podProcsUnknown(vm) ? "Processes when last known: the sandbox does not answer" : "",
     systemHidden > 0 ? `${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden` : "",
   ].filter(Boolean);
   if (note) note.innerHTML = notes.length ? `<span class="muted small">${notes.join(" · ")}</span>` : "";
@@ -22509,9 +22529,10 @@ function renderPodTopTableOnly() {
 
 async function killPodPid(el, pid, signal) {
   const podId = el.dataset.podId || podTop.podId;
-  if (!podId) return;
+  if (!podId || killsWaiting.has(`${podId}:${pid}`)) return;
   const force = signal === "KILL";
   if (force && !confirm(`Force KILL PID ${pid}?`)) return;
+  setKillWaiting(podId, pid, true);
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
     takeTop(podId, vm);
@@ -22522,6 +22543,8 @@ async function killPodPid(el, pid, signal) {
     toast(`${force ? "Force killed" : "Sent TERM to"} PID ${pid}`, "ok");
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    setKillWaiting(podId, pid, false);
   }
 }
 
@@ -26303,6 +26326,7 @@ async function refreshPods() {
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
     syncPodSettingsHints();
+    for (const p of state.pods) followVMStatus(p);
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
@@ -42576,6 +42600,13 @@ function showVMStatus(pod, before) {
   const was = before || {};
   // The tile switcher has a dot for the terminal.
   if (Boolean(was.tmux_active) !== Boolean(now.tmux_active) || Boolean(was.stale) !== Boolean(now.stale)) renderHeader();
+  followVMStatus(pod);
+}
+
+// followVMStatus marks an open live top of pod, also a paused one, and loads the Container tab
+// again that was loaded while the sandbox did not answer.
+function followVMStatus(pod) {
+  const now = pod.vm_status || {};
   const top = podTop.podId === pod.id ? podTop.vm : null;
   if (top && (top.state === "unknown" || Boolean(top.stale) !== Boolean(now.stale))) {
     podTop.vm = top.state === "unknown" ? now : { ...top, stale: now.stale }; // it can be paused

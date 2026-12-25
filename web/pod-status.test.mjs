@@ -10,7 +10,7 @@ const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.ind
 const code = [
   slice("function isPodLocked(pod)", "// Fully scrub"),
   slice("function vmPill(vm, pod)", "const SPEAKER_ON_SVG"),
-  slice("function renderPodTopGauges(vm)", "function openPodTopModal("),
+  slice("// podProcsUnknown: the", "function openPodTopModal("),
   slice("// takeVMStatus makes", "function handleCheckpointCreated("),
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
@@ -111,11 +111,13 @@ function open(status, { live = true, tab = false } = {}) {
   const pod = { id: "p", vm_status: status };
   const p = page([pod], "0");
   const els = {};
+  const cells = [];
   for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = { innerHTML: "" };
   const pane = { dataset: {} };
   const root = { querySelector: (sel) => (tab && (!sel.includes("[data-last-known]") || pane.dataset.lastKnown) ? pane : null) };
   Object.assign(p, {
     pod, els, pane, header: "", headers: 0, services: 0, podTop: { podId: live ? "p" : null, vm: null, sort: "cpu", filter: "" },
+    cells, toasts: [], $$: () => cells, toast: (msg, kind) => p.toasts.push([msg, kind]), confirm: () => true,
     $: (sel) => (sel === "#modal-root" ? root : els[sel] || null),
     api: async (url) => (url === "/api/pods/p/top" ? p.top : p.list),
     renderSidebar() {}, syncPodSettingsHints() {}, terminalCtrlsForPod: () => [], updateGlobalAutoLockBannerSlot() {}, getVisibleTileLeaves: () => [],
@@ -125,7 +127,7 @@ function open(status, { live = true, tab = false } = {}) {
   });
   const more = [
     code,
-    slice("function processStateBadge(", "function renderPodTopGauges("), slice("async function fetchPodTop(", "async function killPodPid("),
+    slice("function processStateBadge(", "// podProcsUnknown: the"), slice("async function fetchPodTop(", "function botOptions("),
     slice("function fmtTimePlus(", "function processStateBadge("),
     slice("async function loadPodVMPane(", "// Disk used by the Pod's"), slice("function handlePodVMStatus(", "// takeVMStatus makes"),
   ];
@@ -201,4 +203,73 @@ test("the Container tab shows the last known state, and loads again when the san
     assert.doesNotMatch(p.pane.innerHTML, /last known|Not known/);
     assert.equal(p.pane.dataset.lastKnown, undefined);
   }
+});
+
+test("a list of processes that the page never had is not shown as an empty one", async () => {
+  const known = { state: "active", user_procs: 2, active_turns: 1, cpu_percent: 5 }; // of an event
+  const p = open(known);
+  await p.ask(UNKNOWN);
+  const all = () => Object.values(p.els).map((el) => el.innerHTML).join("\n");
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /Not known: the sandbox does not answer/);
+  assert.match(all(), /active \(last known\)/);
+  assert.match(all(), /User procs<\/span><span>—</);
+  assert.doesNotMatch(all(), /No processes|Processes when last known/);
+  await p.ask({ ...ACTIVE, user_procs: 1 });
+  assert.match(all(), /User procs<\/span><span>1</);
+  await p.ask({ state: "active", processes: [{ pid: 1, command: "sleep infinity" }] });
+  await p.ask(UNKNOWN);
+  assert.match(all(), /No processes/, "it had a list, of only the one that keeps the container");
+  assert.match(all(), /Processes when last known/);
+
+  const tab = open(known, { live: false, tab: true });
+  tab.top = UNKNOWN;
+  await tab.loadPodVMPane("p", tab.$("#modal-root"));
+  assert.match(tab.pane.innerHTML, /Not known: the sandbox does not answer/);
+  assert.match(tab.pane.innerHTML, /User procs<\/span><span>—</);
+  assert.doesNotMatch(tab.pane.innerHTML, /No processes/);
+
+  const none = open(undefined);
+  await none.ask({ ...UNKNOWN, user_procs: 0, active_turns: 0, cpu_percent: 0 });
+  assert.doesNotMatch(none.els["#pod-top-gauges"].innerHTML, /<span>0<|0\.0%/, "no figure is known");
+});
+
+test("while a kill waits for the sandbox its buttons are off, and it is not sent again", async () => {
+  for (const fails of [false, true]) {
+    const p = open(ACTIVE);
+    await p.ask(ACTIVE);
+    const cell = { dataset: { killCell: "p:7" } }, other = { dataset: { killCell: "p:8" }, innerHTML: "" };
+    p.cells.push(cell, other);
+    const sent = [];
+    let answer;
+    const api = p.api;
+    p.api = (url, opts) => (opts ? (sent.push(url), new Promise((resolve, reject) => { answer = fails ? () => reject(new Error("no such process")) : () => resolve(ACTIVE); })) : api(url));
+    const el = { dataset: { podId: "p" } };
+    const kill = p.killPodPid(el, "7", "TERM");
+    await p.killPodPid(el, "7", "KILL");
+    assert.deepEqual(sent, ["/api/pods/p/processes/7/kill"]);
+    assert.equal(cell.innerHTML.match(/ disabled>/g).length, 2);
+    assert.match(cell.innerHTML, /waiting for the sandbox/);
+    assert.equal(other.innerHTML, "");
+    await p.ask(UNKNOWN);
+    assert.match(p.els["#pod-top-tbody"].innerHTML, / disabled>.*waiting for the sandbox/s, "the table is made again meanwhile");
+    answer();
+    await kill;
+    for (const html of [cell.innerHTML, p.killButtonsHTML("p", 7)]) assert.doesNotMatch(html, /disabled|waiting/);
+    assert.equal(p.toasts[0][1], fails ? "error" : "ok");
+  }
+});
+
+test("a paused live top is marked also when the list of the Pods tells it", async () => {
+  const p = open(ACTIVE);
+  await p.ask(ACTIVE);
+  p.podTop.paused = true;
+  p.takeVMStatus(p.pod, UNKNOWN);
+  p.followVMStatus(p.pod);
+  assert.match(p.els["#pod-top-gauges"].innerHTML, /active \(last known\)/);
+  assert.match(p.els["#pod-top-live"].innerHTML, /Paused/);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /tmux/);
+  p.takeVMStatus(p.pod, ACTIVE);
+  p.followVMStatus(p.pod);
+  assert.doesNotMatch(p.els["#pod-top-gauges"].innerHTML, /last known/);
+  assert.match(app, /syncPodSettingsHints\(\);\n    for \(const p of state\.pods\) followVMStatus\(p\);/, "refreshPods");
 });
