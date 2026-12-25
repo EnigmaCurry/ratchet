@@ -387,7 +387,12 @@ func TestQueuedMessageThatCannotBeStored(t *testing.T) {
 			startEngine(t, eng)
 			eng.wake(bot.ID)
 			waitFor(t, func() bool { return failed.Load() == 1 && !h.isRunning(eng, bot.ID) }, "the message to fail")
-			eng.SweepBudgetPauses(ctx)
+			// The loop has its bot tried again a moment after it has ended.
+			waitFor(t, func() bool {
+				eng.SweepBudgetPauses(ctx)
+				pending, err := h.st.ListBotsWithPendingMailbox(ctx)
+				return err == nil && len(pending) == 0
+			}, "a sweep to wake the bot")
 			waitIdle(t, h, eng, bot.ID)
 			for text := range want {
 				n := 0
