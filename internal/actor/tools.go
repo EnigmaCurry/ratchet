@@ -844,9 +844,10 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		if err != nil {
 			return "", err
 		}
-		fresh.AvatarConfig = cfg
-		fresh.AvatarHead = model.AvatarHeadGoldeneye
-		updated, err := e.deps.Store.UpdateBot(tc.ctx, fresh)
+		head := model.AvatarHeadGoldeneye
+		_, updated, err := e.deps.Store.EditBot(tc.ctx, fresh.ID, func(model.Bot) (model.BotChange, error) {
+			return model.BotChange{AvatarHead: &head, AvatarConfig: &cfg}, nil
+		})
 		if err != nil {
 			return "", err
 		}

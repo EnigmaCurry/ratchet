@@ -38,9 +38,7 @@ type rowLink struct {
 // llm_usage_daily, llm_budget_notices, matrix_cleanup, bots.task_requester_*), settings
 // that can name something gone (the llm_model_id columns, bots.active_checkpoint_id),
 // users, whom Ratchet never deletes and who need no row in every auth mode, and the
-// search index: Open takes out what has no message. The messages of a deleted bot in a
-// plain Pod that exists it puts back in, but SearchMessagesFTS returns none of a bot
-// that is gone.
+// search index: Open takes out what has no message, or one of a deleted bot.
 var undeclaredLinks = []rowLink{
 	{table: "bots", column: "parent_bot_id", parent: "bots", key: "id"},
 	{table: "task_chains", column: "pod_id", parent: "pods", key: "id"},

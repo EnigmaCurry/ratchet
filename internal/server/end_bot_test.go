@@ -82,9 +82,10 @@ func (s stepStore) DeleteBot(ctx context.Context, botID string) error {
 	return s.SQLiteStore.DeleteBot(ctx, botID)
 }
 
-func (s stepStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
-	s.step(fmt.Sprintf("archived=%v %s", bot.Archived, bot.ID))
-	return s.SQLiteStore.UpdateBot(ctx, bot)
+func (s stepStore) EditBot(ctx context.Context, botID string, edit func(model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
+	before, after, err = s.SQLiteStore.EditBot(ctx, botID, edit)
+	s.step(fmt.Sprintf("archived=%v %s", after.Archived, botID))
+	return before, after, err
 }
 
 // TestArchiveAndDeleteHoldBot: the bot is ended before it is stored as archived

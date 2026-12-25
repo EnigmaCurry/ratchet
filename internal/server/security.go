@@ -1121,11 +1121,7 @@ func (s *Server) onPodUnlocked(ctx context.Context, podID string) {
 	if bpa, ok := s.deps.Actor.(budgetPauseActor); ok {
 		bpa.ResumeBudgetPausedForPod(bg, podID)
 	}
-	if waker, ok := s.deps.Actor.(interface {
-		WakePendingForPod(context.Context, string)
-	}); ok {
-		waker.WakePendingForPod(bg, podID)
-	}
+	s.wakePendingForPod(bg, podID)
 }
 
 func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {

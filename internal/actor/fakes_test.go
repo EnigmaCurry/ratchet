@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -262,6 +263,27 @@ func (s *fakeStore) UpdateBot(ctx context.Context, b model.Bot) (model.Bot, erro
 	defer s.mu.Unlock()
 	s.bots[b.ID] = b
 	return b, nil
+}
+func (s *fakeStore) EditBot(_ context.Context, id string, edit func(model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before, ok := s.bots[id]
+	if !ok {
+		return before, after, model.ErrNotFound
+	}
+	change, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+	after = before
+	to, c := reflect.ValueOf(&after).Elem(), reflect.ValueOf(change)
+	for i := range c.NumField() {
+		if value := c.Field(i); !value.IsNil() {
+			to.FieldByName(c.Type().Field(i).Name).Set(value.Elem())
+		}
+	}
+	s.bots[id] = after
+	return before, after, nil
 }
 func (s *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error {
 	s.mu.Lock()
@@ -969,6 +991,9 @@ func (s *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([
 	if _, err := s.CloseTask(ctx, c.TaskID, c.Result); err != nil {
 		return nil, err
 	}
+	if c.Reported {
+		_ = s.MarkTaskReportedToParent(ctx, c.TaskID)
+	}
 	_, _ = s.CancelSchedulesByBot(ctx, c.TaskID)
 	saved := make([]model.Message, len(c.Messages))
 	for i, m := range c.Messages {
@@ -982,6 +1007,9 @@ func (s *fakeStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([
 			p.AlreadyAppended, p.MessageSeq = true, saved[i].Seq
 			c.Event.Payload, _ = json.Marshal(p)
 		}
+	}
+	if c.Event.ID == "" {
+		return saved, nil
 	}
 	_, err := s.EnqueueMailbox(ctx, c.Event)
 	return saved, err
@@ -1257,11 +1285,8 @@ func (s *fakeStore) EnsureUser(ctx context.Context, id, username, role string) (
 	return model.User{ID: id, Username: username, Role: role}, nil
 }
 func (s *fakeStore) ListUsers(ctx context.Context) ([]model.User, error) { return nil, nil }
-func (s *fakeStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
-	return model.User{ID: id, Username: username, DisplayName: displayName, Email: email}, nil
-}
-func (s *fakeStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.User, error) {
-	return u, nil
+func (s *fakeStore) EditUser(context.Context, string, func(model.User, int) (model.UserChange, error)) (before, after model.User, err error) {
+	return before, after, nil
 }
 func (s *fakeStore) CountUsers(ctx context.Context) (int, error)        { return 0, nil }
 func (s *fakeStore) CountActiveAdmins(ctx context.Context) (int, error) { return 0, nil }
@@ -2373,14 +2398,15 @@ type reassignCall struct {
 	podKeyOrID string
 	fromBotID  string
 	toBotID    string
+	only       []string
 }
 
 // ReassignBotJobs implements the optional jobReassigner capability used by the
 // Engine to hand a task's background jobs to its parent on close.
-func (f *fakeSandbox) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string {
+func (f *fakeSandbox) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string, only ...string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reassignedCalls = append(f.reassignedCalls, reassignCall{podKeyOrID, fromBotID, toBotID})
+	f.reassignedCalls = append(f.reassignedCalls, reassignCall{podKeyOrID, fromBotID, toBotID, only})
 	return append([]string(nil), f.reassignedProcs...)
 }
 

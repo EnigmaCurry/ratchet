@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,7 +30,7 @@ const (
 // jobReassigner is the optional SandboxManager capability the Engine uses to
 // hand a task's still-running background jobs over to its parent on close.
 type jobReassigner interface {
-	ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string
+	ReassignBotJobs(podKeyOrID, fromBotID, toBotID string, only ...string) []string
 }
 
 // effectiveBot overlays a parent bot's live configuration onto a task row while
@@ -594,9 +595,34 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 		hopCount:      hop,
 		chainID:       chainID,
 	}); derr != nil {
+		if errors.Is(derr, model.ErrBotArchived) && task.IsOneOffTask() && task.IsBotStartedTask() {
+			e.closeUnstartedTask(ctx, pod, task)
+		}
 		return task, derr
 	}
 	return task, nil
+}
+
+// closeUnstartedTask closes a task whose bot was archived after the task was stored and
+// before its first message was queued. The archive found nothing to drop, and did not close
+// it like the others.
+func (e *Engine) closeUnstartedTask(ctx context.Context, pod model.Pod, task model.Bot) {
+	// Not as the turn that started it, which was dropped.
+	ctx, cancel := context.WithTimeout(model.WithTurnEvent(context.WithoutCancel(ctx), ""), model.StoreWriteTimeout)
+	defer cancel()
+	task, err := e.deps.Store.GetBot(ctx, task.ID)
+	if err != nil || !task.Archived || task.TaskStatus == model.TaskStatusClosed { // its Pod was reset, or it was closed
+		return
+	}
+	closed, err := e.deps.Store.CloseTask(ctx, task.ID, model.ArchivedTaskResult)
+	if err != nil {
+		e.recordLog("error", "actor", pod, task, "Failed to close a task that did not start", err.Error())
+		return
+	}
+	payload := model.TaskEventPayload{Action: model.TaskActionClosed, TaskID: task.ID, TaskTitle: displayTaskTitle(task), TaskMode: task.EffectiveTaskMode(), Summary: model.ArchivedTaskResult}
+	e.appendTaskEvent(ctx, pod, task, payload)
+	e.appendTaskEvent(ctx, pod, model.Bot{ID: task.ParentBotID}, payload)
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
 }
 
 // CloseTask is a user-initiated silent task close (no parent notification),
@@ -638,52 +664,21 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	defer e.holdBot(taskID, false)()
 	e.abortBotMonitors([]string{taskID})
 
+	if opts.NotifyParent {
+		e.CancelTaskBashApprovals(ctx, taskID, "system:task_closed")
+		return e.closeAndReport(ctx, pod, task, parent, opts)
+	}
+
 	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
 	e.CancelTaskBashApprovals(ctx, taskID, "system:task_closed")
 	var procIDs []string
 	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
 		procIDs = r.ReassignBotJobs(pod.ID, taskID, parent.ID)
 	}
-
-	summary := strings.TrimSpace(opts.Summary)
-	output := strings.TrimSpace(opts.Output)
-	facts := strings.TrimSpace(opts.Facts)
-	notifyParent := opts.NotifyParent
-
-	if notifyParent {
-		// Automatically capture the task's latest assistant deliverable when the
-		// user did not supply one (mirrors complete_task's fallback).
-		if output == "" {
-			output = boundOutput(e.latestTaskAssistantOutput(ctx, taskID), maxAutoOutputChars, taskID)
-		} else {
-			output = boundOutput(output, maxExplicitOutputChars, taskID)
-		}
-		if summary == "" {
-			summary = "Task completed and reported by user"
-		}
-	} else {
-		summary, output, facts = "", "", ""
-	}
-
-	result := summary
-	if output != "" {
-		result += "\n\n" + output
-	}
-	if facts != "" {
-		result += "\n\n" + facts
-	}
-
-	closed, err := e.deps.Store.CloseTask(ctx, taskID, result)
+	closed, err := e.deps.Store.CloseTask(ctx, taskID, "")
 	if err != nil {
 		return model.Bot{}, err
 	}
-	if notifyParent {
-		if err := e.deps.Store.MarkTaskReportedToParent(ctx, taskID); err != nil {
-			return model.Bot{}, err
-		}
-		closed.TaskReportedToParent = true
-	}
-
 	payload := model.TaskEventPayload{
 		Action:          model.TaskActionClosed,
 		TaskID:          taskID,
@@ -692,56 +687,173 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
-	wakeChainID := ""
-	if notifyParent {
-		payload.Action = model.TaskActionCompleted
-		payload.Summary = summary
-		payload.Output = output
-		payload.Facts = facts
-		if task.TaskRequesterBotID != "" {
-			if reqName := e.resolveRequesterName(ctx, pod, parent, task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID); reqName != "" {
-				payload.RequesterBotID = task.TaskRequesterBotID
-				payload.RequesterName = reqName
-				payload.RequesterTaskID = task.TaskRequesterTaskID
-				wakeChainID = task.TaskRequesterChainID
-			} else {
-				payload.RequesterUnreachable = true
-			}
-		}
-	}
-	// Persist the task_event on the task's own thread.
+	// A closed task_event on both threads, WITHOUT enqueuing any mailbox wakeup.
 	e.appendTaskEvent(ctx, pod, task, payload)
-
-	if notifyParent {
-		// Wake the parent by delivering the SAME task_event on the requester's
-		// original chain when peer-requested and reachable (or a fresh chain
-		// otherwise) at hop 1, so the parent evaluates the deliverable or
-		// relays it back.
-		if wakeChainID == "" {
-			wakeChainID = newChainID()
-		}
-		if nextHop := 1; nextHop <= e.maxHops() {
-			raw, _ := json.Marshal(payload)
-			_, _, _ = e.deliver(ctx, pod, parent, deliverSpec{
-				eventType:     model.EventTaskEvent,
-				content:       string(raw),
-				sender:        e.WorkspaceBotName(ctx, task),
-				senderPodID:   pod.ID,
-				senderPodSlug: pod.Slug,
-				authority:     "user",
-				hopCount:      nextHop,
-				chainID:       wakeChainID,
-				task:          taskID,
-			})
-		}
-	} else {
-		// Silent close: log a closed task_event on the parent thread WITHOUT
-		// enqueuing any mailbox wakeup.
-		e.appendTaskEvent(ctx, pod, parent, payload)
-	}
+	e.appendTaskEvent(ctx, pod, parent, payload)
 
 	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
 	return closed, nil
+}
+
+// closeAndReport closes a task for the user and tells its parent, which it wakes to
+// evaluate the deliverable or relay it back: both or neither.
+func (e *Engine) closeAndReport(ctx context.Context, pod model.Pod, task, parent model.Bot, opts model.TaskCloseOptions) (model.Bot, error) {
+	summary := strings.TrimSpace(opts.Summary)
+	output := strings.TrimSpace(opts.Output)
+	// Automatically capture the task's latest assistant deliverable when the
+	// user did not supply one (mirrors complete_task's fallback).
+	if output == "" {
+		output = boundOutput(e.latestTaskAssistantOutput(ctx, task.ID), maxAutoOutputChars, task.ID)
+	} else {
+		output = boundOutput(output, maxExplicitOutputChars, task.ID)
+	}
+	if summary == "" {
+		summary = "Task completed and reported by user"
+	}
+	const hop = 1
+	report := e.reportToParent(ctx, pod, task, parent, summary, output, strings.TrimSpace(opts.Facts), "user", hop)
+	report.Reported = true
+	untold := report.TaskCompletion // for a parent that takes no event
+	untold.Event = model.MailboxEvent{}
+	report.Messages = append(report.Messages, eventMessage(&report.Event))
+
+	saved, err := []model.Message(nil), model.ErrBotArchived
+	if hop <= e.maxHops() {
+		saved, err = e.deps.Store.CompleteTask(ctx, report.TaskCompletion)
+	}
+	if told := err == nil; told {
+		defer e.wakeForReport(ctx, report.Event)
+	} else if errors.Is(err, model.ErrBotArchived) {
+		saved, err = e.deps.Store.CompleteTask(ctx, untold)
+	}
+	if err != nil {
+		if now, open := report.notStored(); !open && now.ID != "" { // someone else was faster
+			return now, nil
+		}
+		return model.Bot{}, err
+	}
+	for _, m := range saved {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: m.BotID, Payload: m})
+	}
+	closed, err := e.deps.Store.GetBot(ctx, task.ID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	return closed, nil
+}
+
+// taskReport is a task that ends, and what its parent is told of it.
+type taskReport struct {
+	model.TaskCompletion
+	requesterName string
+	// notStored gives the task its background jobs back if it is still open, and returns
+	// it as it is.
+	notStored func() (task model.Bot, open bool)
+}
+
+// reportToParent hands the background jobs of task over to its parent and returns what
+// Store.CompleteTask needs to close the task and tell the parent. Messages has only the
+// completion task_event on the task's own thread (Slice 5's bottom summary card reads it
+// there); the caller adds the parent's.
+func (e *Engine) reportToParent(ctx context.Context, pod model.Pod, task, parent model.Bot, summary, output, facts, authority string, hop int) taskReport {
+	keepJobs := func() {}
+	r := taskReport{notStored: func() (model.Bot, bool) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.StoreWriteTimeout)
+		defer cancel()
+		now, err := e.deps.Store.GetBot(ctx, task.ID)
+		open := err == nil && now.TaskStatus != model.TaskStatusClosed
+		if open {
+			keepJobs()
+		}
+		return now, open
+	}}
+	payload := model.TaskEventPayload{
+		Action:    model.TaskActionCompleted,
+		TaskID:    task.ID,
+		TaskTitle: displayTaskTitle(task),
+		TaskMode:  task.EffectiveTaskMode(),
+		Summary:   summary,
+		Output:    output,
+		Facts:     facts,
+	}
+	if scs, err := e.deps.Store.ListSchedulesByBot(ctx, task.ID); err == nil {
+		for _, sc := range scs {
+			if sc.Enabled {
+				payload.CancelledTimers = append(payload.CancelledTimers, sc.ID) // by CompleteTask
+			}
+		}
+	}
+	if j, ok := e.deps.Sandbox.(jobReassigner); ok {
+		if ids := j.ReassignBotJobs(pod.ID, task.ID, parent.ID); len(ids) > 0 {
+			payload.HandedOverProcs = ids
+			keepJobs = func() { j.ReassignBotJobs(pod.ID, parent.ID, task.ID, ids...) }
+		}
+	}
+	// Wake the parent with the SAME task_event carrying the hop forward.
+	// When this task was started on behalf of a reachable peer bot, preserve
+	// the peer's original chain so cross-pod replyAllowed and task_chains
+	// routing hold when the parent relays the outcome back. Otherwise use a
+	// fresh chain so user-started or unreachable-peer work stays isolated.
+	chainID := ""
+	if task.TaskRequesterBotID != "" {
+		if name := e.resolveRequesterName(ctx, pod, parent, task.TaskRequesterBotID, task.TaskRequesterPodID, task.TaskRequesterChainID); name != "" {
+			payload.RequesterBotID = task.TaskRequesterBotID
+			payload.RequesterName = name
+			payload.RequesterTaskID = task.TaskRequesterTaskID
+			r.requesterName = name
+			chainID = task.TaskRequesterChainID
+		} else {
+			payload.RequesterUnreachable = true
+		}
+	}
+	if chainID == "" {
+		chainID = newChainID()
+	}
+	status := model.MailboxPending
+	if hop > e.maxHops() {
+		status = model.MailboxPausedHopLimit
+	} else if _, paused := e.isBotBudgetPaused(ctx, parent.ID); paused {
+		status = model.MailboxPausedBudget
+	}
+	raw, _ := json.Marshal(payload)
+	r.TaskID = task.ID
+	r.Result = joinReport(summary, output, facts)
+	r.Messages = []model.Message{taskEventMessage(pod, task, task.ID, string(raw))}
+	r.Event = e.newEvent(pod, parent, deliverSpec{
+		eventType:     model.EventTaskEvent,
+		content:       string(raw),
+		sender:        e.WorkspaceBotName(ctx, task),
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		authority:     authority,
+		chainID:       chainID,
+		task:          task.ID,
+	}, hop, status)
+	return r
+}
+
+// joinReport returns the result of a task as it is stored.
+func joinReport(summary, output, facts string) string {
+	result := summary
+	for _, part := range []string{output, facts} {
+		if part != "" {
+			result += "\n\n" + part
+		}
+	}
+	return result
+}
+
+// wakeForReport has a parent go on with the event about a task that CompleteTask stored.
+func (e *Engine) wakeForReport(ctx context.Context, ev model.MailboxEvent) {
+	switch ev.Status {
+	case model.MailboxPausedHopLimit:
+		e.setState(ctx, ev.PodID, ev.BotID, model.BotStatePausedHops, "")
+	case model.MailboxPausedBudget:
+		e.resumeIfNotPaused(ctx, ev.BotID)
+	case model.MailboxPending:
+		e.wake(ev.BotID)
+	}
 }
 
 // latestTaskAssistantOutput returns the task's most recent non-empty assistant
@@ -1089,85 +1201,12 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		return "", err
 	}
 
-	// From here on a cut of the turn changes nothing: the task is closed and its parent
-	// told, in one transaction, unless the archive that cut the turn came first.
-	if err := tc.ctx.Err(); err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(tc.ctx), model.StoreWriteTimeout)
+	// The task is closed and its parent told, in one transaction. A cut of the turn before
+	// that is stored, also while the database is busy, leaves the task open.
+	storeCtx, cancel := context.WithTimeout(tc.ctx, model.StoreWriteTimeout)
 	defer cancel()
-
-	var cancelled []model.Schedule // by CompleteTask
-	if scs, err := e.deps.Store.ListSchedulesByBot(ctx, tc.bot.ID); err == nil {
-		for _, sc := range scs {
-			if sc.Enabled {
-				cancelled = append(cancelled, sc)
-			}
-		}
-	}
-	var procIDs []string
-	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
-		procIDs = r.ReassignBotJobs(tc.pod.ID, tc.bot.ID, parent.ID)
-	}
-
-	result := summary
-	if output != "" {
-		result += "\n\n" + output
-	}
-	if facts != "" {
-		result += "\n\n" + facts
-	}
-	payload := model.TaskEventPayload{
-		Action:          model.TaskActionCompleted,
-		TaskID:          tc.bot.ID,
-		TaskTitle:       displayTaskTitle(tc.bot),
-		TaskMode:        fresh.EffectiveTaskMode(),
-		Summary:         summary,
-		Output:          output,
-		Facts:           facts,
-		CancelledTimers: scheduleIDs(cancelled),
-		HandedOverProcs: procIDs,
-	}
-	wakeChainID := ""
-	if fresh.TaskRequesterBotID != "" {
-		if reqName := e.resolveRequesterName(ctx, tc.pod, parent, fresh.TaskRequesterBotID, fresh.TaskRequesterPodID, fresh.TaskRequesterChainID); reqName != "" {
-			payload.RequesterBotID = fresh.TaskRequesterBotID
-			payload.RequesterName = reqName
-			payload.RequesterTaskID = fresh.TaskRequesterTaskID
-			wakeChainID = fresh.TaskRequesterChainID
-		} else {
-			payload.RequesterUnreachable = true
-		}
-	}
-	// Wake the parent with the SAME task_event carrying hop+1 forward.
-	// When this task was started on behalf of a reachable peer bot, preserve
-	// the peer's original chain so cross-pod replyAllowed and task_chains
-	// routing hold when the parent relays the outcome back. Otherwise use a
-	// fresh chain so user-started or unreachable-peer work stays isolated.
-	if wakeChainID == "" {
-		wakeChainID = newChainID()
-	}
-	raw, _ := json.Marshal(payload)
-	nextHop := tc.hop + 1
-	wakeSpec := deliverSpec{
-		eventType:     model.EventTaskEvent,
-		content:       string(raw),
-		sender:        e.WorkspaceBotName(ctx, tc.bot),
-		senderPodID:   tc.pod.ID,
-		senderPodSlug: tc.pod.Slug,
-		authority:     "delegated_user",
-		hopCount:      nextHop,
-		chainID:       wakeChainID,
-		task:          tc.bot.ID,
-	}
-	hopPaused := nextHop > e.maxHops()
-	status := model.MailboxPending
-	if hopPaused {
-		status = model.MailboxPausedHopLimit
-	} else if _, paused := e.isBotBudgetPaused(ctx, parent.ID); paused {
-		status = model.MailboxPausedBudget
-	}
-	wake := e.newEvent(tc.pod, parent, wakeSpec, nextHop, status)
+	report := e.reportToParent(storeCtx, tc.pod, fresh, parent, summary, output, facts, "delegated_user", tc.hop+1)
+	hopPaused := report.Event.Status == model.MailboxPausedHopLimit
 
 	answer := fmt.Sprintf("Task completed. Result: %s", summary)
 	if hopPaused {
@@ -1175,7 +1214,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	}
 	// The completion task_event on the task's own thread (Slice 5's bottom summary
 	// card reads it here), the answer to this tool call, and the parent's message.
-	msgs := []model.Message{taskEventMessage(tc.pod, tc.bot, tc.bot.ID, string(raw))}
+	msgs := report.Messages
 	msgs[0].EndsEvents = tc.turnEvents
 	if tc.toolCallID != "" {
 		msgs = append(msgs, model.Message{
@@ -1185,17 +1224,20 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	}
 	if hopPaused {
 		notice := fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed: automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID)
-		if payload.RequesterName != "" {
-			notice = fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed (requested by %s): automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID, payload.RequesterName)
+		if report.requesterName != "" {
+			notice = fmt.Sprintf("MAX_BOT_HOPS (%d) reached when task %q (%s) completed (requested by %s): automatic parent wakeup was paused for operator resume.", e.maxHops(), displayTaskTitle(tc.bot), tc.bot.ID, report.requesterName)
 		}
-		msgs = append(msgs, errorNotice(tc.pod, parent, wakeChainID, nextHop, notice))
+		msgs = append(msgs, errorNotice(tc.pod, parent, report.Event.ChainID, report.Event.HopCount, notice))
 	} else {
-		msgs = append(msgs, eventMessage(&wake))
+		msgs = append(msgs, eventMessage(&report.Event))
 	}
-	saved, err := e.deps.Store.CompleteTask(ctx, model.TaskCompletion{TaskID: tc.bot.ID, Result: result, Messages: msgs, Event: wake})
+	report.Messages = msgs
+	saved, err := e.deps.Store.CompleteTask(storeCtx, report.TaskCompletion)
 	if err != nil {
+		report.notStored()
 		return "", err
 	}
+	ctx := context.WithoutCancel(tc.ctx) // it is done, whatever comes of the turn
 	// A closed task takes no notices; its monitors would only keep their slots.
 	e.abortBotMonitors([]string{tc.bot.ID})
 	for _, m := range saved {
@@ -1205,14 +1247,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		}
 		e.publish(model.SSEEvent{Type: "message_created", PodID: tc.pod.ID, BotID: m.BotID, Payload: m})
 	}
-	switch status {
-	case model.MailboxPausedHopLimit:
-		e.setState(ctx, tc.pod.ID, parent.ID, model.BotStatePausedHops, "")
-	case model.MailboxPausedBudget:
-		e.resumeIfNotPaused(ctx, parent.ID)
-	case model.MailboxPending:
-		e.wake(parent.ID)
-	}
+	e.wakeForReport(ctx, report.Event)
 
 	// Notify live UI clients that the task transitioned to closed.
 	if closed, err := e.deps.Store.GetBot(ctx, tc.bot.ID); err == nil {

@@ -65,7 +65,7 @@ func newRealRecoveryHarness(t *testing.T) *realRecoveryHarness {
 // exec changes the database behind the store's back.
 func (h *realRecoveryHarness) exec(t *testing.T, query string, args ...any) {
 	t.Helper()
-	db, err := sql.Open("sqlite", h.dbPath)
+	db, err := sql.Open("sqlite", h.dbPath+"?_pragma=busy_timeout(10000)")
 	if err != nil {
 		t.Fatal(err)
 	}

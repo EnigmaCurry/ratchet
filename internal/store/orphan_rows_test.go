@@ -288,26 +288,43 @@ func TestFindOrphanRowsOddKeys(t *testing.T) {
 	}
 }
 
-// Open indexes the left-over messages of a deleted bot whose Pod exists; no search
-// returns them, as docs/setup.md says.
+// Open keeps the left-over messages of a deleted bot whose Pod exists out of the search
+// index, and takes out what an older version put there.
 func TestSearchFindsNoMessagesOfDeletedBot(t *testing.T) {
 	ctx := context.Background()
 	s, db, _ := orphanFixture(t)
 	mustExec(t, db, `UPDATE messages SET content = 'zebra'`)
 	mustExec(t, db, `DELETE FROM bots WHERE id = 'gone-bot'`)
-	mustExec(t, db, `DELETE FROM messages_fts`)
-	if _, _, err := s.repairSearchIndex(ctx); err != nil {
-		t.Fatal(err)
+	indexed := func() (n int) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra' AND bot_id = 'gone-bot'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	n := 0
-	if err := db.QueryRow(`SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'zebra' AND bot_id = 'gone-bot'`).Scan(&n); err != nil || n != 1 {
-		t.Errorf("%d messages of the deleted bot in the index, %v", n, err)
-	}
-	for bot, want := range map[string]int{"gone-bot": 0, "kept-bot": 1} {
-		if found, err := s.SearchMessagesFTS(ctx, bot, "zebra", 10); err != nil || len(found) != want {
-			t.Errorf("%s: %d found, %v; want %d", bot, len(found), err, want)
+	check := func(when string, wantAdded, wantRemoved int64) {
+		t.Helper()
+		added, removed, err := s.repairSearchIndex(ctx)
+		if err != nil || added != wantAdded || removed != wantRemoved {
+			t.Errorf("%s: %d added, %d removed, %v; want %d and %d", when, added, removed, err, wantAdded, wantRemoved)
+		}
+		if n := indexed(); n != 0 {
+			t.Errorf("%s: %d messages of the deleted bot in the index", when, n)
+		}
+		for bot, want := range map[string]int{"gone-bot": 0, "kept-bot": 1} {
+			if found, err := s.SearchMessagesFTS(ctx, bot, "zebra", 10); err != nil || len(found) != want {
+				t.Errorf("%s: %s: %d found, %v; want %d", when, bot, len(found), err, want)
+			}
 		}
 	}
+	if indexed() == 0 {
+		t.Fatal("the messages of the deleted bot are not in the index to begin with")
+	}
+	mustExec(t, db, `DELETE FROM messages_fts WHERE bot_id = 'kept-bot'`)
+	check("copies there", 1, 1)
+	check("again", 0, 0)
+	mustExec(t, db, `DELETE FROM messages_fts`)
+	check("empty index", 3, 0)
 }
 
 // While a server makes and deletes Pods, none of their rows look left over.

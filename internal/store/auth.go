@@ -60,7 +60,7 @@ func (s *SQLiteStore) CreateAuthSession(ctx context.Context, sess model.AuthSess
 
 // GetAuthSessionByTokenHash looks up an unexpired session by token hash.
 func (s *SQLiteStore) GetAuthSessionByTokenHash(ctx context.Context, tokenHash string) (model.AuthSession, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader(ctx).QueryRowContext(ctx,
 		`SELECT `+authSessionColumns+` FROM auth_sessions WHERE token_hash = ?`,
 		strings.TrimSpace(tokenHash),
 	)
@@ -74,8 +74,12 @@ func (s *SQLiteStore) GetAuthSessionByTokenHash(ctx context.Context, tokenHash s
 	return sess, nil
 }
 
-// TouchAuthSession updates a session's last-seen timestamp.
+// TouchAuthSession updates a session's last-seen timestamp. Not for Stop, which would have
+// to wait like any write: the next request does it.
 func (s *SQLiteStore) TouchAuthSession(ctx context.Context, id string, at time.Time) error {
+	if forStop(ctx) {
+		return nil
+	}
 	if at.IsZero() {
 		at = nowUTC()
 	}

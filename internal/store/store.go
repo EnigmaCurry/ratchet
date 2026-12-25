@@ -40,6 +40,7 @@ func (e notFoundError) Is(target error) bool {
 type SQLiteStore struct {
 	db               *sql.DB
 	hold             *sql.DB         // see Open; nil if not opened by it
+	read             *sql.DB         // see reader; nil if not opened by Open
 	activePrivileged map[string]bool // latched once at startup; immutable after Open
 
 	krMu    sync.RWMutex
@@ -73,8 +74,8 @@ func Open(dbPath string) (*SQLiteStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
-	// A single shared connection serializes every operation, so concurrent
-	// goroutines never observe SQLITE_BUSY. WAL still serves fast reads.
+	// A single shared connection serializes every operation, but for what Stop reads
+	// (reader), so concurrent goroutines never observe SQLITE_BUSY. WAL still serves fast reads.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -114,6 +115,13 @@ func Open(dbPath string) (*SQLiteStore, error) {
 		s.Close()
 		return nil, err
 	}
+	if jm == "wal" { // else a write keeps readers out, or the database is in memory and each connection has its own
+		if s.read, err = sql.Open("sqlite", dbPath+params+"&_pragma=query_only(ON)"); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("store: open sqlite for reading: %w", err)
+		}
+		s.read.SetMaxOpenConns(1)
+	}
 	if err := s.latchPrivileged(); err != nil {
 		s.Close()
 		return nil, err
@@ -126,7 +134,33 @@ func (s *SQLiteStore) Close() error {
 	if s.hold != nil {
 		s.hold.Close()
 	}
+	if s.read != nil {
+		s.read.Close()
+	}
 	return s.db.Close()
+}
+
+type stopKey struct{}
+
+// ForStop marks the context of a request to stop a bot. See reader.
+func ForStop(ctx context.Context) context.Context { return context.WithValue(ctx, stopKey{}, true) }
+
+func forStop(ctx context.Context) bool { return ctx.Value(stopKey{}) != nil }
+
+// reader is for what a request reads before it is let through: its session, user, bot, Pod
+// and membership. Only for Stop is it another connection than that of all other calls. A
+// write that waits for another process has that one for as long, and Stop must get through
+// to end the wait.
+//
+// It does not see what that write is about to change, so Stop is also let through for
+// someone whose access is being taken away: it does no harm. Any other request must queue
+// behind the write. Never use it inside a transaction: it misses what the caller has not
+// committed.
+func (s *SQLiteStore) reader(ctx context.Context) *sql.DB {
+	if s.read != nil && forStop(ctx) {
+		return s.read
+	}
+	return s.db
 }
 
 // SetKeyring wires the in-memory Vault keyring used to seal/open Pod content at

@@ -619,6 +619,8 @@ Step 1 (backlog #162) adds Model Context Protocol (MCP) support without adding a
 - **`users`**: `id` (immutable UUID PK — internal key referenced by `pod_members`, `webauthn_credentials`, `auth_sessions`, `vault_config`, `user_settings`, `push_devices`, `ssh_clients`), `username` (UNIQUE, case-insensitive, renamable by admins only), `display_name`, `email`, `role` (`admin` | `user`), `disabled` (boolean), `max_pods`, `max_running_pods`, `max_total_cpus`, `max_total_memory_mb`, `created_at`, `updated_at`.
 - **`pod_members`**: `(pod_id, user_id)` PK, `pod_id` (`REFERENCES pods(id) ON DELETE CASCADE`), `user_id`, `role` (`viewer` | `editor` | `owner`), `created_at` (authorizes every Pod/Bot/File/Terminal/SSE/Push operation today and prepares the schema for future multi-user shared Pods).
 - **`pods`**: `id` (PK), `owner_user_id`, `slug` (`UNIQUE(owner_user_id, slug)`, e.g. `infra`; fixed once the Pod exists, because its container, network and workspace volume are named after it: `PUT /api/pods/{id}` with another slug answers `409` and saves nothing), `display_name`, `created_by`, `sandbox_image` (`""` = the server default `RATCHET_SANDBOX_IMAGE`, so default Pods follow a change to it; any other value is a custom image, admin-only), `sandbox_image_set_by` (the admin user id that set or approved a custom `sandbox_image`; `""` = not approved, which quarantines a custom image), `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `privileged` (boolean, default `false`; admin-only, latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `cpu_limit` (max CPU cores, `0` = unlimited, or capped by the owner's quota, §5.1), `memory_limit_mb` (max RAM in MiB, `0` likewise), `encrypted` (boolean, opt-in default `false`), `encrypted_dek` (P-256 ECIES-sealed 256-bit Pod DEK), `auto_lock_seconds` (FIDO auth auto-lockout duration in seconds, default `43200` / `12h`), `created_at`.
+- **Saving a bot's settings:** as for a Pod (below), a request writes only what it changes, to the row as it is at that moment (`EditBot`), so one that read the bot before an archive or an unarchive does not undo that. Whether its models may be combined is judged again if the stored ones changed meanwhile.
+- **Saving a user's settings:** likewise (`EditUser`): a request of an admin that changes a quota does not enable a user again whom another has just disabled, nor give a role back. That the last active admin stays is checked in the same transaction.
 - **Saving a Pod's settings:** a request writes only the settings that it names, to the row as it is at that moment (`EditPod`: one transaction that reads the row and updates the named columns), never a whole Pod that it read before. So a request that waits, for the engine to take new limits or for a build, undoes nothing that was stored meanwhile, and of two requests that change different settings both count. In `PUT /api/pods/{podID}`:
   - *Absent, or `null`:* unchanged, for every setting.
   - *Equal to what is stored when the request arrives:* the same as absent. An open page sends settings along as it knew them; those are not written over a value that is stored while the request waits. A firewall policy among them is applied again if it is still the stored one, because a failure can have left it unapplied. It counts as set by this request too, from when that came: if the one that stored it fails later, it stays, and it is what a newer policy goes back to that fails. The server counts the policies that are stored for a Pod to tell what is newer, so this holds also if a later request stores the same policy again. If a newer one was applied meanwhile, that one holds, and this is no failure. If the policy was taken back before the request was read to its end, the answer is `409` and nothing is saved. A page that is older than the stored value sends a different one, which counts as a change: a client should send only what its user changed.
@@ -635,7 +637,7 @@ Step 1 (backlog #162) adds Model Context Protocol (MCP) support without adding a
 - **`task_chains`**: `chain_id` (PK), `task_id` (`REFERENCES bots(id) ON DELETE CASCADE`), `pod_id`, `created_at` — maps a message `chain_id` to the task that owns it so inbound replies route back to the owning task; indexed by `idx_task_chains_task(task_id)`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
-- **`messages_fts`**: SQLite FTS5 virtual table indexing `messages(content)` filtered by `bot_id`, kept by triggers on `messages`. Opening the database replaces a trigger only if it differs, in one transaction, so a server that writes meanwhile loses nothing, and indexes messages that are missing (0.4 s for 200,000 messages if none is), in batches of at most 500 messages or 1 MB, between which a server can write. That includes left-over messages of a deleted bot in a plain Pod that exists (`db-orphans` in `ratchet doctor`); a search looks up the bot first, and so returns none of them. Every transaction of the store that can write takes the write lock when it begins, and so waits for another process (up to 30 s, `model.StoreBusyTimeout`, as every connection to the database does) instead of failing at once. The server has one connection, so meanwhile it answers only what needs no database, such as `/healthz`; after 5 s it logs that a write has not finished. Each connection gets its pragmas (`busy_timeout`, `foreign_keys`, `synchronous`) from the data source name, because one whose call was cancelled is replaced by a new one. Opening a database that is up to date takes no write lock. `ratchet doctor`, `auth users`, `auth sessions`, `llm list`, `llm grants` and `llm usage` open the database read-only, without migrations. `ratchet db clean-orphans --apply` deletes the rows that `db-orphans` counts: one query finds them for both, and the transaction is rolled back unless each table has lost exactly that many rows, none is left and no foreign key is broken. It opens the database with SQLite's `locking_mode=EXCLUSIVE`, which fails while any other connection has it open: in WAL mode each connection keeps a shared lock on the file from its first read until it closes. As the server's one connection is replaced after a cancelled call, `store.Open` keeps a second one for that lock, which does nothing else. A server of an older version has no such connection and is not always noticed: it must be stopped by hand before `--apply`. Rows with `''` in a foreign key are counted apart and never deleted, and `--apply` refuses while there are any.
+- **`messages_fts`**: SQLite FTS5 virtual table indexing `messages(content)` filtered by `bot_id`, kept by triggers on `messages`. Opening the database replaces a trigger only if it differs, in one transaction, so a server that writes meanwhile loses nothing, and indexes messages that are missing (0.4 s for 200,000 messages if none is), in batches of at most 500 messages or 1 MB, between which a server can write. It takes out what has no message, and left-over messages of a deleted bot (`db-orphans` in `ratchet doctor`), which no search returns. Every transaction of the store that can write takes the write lock when it begins, and so waits for another process (up to 30 s, `model.StoreBusyTimeout`, as every connection to the database does) instead of failing at once. The server has one connection, so meanwhile it answers only what needs no database, such as `/healthz`; after 5 s it logs that a write has not finished. Each connection gets its pragmas (`busy_timeout`, `foreign_keys`, `synchronous`) from the data source name, because one whose call was cancelled is replaced by a new one. Opening a database that is up to date takes no write lock. `ratchet doctor`, `auth users`, `auth sessions`, `llm list`, `llm grants` and `llm usage` open the database read-only, without migrations. `ratchet db clean-orphans --apply` deletes the rows that `db-orphans` counts: one query finds them for both, and the transaction is rolled back unless each table has lost exactly that many rows, none is left and no foreign key is broken. It opens the database with SQLite's `locking_mode=EXCLUSIVE`, which fails while any other connection has it open: in WAL mode each connection keeps a shared lock on the file from its first read until it closes. As the server's one connection is replaced after a cancelled call, `store.Open` keeps a second one for that lock, which does nothing else. A server of an older version has no such connection and is not always noticed: it must be stopped by hand before `--apply`. Rows with `''` in a foreign key are counted apart and never deleted only because of it, and `--apply` refuses while there are any.
 - **`checkpoints`**: `id` (PK), `bot_id` (FK), `covered_through_seq`, `summary_markdown`, `token_estimate`, `created_at`.
 - **`mailbox_events`**: `id` (PK), `bot_id` (FK), `pod_id` (FK), `sender_pod_id` (nullable FK), `event_type`, `payload_json`, `chain_id`, `hop_count`, `status`, `created_at`. An event with status `admitting` is being taken in: its message is not stored yet. Those that a server left so are removed when the next one starts (`ratchet serve` only: another command can open the database while a server takes one in). `dropped` is final: the bot was archived before the event was dealt with (see "Archiving drops the queue"); `done` means that a turn had it.
 - **`webhooks`**: `id` (PK), `slug` (UNIQUE), `pod_id` (FK), `target_bot_id` (FK), `secret_mode` (`bearer`, `hmac_sha256`), `secret_value`, `prompt_template`, `enabled`, `last_triggered_at`.
@@ -665,7 +667,7 @@ stateDiagram-v2
     Closed --> Deleted: "DELETE (204)"
     Deleted --> [*]
     note right of Open: DELETE while open returns 409
-    note right of Closed: parent archive/unarchive preserves each task's Open/Closed status
+    note right of Closed: parent archive/unarchive keeps each task's status, except for a one-off task that is cut
 ```
 
 - **`open` ↔ `closed`:** A task starts `open`; `complete_task` (the LLM, on a
@@ -694,9 +696,9 @@ stateDiagram-v2
 - **Parent archive/unarchive is status-preserving:** archiving (or restoring) a
   parent cascades only its `name` and `archived` flag to child tasks
   (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
-  untouched. A task of an archived parent is hidden from the sidebar, and
+  untouched, except for a one-off task that loses events (below). A task of an archived parent is hidden from the sidebar, and
   reopening one whose parent is archived returns `409`.
-- **Archiving drops the queue:** the transaction in `UpdateBot` that archives a bot
+- **Archiving drops the queue:** the transaction in `EditBot` that archives a bot
   also sets every unfinished `mailbox_events` row of the bot and its tasks to
   `dropped`: `pending`, `paused_hop_limit`, `paused_budget`, the `processing` ones
   of a turn that the archive cancels, and `admitting`. Each log that lost events gets
@@ -708,6 +710,23 @@ stateDiagram-v2
   - *No way back:* `UpdateMailboxStatus` never changes a `dropped` row, so neither a
     turn that puts back an event it had claimed nor an admission that finishes late
     can queue it again. Unarchiving and restarting Ratchet wake nothing.
+  - *Who waits is told:* another bot that waits for the archived one or its tasks gets
+    a `system_notice` (`Bot "b" was archived before it was done with what you asked of
+    it. It will not answer.`; `"pod-slug/b"` in another Pod) and an event, on the chain
+    of the request, that has it go on (`BotArchivedNote`). For a message that was parked
+    at the hop limit it has the hop of the turn that sent it, not the one too many.
+    Told are the senders of the dropped messages, who asked for a task that is closed (next point), and those for
+    whom a dropped task or approval result was meant; each is told once. If a task
+    asked, the note goes there, or to its bot if the task is closed. A bot that is
+    archived itself is not told, nor one of a locked Pod: nothing can be stored there,
+    and the server log says so. The note is stored in the transaction of the archive,
+    so a restart does not lose it.
+  - *A one-off task that is cut:* one that a bot started and that loses events would
+    stay open with nothing to go on with. It is closed in the same transaction, with
+    `ArchivedTaskResult` as its result and a `closed` `task_event` in its log and its
+    parent's; its timers are cancelled. One whose first message is refused because the
+    archive came first is closed right after (`closeUnstartedTask`). Tasks of the user,
+    open-ended ones, and those that lost no event stay open.
   - *Late events:* `EnqueueMailbox` refuses an archived bot (or a task of one) with
     `ErrBotArchived` in the `INSERT` itself, whatever the source: user, Matrix,
     webhook (`409`), another bot, timer, monitor, process exit, approval, restart
@@ -718,9 +737,10 @@ stateDiagram-v2
     and counts them whether the turn has ended or not, and if the archive fails they
     wake the bot again. Its context carries its event's ID (`model.WithTurnEvent`), and
     the store refuses each message or event from such a context, in the `INSERT`
-    itself, once that event is `dropped`: nothing of the turn comes after the note,
-    however long it takes to stop and also after unarchiving. Tool calls it left open
-    are answered with an error before the note. What it spent stays in the usage
+    itself, once that event is `dropped`, or gone with a reset of the Pod: nothing of
+    the turn comes after the note, however long it takes to stop and also after
+    unarchiving, or into the emptied log. Tool calls it left open are answered with an
+    error before the note; so are those of a turn that Stop ends. What it spent stays in the usage
     records. A final answer and the `done` of its events are stored in one transaction
     (`Message.EndsEvents`), so a turn that finished first gets no note.
   - *Taken again:* a message that waited for "resume hops" is put in the log by the
@@ -731,7 +751,19 @@ stateDiagram-v2
     cancels its schedules, and stores the result and the event for the parent in one
     transaction (`Store.CompleteTask`). A cut finds the task open and the parent not
     told, or both done; an archive just after it drops the parent's event with a note
-    in the parent's log.
+    in the parent's log. The task's running jobs go to the parent before that, and
+    back if it fails. Stop ends the wait for a busy database, and the task stays open,
+    also if other writes of the server wait. For this, what the Stop request reads
+    before it is let through (session, user, bot, Pod, membership) has a read-only
+    connection of its own (`ForStop`). So Stop also goes through for someone whose
+    access is being taken away by a write that still waits, which does no harm. All
+    other requests share one connection: one that comes while that write waits queues
+    behind it, and is judged by what it has changed. Stop is answered when it has stored the bot's
+    state, and the jobs go back to the task: both after the wait. It does not count as a
+    use of its session.
+    A user who closes a task with a report to its parent takes the same transaction.
+    A message that reaches the task during its last step is still answered, also if
+    an archive that then fails had cut that step.
   - *The same request again:* a dropped event gives up its `request_id`, so a webhook
     sent again after unarchiving runs as new, once.
   - *Unarchiving* drops likewise what an older version left queued.
@@ -990,7 +1022,7 @@ sequenceDiagram
   auto-captures the task's latest non-empty assistant message as `output` when
   none is supplied (bounded + `read_task` hint), marks the task
   `task_reported_to_parent`, appends a `completed` `task_event` on the task
-  thread, and wakes the parent by delivering that same `task_event` on a fresh
+  thread, and (in one transaction with the close) wakes the parent by delivering that same `task_event` on a fresh
   `chain_id` at `hop=1`. The parent then evaluates the deliverable and — if
   changes are needed — calls `send_to_task(task_id, message)`, which reopens a
   closed task and delivers the revision notes back to it.

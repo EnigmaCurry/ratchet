@@ -30,6 +30,19 @@ type cutLLM struct {
 	mode    string // what the next call does: cancel, late, tool; else it answers
 	calls   int
 	started chan struct{}
+	jobs    func() // called when the background jobs of a task change hands
+}
+
+// cutStore tells when a task has been completed, or could not be.
+type cutStore struct {
+	*store.SQLiteStore
+	completed chan error
+}
+
+func (s cutStore) CompleteTask(ctx context.Context, c model.TaskCompletion) ([]model.Message, error) {
+	saved, err := s.SQLiteStore.CompleteTask(ctx, c)
+	s.completed <- err
+	return saved, err
 }
 
 func (l *cutLLM) set(mode string) {
@@ -60,6 +73,8 @@ func (l *cutLLM) CompleteStream(ctx context.Context, _ model.ChatRequest, _ func
 		<-ctx.Done()
 		time.Sleep(15 * time.Millisecond)
 		return model.ChatResponse{Content: "LATE REPLY"}, nil
+	case "complete":
+		return model.ChatResponse{ToolCalls: []model.ToolCall{{ID: "c1", Type: "function", Function: model.ToolCallFunction{Name: "complete_task", Arguments: `{"summary":"THE-RESULT"}`}}}}, nil
 	case "tool":
 		call := func(id string) model.ToolCall {
 			return model.ToolCall{ID: id, Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"sleep 9"}`}}
@@ -82,20 +97,30 @@ func (s cutSandbox) RunBash(ctx context.Context, _ model.BashRequest) (model.Bas
 	return model.BashResult{Output: "killed", ExitCode: 137}, nil
 }
 
+func (s cutSandbox) ReassignBotJobs(_, _, _ string, _ ...string) []string {
+	if s.l.jobs != nil {
+		s.l.jobs()
+	}
+	return []string{"job"}
+}
+
 type cutEnv struct {
 	t   *testing.T
 	st  *store.SQLiteStore
 	db  string
 	srv http.Handler
-	llm *cutLLM
-	pod model.Pod
+	dep server.Deps // of srv
+	// completed has the outcome of each complete_task.
+	completed chan error
+	llm       *cutLLM
+	pod       model.Pod
 }
 
 func newCutEnv(t *testing.T) *cutEnv {
 	t.Helper()
 	tmp := t.TempDir()
 	cfg := config.Config{DataDir: tmp, BlobsDir: filepath.Join(tmp, "blobs"), AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
-	e := &cutEnv{t: t, db: filepath.Join(tmp, "ratchet.db"), llm: &cutLLM{started: make(chan struct{}, 4)}}
+	e := &cutEnv{t: t, db: filepath.Join(tmp, "ratchet.db"), llm: &cutLLM{started: make(chan struct{}, 4)}, completed: make(chan error, 4)}
 	st, err := store.Open(e.db)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +130,7 @@ func newCutEnv(t *testing.T) *cutEnv {
 	sm := skills.NewManager(tmp, st, sb)
 	hub := actor.NewEventHub()
 	eng := actor.NewEngine(actor.Deps{
-		Cfg: cfg, Store: st, Sandbox: sb, LLM: e.llm, Hub: hub, Skills: sm,
+		Cfg: cfg, Store: cutStore{st, e.completed}, Sandbox: sb, LLM: e.llm, Hub: hub, Skills: sm,
 		Searcher:  web.NewSearcher("", "", nil),
 		Fetcher:   web.NewFetcher(false),
 		Blobs:     compaction.NewBlobStore(cfg.BlobsDir, 12*1024),
@@ -120,11 +145,12 @@ func newCutEnv(t *testing.T) *cutEnv {
 		eng.Wait()
 		_ = st.Close()
 	})
-	e.srv = server.New(server.Deps{
+	e.dep = server.Deps{
 		Cfg: cfg, Store: st, Sandbox: sb, Skills: sm, Hub: hub, Actor: eng,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
-	})
+	}
+	e.srv = server.New(e.dep)
 	if e.pod, err = st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"}); err != nil {
 		t.Fatal(err)
 	}
@@ -319,6 +345,52 @@ func TestArchiveAfterTurnHasNoNote(t *testing.T) {
 		}
 		if log := e.log(bot); len(log) != 2 {
 			t.Fatalf("log = %+v, want the message and its answer", log)
+		}
+	}
+}
+
+// useSessions has srv take login sessions, as cmd/ratchet sets it up.
+func (e *cutEnv) useSessions() {
+	e.dep.AuthMiddleware = auth.SessionMiddleware(auth.SessionMiddlewareOptions{
+		LookupSession: e.st.GetAuthSessionByTokenHash,
+		TouchSession:  e.st.TouchAuthSession,
+		CheckUserActive: func(ctx context.Context, id string) bool {
+			u, err := e.st.GetUser(ctx, id)
+			return err != nil || !u.Disabled
+		},
+	})
+	e.srv = server.New(e.dep)
+}
+
+// login returns the cookie of a new session that was last used at the given time.
+func (e *cutEnv) login(user string, seen time.Time) *http.Cookie {
+	e.t.Helper()
+	raw, hash, err := auth.GenerateToken()
+	if err == nil {
+		_, err = e.st.CreateAuthSession(context.Background(), model.AuthSession{TokenHash: hash, User: user, ExpiresAt: time.Now().Add(time.Hour), LastSeenAt: seen})
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return &http.Cookie{Name: auth.SessionCookieName(false), Value: raw}
+}
+
+// holdDatabase has another connection write to the database, as another process does,
+// until free is called.
+func (e *cutEnv) holdDatabase() (free func()) {
+	e.t.Helper()
+	db, err := sql.Open("sqlite", e.db+"?_txlock=immediate&_pragma=busy_timeout(10000)")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { db.Close() })
+	tx, err := db.Begin()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return func() {
+		if err := tx.Rollback(); err != nil {
+			e.t.Error(err)
 		}
 	}
 }

@@ -417,12 +417,17 @@ const (
 // being archived: a call without an answer would make the next prompt invalid.
 const ArchivedToolResultContent = "error: tool call interrupted because the bot was being archived; it may not have completed, and it was NOT run again."
 
+// StoppedToolResultContent answers the tool calls of a reply that did not run because its
+// turn was stopped before.
+const StoppedToolResultContent = "error: tool call NOT run: the turn was stopped before it."
+
 type turnEventKey struct{}
 
 // WithTurnEvent marks ctx as belonging to the turn that eventID started. Once that
-// event is dropped, because the bot was archived, the store refuses with
-// ErrBotArchived what the turn still wants to put in a log or a queue: checked in the
-// write itself, so nothing of the turn comes after the note about the drop.
+// event is dropped, because the bot was archived, or deleted, because its Pod was reset,
+// the store refuses with ErrBotArchived what the turn still wants to put in a log or a
+// queue: checked in the write itself, so nothing of the turn comes after the note about
+// the drop, or into the wiped log.
 func WithTurnEvent(ctx context.Context, eventID string) context.Context {
 	return context.WithValue(ctx, turnEventKey{}, eventID)
 }
@@ -442,6 +447,16 @@ func ArchiveDropNote(botID, podID, podSlug string, n int, at time.Time) Message 
 		events = fmt.Sprintf("%d waiting events were", n)
 	}
 	return archiveNote(botID, podID, podSlug, "Archived: "+events+" dropped and will not be answered.", at)
+}
+
+// ArchivedTaskResult is the result of a one-off task that had not ended when its bot was
+// archived.
+const ArchivedTaskResult = "The bot was archived before this task was done."
+
+// BotArchivedNote tells botID that the bot at address, as send_bot_message has it, was
+// archived with something of botID's undone.
+func BotArchivedNote(botID, podID, podSlug, address string, at time.Time) Message {
+	return archiveNote(botID, podID, podSlug, fmt.Sprintf("Bot %q was archived before it was done with what you asked of it. It will not answer.", address), at)
 }
 
 // MissedSchedulesNote is the note in a bot's log that schedules came due while the
@@ -632,9 +647,11 @@ type Bot struct {
 	HoldsParentContext     bool             `json:"holds_parent_context,omitempty"`    // sticky: task has already received parent context (snapshot or history/sibling tools)
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 
-	// ArchiveNotes is set only on what UpdateBot returns: what it put in the logs of
-	// the bot and its tasks. These are the notes about events dropped at archive and
-	// schedules missed until unarchive, and the answers to tool calls it cut off.
+	// ArchiveNotes is set only on what EditBot returns: what it put in the logs of
+	// the bot and its tasks, and of bots that wait for them. These are the notes about
+	// events dropped at archive and schedules missed until unarchive, the answers to tool
+	// calls it cut off, the ends of tasks, and the notes to those who wait: these must be
+	// woken.
 	ArchiveNotes []Message `json:"-"`
 }
 
@@ -779,13 +796,15 @@ type Message struct {
 	OutputOf string `json:"-"`
 }
 
-// TaskCompletion is a task that ends by itself, and the report to its parent.
+// TaskCompletion is a task that ends, by itself or by the user, and the report to its
+// parent.
 type TaskCompletion struct {
-	TaskID string
-	Result string
+	TaskID   string
+	Result   string
+	Reported bool // by the user: see Bot.TaskReportedToParent
 	// Messages go into the logs of the task and of its parent, in this order.
 	Messages []Message
-	// Event tells the parent.
+	// Event tells the parent. One without an ID does not.
 	Event MailboxEvent
 }
 
@@ -1693,8 +1712,9 @@ type Store interface {
 	GetUserByUsername(ctx context.Context, username string) (User, error)
 	EnsureUser(ctx context.Context, id, username, role string) (User, error)
 	ListUsers(ctx context.Context) ([]User, error)
-	UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (User, error)
-	UpdateUserAdmin(ctx context.Context, u User) (User, error)
+	// EditUser writes the settings that edit names, and no others, as EditPod does.
+	// activeAdmins counts the admins that are not disabled, at that moment too.
+	EditUser(ctx context.Context, id string, edit func(current User, activeAdmins int) (UserChange, error)) (before, after User, err error)
 	CountUsers(ctx context.Context) (int, error)
 	CountActiveAdmins(ctx context.Context) (int, error)
 	GetFirstActiveAdmin(ctx context.Context) (User, error)
@@ -1733,7 +1753,8 @@ type Store interface {
 	GetBotByPodAndName(ctx context.Context, podID, name string) (Bot, error)
 	ListBotsByPod(ctx context.Context, podID string) ([]Bot, error)
 	ListAllBots(ctx context.Context) ([]Bot, error)
-	UpdateBot(ctx context.Context, bot Bot) (Bot, error)
+	// EditBot writes the settings that edit names, and no others, as EditPod does.
+	EditBot(ctx context.Context, botID string, edit func(current Bot) (BotChange, error)) (before, after Bot, err error)
 	UpdateBotState(ctx context.Context, botID, state string) error
 	SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error
 	DeleteBot(ctx context.Context, id string) error

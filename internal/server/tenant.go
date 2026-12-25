@@ -243,12 +243,10 @@ func (s *Server) handleUpdateAccountProfile(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusForbidden, "usernames can only be changed by an admin")
 		return
 	}
-	updated, err := s.deps.Store.UpdateUserProfile(r.Context(), u.ID, u.Username, req.DisplayName, req.Email)
+	_, updated, err := s.deps.Store.EditUser(r.Context(), u.ID, func(model.User, int) (model.UserChange, error) {
+		return model.UserChange{DisplayName: &req.DisplayName, Email: &req.Email}, nil
+	})
 	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -293,6 +291,8 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
+var errLastAdmin = errors.New("cannot disable or demote the last active admin")
+
 func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -308,16 +308,16 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	oldCPUs, oldMemoryMB := target.MaxTotalCPUs, target.MaxTotalMemoryMB
-	wasActiveAdmin := target.IsAdmin()
-	newUsername := ""
+	// As with a Pod, only what differs from the user as this request found it is a change:
+	// the rest stays as it is stored by the time that this is saved.
+	var change model.UserChange
 	if req.Username != nil {
 		if name := strings.ToLower(strings.TrimSpace(*req.Username)); name != "" && name != target.Username {
 			if code, err := s.checkNewUsername(r.Context(), name, target.ID); err != nil {
 				writeError(w, code, err.Error())
 				return
 			}
-			newUsername = name
+			change.Username = &name
 		}
 	}
 	if req.Role != nil {
@@ -326,87 +326,76 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "role must be \"admin\" or \"user\"")
 			return
 		}
-		target.Role = role
+		named(&change.Role, target.Role, role)
 	}
-	wasDisabled := target.Disabled
 	if req.Disabled != nil {
-		target.Disabled = *req.Disabled
+		named(&change.Disabled, target.Disabled, *req.Disabled)
 	}
 	if req.AllowPrivateLLMEndpoints != nil {
-		target.AllowPrivateLLMEndpoints = *req.AllowPrivateLLMEndpoints
+		named(&change.AllowPrivateLLMEndpoints, target.AllowPrivateLLMEndpoints, *req.AllowPrivateLLMEndpoints)
 	}
 	if req.MaxPods != nil {
 		if *req.MaxPods < 0 {
 			writeError(w, http.StatusBadRequest, "max_pods must be >= 0")
 			return
 		}
-		target.MaxPods = *req.MaxPods
+		named(&change.MaxPods, target.MaxPods, *req.MaxPods)
 	}
 	if req.MaxRunningPods != nil {
 		if *req.MaxRunningPods < 0 {
 			writeError(w, http.StatusBadRequest, "max_running_pods must be >= 0")
 			return
 		}
-		target.MaxRunningPods = *req.MaxRunningPods
+		named(&change.MaxRunningPods, target.MaxRunningPods, *req.MaxRunningPods)
 	}
+	// A quota from before there were bounds goes on, also when the form sends it back.
+	var newCPUs float64
+	var newMemoryMB int64
 	if req.MaxTotalCPUs != nil {
 		if *req.MaxTotalCPUs < 0 {
 			writeError(w, http.StatusBadRequest, "max_total_cpus must be >= 0")
 			return
 		}
-		target.MaxTotalCPUs = *req.MaxTotalCPUs
+		if named(&change.MaxTotalCPUs, target.MaxTotalCPUs, *req.MaxTotalCPUs); change.MaxTotalCPUs != nil {
+			newCPUs = *change.MaxTotalCPUs
+		}
 	}
 	if req.MaxTotalMemoryMB != nil {
 		if *req.MaxTotalMemoryMB < 0 {
 			writeError(w, http.StatusBadRequest, "max_total_memory_mb must be >= 0")
 			return
 		}
-		target.MaxTotalMemoryMB = *req.MaxTotalMemoryMB
-	}
-	// A quota from before there were bounds goes on, also when the form sends it back.
-	newCPUs, newMemoryMB := target.MaxTotalCPUs, target.MaxTotalMemoryMB
-	if newCPUs == oldCPUs {
-		newCPUs = 0
-	}
-	if newMemoryMB == oldMemoryMB {
-		newMemoryMB = 0
+		if named(&change.MaxTotalMemoryMB, target.MaxTotalMemoryMB, *req.MaxTotalMemoryMB); change.MaxTotalMemoryMB != nil {
+			newMemoryMB = *change.MaxTotalMemoryMB
+		}
 	}
 	if err := model.CheckUserQuota(newCPUs, newMemoryMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// Guard: never demote or disable the last active admin.
-	if wasActiveAdmin && !target.IsAdmin() {
-		admins, err := s.deps.Store.CountActiveAdmins(r.Context())
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
+	before, updated, err := s.deps.Store.EditUser(r.Context(), target.ID, func(cur model.User, activeAdmins int) (model.UserChange, error) {
+		// Guard: never demote or disable the last active admin.
+		stays := (change.Role == nil || *change.Role == model.UserRoleAdmin) && (change.Disabled == nil || !*change.Disabled)
+		if cur.IsAdmin() && !stays && activeAdmins <= 1 {
+			return model.UserChange{}, errLastAdmin
 		}
-		if admins <= 1 {
-			writeError(w, http.StatusBadRequest, "cannot disable or demote the last active admin")
-			return
-		}
-	}
-
-	if newUsername != "" {
+		c := change
 		// A display name left at its default (the old username) follows the rename.
-		displayName := target.DisplayName
-		if displayName == target.Username {
-			displayName = newUsername
+		if c.Username != nil && cur.DisplayName == cur.Username {
+			c.DisplayName = c.Username
 		}
-		if _, err := s.deps.Store.UpdateUserProfile(r.Context(), target.ID, newUsername, displayName, target.Email); err != nil {
-			if strings.Contains(err.Error(), "already exists") {
-				writeError(w, http.StatusConflict, "that username is already taken; choose another")
-				return
-			}
-			s.writeStoreError(w, err)
-			return
-		}
-	}
-	updated, err := s.deps.Store.UpdateUserAdmin(r.Context(), target)
+		return c, nil
+	})
 	if err != nil {
-		s.writeStoreError(w, err)
+		switch {
+		case errors.Is(err, errLastAdmin):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case strings.Contains(err.Error(), "already exists"):
+			writeError(w, http.StatusConflict, "that username is already taken; choose another")
+		default:
+			s.writeStoreError(w, err)
+		}
 		return
 	}
 	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil || req.Disabled != nil) {
@@ -435,10 +424,10 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if s.deps.Matrix != nil {
 			s.deps.Matrix.OnUserDisabled(r.Context(), updated.ID)
 		}
-	} else if wasDisabled && s.deps.Matrix != nil {
+	} else if before.Disabled && s.deps.Matrix != nil {
 		s.deps.Matrix.Kick()
 	}
-	if updated.MaxTotalCPUs != oldCPUs || updated.MaxTotalMemoryMB != oldMemoryMB {
+	if updated.MaxTotalCPUs != before.MaxTotalCPUs || updated.MaxTotalMemoryMB != before.MaxTotalMemoryMB {
 		s.publishQuotaChange(r.Context(), updated.ID)
 	}
 	writeJSON(w, http.StatusOK, updated)

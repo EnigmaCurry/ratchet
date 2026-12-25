@@ -2593,6 +2593,12 @@ func TestReassignBotJobs(t *testing.T) {
 	ps.jobs["p4"] = &bgJob{ProcID: "p4", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-A", Command: "a3", LogPath: "/workspace/.ratchet/procs/p4.log", StartedAt: now}
 	ps.mu.Unlock()
 
+	// Only the named ones, and none of another bot.
+	if got := m.ReassignBotJobs(pod.ID, "bot-A", "bot-D", "p3", "p4"); !slices.Equal(got, []string{"p4"}) {
+		t.Errorf("reassigned = %v, want p4 only", got)
+	}
+	m.ReassignBotJobs(pod.ID, "bot-D", "bot-A", "p4")
+
 	reassigned := m.ReassignBotJobs(pod.ID, "bot-A", "bot-C")
 
 	// Sorted proc IDs of only bot-A's jobs.

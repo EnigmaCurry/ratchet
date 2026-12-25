@@ -231,7 +231,7 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 // GetBot returns a bot by ID.
 func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
+	row := s.reader(ctx).QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
 	var bot model.Bot
 	if err := s.scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
@@ -297,143 +297,218 @@ func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 	return bots, rows.Err()
 }
 
-// UpdateBot persists every mutable bot field (identified by ID). Archiving drops the
-// queued events of the bot and its tasks in the same transaction, and notes that in
-// their logs (Bot.ArchiveNotes). So does unarchiving, for events that an older
-// version left queued; it also skips the schedules that came due meanwhile, and notes
-// that too.
+// UpdateBot persists the settings of bot, all of them, and what of them someone else has
+// stored since bot was read is lost: a request uses EditBot.
 func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
 	if bot.ID == "" {
 		return model.Bot{}, fmt.Errorf("store: bot id must not be empty")
 	}
-	if err := validateSlugOrName(bot.Name, "bot name"); err != nil {
-		return model.Bot{}, err
+	c := model.BotChange{
+		Name: &bot.Name, DisplayName: &bot.DisplayName, Description: &bot.Description, SystemPrompt: &bot.SystemPrompt,
+		Model: &bot.Model, VisionModel: &bot.VisionModel, LLMModelID: &bot.LLMModelID, VisionLLMModelID: &bot.VisionLLMModelID,
+		TaskLLMModelID: &bot.TaskLLMModelID, TaskShareParentContext: &bot.TaskShareParentContext, ReasoningEffort: &bot.ReasoningEffort,
+		Temperature: &bot.Temperature, TTSEnabled: &bot.TTSEnabled, TTSVoice: &bot.TTSVoice, TTSStyle: &bot.TTSStyle, TTSStylePrompt: &bot.TTSStylePrompt,
+		AvatarHead: &bot.AvatarHead, AvatarConfig: &bot.AvatarConfig, ContextWindow: &bot.ContextWindow, DefaultCwd: &bot.DefaultCwd,
+		Env: &bot.Env, DisabledSkills: &bot.DisabledSkills, State: &bot.State, Archived: &bot.Archived, DisableAutoTasks: &bot.DisableAutoTasks,
 	}
+	if bot.SortOrder != 0 {
+		c.SortOrder = &bot.SortOrder
+	}
+	_, after, err := s.EditBot(ctx, bot.ID, func(model.Bot) (model.BotChange, error) { return c, nil })
+	return after, err
+}
 
-	prev, err := s.GetBot(ctx, bot.ID)
-	if err != nil {
-		return model.Bot{}, err
-	}
-	if prev.IsTask() {
-		return model.Bot{}, fmt.Errorf("store: cannot UpdateBot task %q; use UpdateTaskMetadata/UpdateTaskTitle/CloseTask/ReopenTask", bot.ID)
-	}
-
-	exists, err := s.botNameExists(ctx, bot.PodID, bot.Name, bot.ID)
-	if err != nil {
-		return model.Bot{}, err
-	}
-	if exists {
-		return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
-	}
-
-	var existingEnvRaw string
-	var encInt int
-	var existingSortOrder int
-	var podSlug string
-	err = s.db.QueryRowContext(ctx,
-		`SELECT b.env_json, p.encrypted, b.sort_order, p.slug FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
-		bot.ID).Scan(&existingEnvRaw, &encInt, &existingSortOrder, &podSlug)
-	if err == sql.ErrNoRows {
-		return model.Bot{}, ErrNotFound
-	}
-	if err != nil {
-		return model.Bot{}, err
-	}
-	if bot.SortOrder == 0 {
-		bot.SortOrder = existingSortOrder
-	}
-	envJSON, err := s.encodeEnvForUpdate(bot.PodID, encInt != 0, "bots.env:"+bot.ID, bot.Env, existingEnvRaw)
-	if err != nil {
-		return model.Bot{}, err
-	}
-
-	// The parent UPDATE and the child-task cascade run in one transaction so a
-	// name collision during rename/archive/unarchive rolls back atomically.
+// EditBot writes the settings that edit names, as model.Store says. Archiving drops the
+// queued events of the bot and its tasks in the same transaction, and notes that in
+// their logs (Bot.ArchiveNotes). It closes the one-off tasks that lose events, and tells
+// the other bots that wait for an answer. Unarchiving drops and notes events that an older
+// version left queued; it also skips the schedules that came due meanwhile, and notes
+// that too.
+func (s *SQLiteStore) EditBot(ctx context.Context, botID string, edit func(current model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.Bot{}, err
+		return before, after, err
 	}
-	// Read again under the write lock: the bot may have been archived since.
-	var wasArchived bool
-	if err := tx.QueryRowContext(ctx, `SELECT archived FROM bots WHERE id = ?`, bot.ID).Scan(&wasArchived); err != nil {
-		tx.Rollback()
+	defer tx.Rollback()
+	read := func(bot *model.Bot) error {
+		err := s.scanBot(tx.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, botID), bot)
 		if err == sql.ErrNoRows {
-			return model.Bot{}, ErrNotFound
+			return ErrNotFound
 		}
-		return model.Bot{}, err
+		return err
 	}
-	res, err := tx.ExecContext(ctx,
-		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, llm_model_id=?, vision_llm_model_id=?, task_llm_model_id=?, task_share_parent_context=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, tts_style=?, tts_style_prompt=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, archived=?, sort_order=?, disable_auto_tasks=? WHERE id=?`,
-		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.LLMModelID, bot.VisionLLMModelID, bot.TaskLLMModelID, boolInt(bot.TaskShareParentContext), bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
-		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
-		bot.State, boolInt(bot.Archived), bot.SortOrder, boolInt(bot.DisableAutoTasks), bot.ID,
-	)
+	var current model.Bot
+	if err := read(&current); err != nil {
+		return before, after, err
+	}
+	if current.IsTask() {
+		return before, after, fmt.Errorf("store: cannot edit task %q as a bot; use UpdateTaskMetadata/UpdateTaskTitle/CloseTask/ReopenTask", botID)
+	}
+	change, err := edit(current)
 	if err != nil {
-		tx.Rollback()
+		return before, after, err
+	}
+	var envRaw, podSlug string
+	var encrypted bool
+	if err := tx.QueryRowContext(ctx, `SELECT b.env_json, p.encrypted, p.slug FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
+		botID).Scan(&envRaw, &encrypted, &podSlug); err != nil {
+		return before, after, err
+	}
+	columns, args, err := s.botChangeColumns(current, change, encrypted, envRaw)
+	if err != nil {
+		return before, after, err
+	}
+	if len(columns) == 0 {
+		return current, current, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE bots SET `+strings.Join(columns, " = ?, ")+` = ? WHERE id = ?`, append(args, botID)...); err != nil {
 		if isUniqueViolation(err) {
-			return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
+			return before, after, fmt.Errorf("store: bot name %q already exists in pod %q", *change.Name, current.PodID)
 		}
-		return model.Bot{}, err
+		return before, after, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		tx.Rollback()
-		return model.Bot{}, ErrNotFound
+	var changed model.Bot
+	if err := read(&changed); err != nil {
+		return before, after, err
 	}
-
 	// Cascade a parent rename/archive/unarchive to its child tasks, preserving
-	// each task's own open/closed status (only name and archived change).
-	if prev.Name != bot.Name || wasArchived != bot.Archived {
-		if err := cascadeParentNameToTasks(ctx, tx, bot.ID, bot.Name, bot.Archived); err != nil {
-			tx.Rollback()
-			return model.Bot{}, err
+	// each task's own open/closed status (only name and archived change). A name
+	// collision there rolls back all of it.
+	renamed, archiving := current.Name != changed.Name, current.Archived != changed.Archived
+	if renamed || archiving {
+		if err := cascadeParentNameToTasks(ctx, tx, botID, changed.Name, changed.Archived); err != nil {
+			return before, after, err
 		}
 	}
 	var notes []model.Message
-	if wasArchived != bot.Archived {
-		if notes, err = s.dropQueuedEvents(ctx, tx, bot, podSlug, encInt != 0); err != nil {
-			tx.Rollback()
-			return model.Bot{}, err
+	if archiving {
+		var cut cutWork
+		if changed.Archived {
+			if cut, err = s.findCutWork(ctx, tx, changed, encrypted); err != nil {
+				return before, after, err
+			}
 		}
-	}
-	if wasArchived && !bot.Archived {
-		missed, err := s.skipMissedSchedules(ctx, tx, bot, podSlug, encInt != 0, time.Now())
+		if notes, err = s.dropQueuedEvents(ctx, tx, changed, podSlug, encrypted); err != nil {
+			return before, after, err
+		}
+		closed, err := s.closeCutTasks(ctx, tx, cut.tasks, encrypted)
 		if err != nil {
-			tx.Rollback()
-			return model.Bot{}, err
+			return before, after, err
+		}
+		told, err := s.tellRequesters(ctx, tx, changed, current.Name, podSlug, cut.requests)
+		if err != nil {
+			return before, after, err
+		}
+		notes = append(append(notes, closed...), told...)
+	}
+	if archiving && !changed.Archived {
+		missed, err := s.skipMissedSchedules(ctx, tx, changed, podSlug, encrypted, time.Now())
+		if err != nil {
+			return before, after, err
 		}
 		notes = append(notes, missed...)
 	}
+	if archiving {
+		if err := read(&changed); err != nil { // its state may be another
+			return before, after, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
-		return model.Bot{}, err
+		return before, after, err
 	}
-
-	// A bot rename migrates its cached skill paths to the new /workspace/bots/<name>.
-	if prev.Name != bot.Name {
-		cached, err := s.GetCachedPodSkills(ctx, bot.PodID, prev.Name)
-		if err == nil && len(cached) > 0 {
-			oldPrefix := "/workspace/bots/" + prev.Name + "/"
-			newPrefix := "/workspace/bots/" + bot.Name + "/"
-			for i := range cached {
-				if strings.HasPrefix(cached[i].SandboxPath, oldPrefix) {
-					cached[i].SandboxPath = newPrefix + strings.TrimPrefix(cached[i].SandboxPath, oldPrefix)
-				}
-			}
-			if err := s.SaveCachedPodSkills(ctx, bot.PodID, bot.Name, cached); err != nil {
-				return model.Bot{}, err
-			}
-		}
-		// Always remove the stale (pod_id, prev.Name) row, even when empty.
-		if _, err := s.db.ExecContext(ctx,
-			`DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`,
-			bot.PodID, prev.Name); err != nil {
-			return model.Bot{}, err
+	if renamed {
+		if err := s.renameCachedSkills(ctx, current.PodID, current.Name, changed.Name); err != nil {
+			return before, after, err
 		}
 	}
+	changed.ArchiveNotes = notes
+	return current, changed, nil
+}
 
-	updated, err := s.GetBot(ctx, bot.ID)
-	updated.ArchiveNotes = notes
-	return updated, err
+// botChangeColumns returns the columns that c changes of the bot current, and their
+// values. envRaw is its environment as it is stored.
+func (s *SQLiteStore) botChangeColumns(current model.Bot, c model.BotChange, encrypted bool, envRaw string) (columns []string, args []any, err error) {
+	set := func(column string, value any) {
+		columns, args = append(columns, column), append(args, value)
+	}
+	setString := func(column string, value *string) {
+		if value != nil {
+			set(column, *value)
+		}
+	}
+	setBool := func(column string, value *bool) {
+		if value != nil {
+			set(column, boolInt(*value))
+		}
+	}
+	setInt := func(column string, value *int) {
+		if value != nil {
+			set(column, *value)
+		}
+	}
+	if c.Name != nil {
+		if err := validateSlugOrName(*c.Name, "bot name"); err != nil {
+			return nil, nil, err
+		}
+		set("name", *c.Name)
+	}
+	setString("display_name", c.DisplayName)
+	setString("description", c.Description)
+	setString("system_prompt", c.SystemPrompt)
+	setString("model", c.Model)
+	setString("vision_model", c.VisionModel)
+	setString("llm_model_id", c.LLMModelID)
+	setString("vision_llm_model_id", c.VisionLLMModelID)
+	setString("task_llm_model_id", c.TaskLLMModelID)
+	setBool("task_share_parent_context", c.TaskShareParentContext)
+	setString("reasoning_effort", c.ReasoningEffort)
+	if c.Temperature != nil {
+		set("temperature", *c.Temperature)
+	}
+	setBool("tts_enabled", c.TTSEnabled)
+	setString("tts_voice", c.TTSVoice)
+	setString("tts_style", c.TTSStyle)
+	setString("tts_style_prompt", c.TTSStylePrompt)
+	setString("avatar_head", c.AvatarHead)
+	setString("avatar_config", c.AvatarConfig)
+	setInt("context_window", c.ContextWindow)
+	setString("default_cwd", c.DefaultCwd)
+	if c.Env != nil {
+		raw, err := s.encodeEnvForUpdate(current.PodID, encrypted, "bots.env:"+current.ID, *c.Env, envRaw)
+		if err != nil {
+			return nil, nil, err
+		}
+		set("env_json", raw)
+	}
+	if c.DisabledSkills != nil {
+		set("disabled_skills_json", marshalStringSlice(*c.DisabledSkills))
+	}
+	setString("state", c.State)
+	setBool("archived", c.Archived)
+	setInt("sort_order", c.SortOrder)
+	setBool("disable_auto_tasks", c.DisableAutoTasks)
+	return columns, args, nil
+}
+
+// renameCachedSkills moves the cached skill paths of a renamed bot to its new
+// /workspace/bots/<name>.
+func (s *SQLiteStore) renameCachedSkills(ctx context.Context, podID, oldName, newName string) error {
+	cached, err := s.GetCachedPodSkills(ctx, podID, oldName)
+	if err == nil && len(cached) > 0 {
+		oldPrefix := "/workspace/bots/" + oldName + "/"
+		newPrefix := "/workspace/bots/" + newName + "/"
+		for i := range cached {
+			if strings.HasPrefix(cached[i].SandboxPath, oldPrefix) {
+				cached[i].SandboxPath = newPrefix + strings.TrimPrefix(cached[i].SandboxPath, oldPrefix)
+			}
+		}
+		if err := s.SaveCachedPodSkills(ctx, podID, newName, cached); err != nil {
+			return err
+		}
+	}
+	// Always remove the stale row of the old name, even when empty.
+	_, err = s.db.ExecContext(ctx, `DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`, podID, oldName)
+	return err
 }
 
 // UpdateBotState sets a bot's runtime state.
@@ -558,7 +633,7 @@ func (s *SQLiteStore) ReorderPodBots(ctx context.Context, podID string, botIDs [
 // --- Bot tasks -------------------------------------------------------------
 
 // dbExecer is the subset of *sql.DB and *sql.Tx used by the cascade so it can
-// run inside UpdateBot's transaction.
+// run inside EditBot's transaction.
 type dbExecer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -1104,8 +1179,8 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, c model.TaskCompletion) 
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ? WHERE id = ? AND kind = ? AND task_status = ?`,
-		model.TaskStatusClosed, toNanos(nowUTC()), result, c.TaskID, model.BotKindTask, model.TaskStatusOpen)
+	res, err := tx.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ?, task_reported_to_parent = MAX(task_reported_to_parent, ?) WHERE id = ? AND kind = ? AND task_status = ?`,
+		model.TaskStatusClosed, toNanos(nowUTC()), result, boolInt(c.Reported), c.TaskID, model.BotKindTask, model.TaskStatusOpen)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,8 +1192,10 @@ func (s *SQLiteStore) CompleteTask(ctx context.Context, c model.TaskCompletion) 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM schedules WHERE bot_id = ? AND enabled = 1`, c.TaskID); err != nil {
 		return nil, err
 	}
-	if err := insertEvent(ctx, tx, c.Event, payload); err != nil {
-		return nil, err
+	if c.Event.ID != "" {
+		if err := insertEvent(ctx, tx, c.Event, payload); err != nil {
+			return nil, err
+		}
 	}
 	saved := make([]model.Message, len(c.Messages))
 	for i, msg := range c.Messages {

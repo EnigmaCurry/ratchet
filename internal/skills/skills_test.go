@@ -431,8 +431,8 @@ func (f *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bo
 	return nil, nil
 }
 func (f *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) { return nil, nil }
-func (f *fakeStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
-	return bot, nil
+func (f *fakeStore) EditBot(context.Context, string, func(model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
+	return before, after, errors.New("not used here")
 }
 func (f *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error { return nil }
 func (f *fakeStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error {
@@ -730,11 +730,8 @@ func (f *fakeStore) EnsureUser(ctx context.Context, id, username, role string) (
 	return model.User{ID: id, Username: username, Role: role}, nil
 }
 func (f *fakeStore) ListUsers(ctx context.Context) ([]model.User, error) { return nil, nil }
-func (f *fakeStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
-	return model.User{ID: id, Username: username, DisplayName: displayName, Email: email}, nil
-}
-func (f *fakeStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.User, error) {
-	return u, nil
+func (f *fakeStore) EditUser(context.Context, string, func(model.User, int) (model.UserChange, error)) (before, after model.User, err error) {
+	return before, after, nil
 }
 func (f *fakeStore) CountUsers(ctx context.Context) (int, error)        { return 0, nil }
 func (f *fakeStore) CountActiveAdmins(ctx context.Context) (int, error) { return 0, nil }

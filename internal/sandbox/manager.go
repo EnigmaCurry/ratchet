@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1824,17 +1825,18 @@ func (m *SandboxManager) trackJob(ps *podState, job *bgJob) {
 
 // ReassignBotJobs reassigns every active background job in the given pod from
 // fromBotID to toBotID, so a bot's still-running processes can follow it across
-// a task close handover. It returns the sorted ProcIDs of the reassigned jobs.
+// a task close handover. With only given, it reassigns no other job than these ProcIDs.
+// It returns the sorted ProcIDs of the reassigned jobs.
 // The pod argument is the pod key (its ID, or its slug when the ID is empty),
 // matching the podKey convention used by the rest of SandboxManager.
-func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string {
+func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string, only ...string) []string {
 	ps := m.getPodState(podKeyOrID)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	var reassigned []string
 	for _, job := range ps.jobs {
-		if job.BotID != fromBotID {
+		if job.BotID != fromBotID || len(only) > 0 && !slices.Contains(only, job.ProcID) {
 			continue
 		}
 		job.BotID = toBotID

@@ -1134,10 +1134,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// Check immediately before publishing running_tool so a cancelled turn
 			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
+				answer := model.StoppedToolResultContent
 				if e.isEnding(bot.ID) {
-					for _, cut := range resp.ToolCalls[idx:] {
-						answerUnrun(cut.ID, model.ArchivedToolResultContent)
-					}
+					answer = model.ArchivedToolResultContent
+				}
+				for _, cut := range resp.ToolCalls[idx:] {
+					answerUnrun(cut.ID, answer)
 				}
 				finishTurnEvents(model.MailboxDone)
 				measureOnEarlyExit()

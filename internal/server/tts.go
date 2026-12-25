@@ -121,20 +121,18 @@ func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.TTSEnabled != nil {
-		existing.TTSEnabled = *req.TTSEnabled
-	}
-	if req.TTSVoice != nil {
-		existing.TTSVoice = strings.TrimSpace(*req.TTSVoice)
-		if strings.EqualFold(existing.TTSVoice, "default") {
-			existing.TTSVoice = ""
+	_, updated, err := s.deps.Store.EditBot(r.Context(), existing.ID, func(cur model.Bot) (model.BotChange, error) {
+		next := cur
+		setIfGiven(&next.TTSEnabled, req.TTSEnabled)
+		if req.TTSVoice != nil {
+			next.TTSVoice = strings.TrimSpace(*req.TTSVoice)
+			if strings.EqualFold(next.TTSVoice, "default") {
+				next.TTSVoice = ""
+			}
 		}
-	}
-	if err := applyBotVoiceStyle(&existing, req.TTSStyle, req.TTSStylePrompt); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	updated, err := s.deps.Store.UpdateBot(r.Context(), existing)
+		err := applyBotVoiceStyle(&next, req.TTSStyle, req.TTSStylePrompt)
+		return botChange(cur, next), err
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

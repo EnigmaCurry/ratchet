@@ -108,7 +108,8 @@ func (s *completingStore) CompleteTask(ctx context.Context, c model.TaskCompleti
 }
 
 // TestCompleteTaskIsAllOrNothing cuts complete_task at a random moment between the
-// call and its end. Either the task is closed and its parent told, or neither.
+// call and its end. Either the task has its result and its parent is told, or neither; then
+// the task goes on, or is closed as cut off by the archive.
 func TestCompleteTaskIsAllOrNothing(t *testing.T) {
 	tries := 300
 	if testing.Short() {
@@ -165,7 +166,7 @@ func TestCompleteTaskIsAllOrNothing(t *testing.T) {
 					}
 					release()
 				}
-				status := func() string { b, _ := h.st.GetBot(ctx, task.ID); return b.TaskStatus }
+				completed := func() bool { b, _ := h.st.GetBot(ctx, task.ID); return strings.Contains(b.TaskResult, "THE-RESULT") }
 				waitUntil(t, 30*time.Second, "the turns to end", func() bool {
 					if how != "archive" { // an open task goes on, and the parent answers
 						if l := h.log(t, bot.ID); l[len(l)-1].Content != "thanks" {
@@ -176,7 +177,7 @@ func TestCompleteTaskIsAllOrNothing(t *testing.T) {
 				})
 				h.noQueued(t, task.ID)
 				h.noQueued(t, bot.ID)
-				if len(called) > 0 || status() == model.TaskStatusOpen {
+				if len(called) > 0 || !completed() {
 					before++
 				} else if i >= rehearsals {
 					after++
@@ -199,7 +200,7 @@ func TestCompleteTaskIsAllOrNothing(t *testing.T) {
 					}
 				}
 				last := taskLog[len(taskLog)-1]
-				if status() == model.TaskStatusClosed {
+				if completed() {
 					if told != 1 {
 						t.Fatalf("try %d: the task is closed and its parent told %d times", i, told)
 					}
@@ -209,8 +210,8 @@ func TestCompleteTaskIsAllOrNothing(t *testing.T) {
 					if answered := parentLog[len(parentLog)-1].Content == "thanks"; answered == (notes == 1) {
 						t.Fatalf("try %d: the parent answered: %v, notes: %d; want one of both", i, answered, notes)
 					}
-				} else if told != 0 || !isArchiveNote(last, "1") {
-					t.Fatalf("try %d: the task is open, its parent told %d times, its log ends with %+v", i, told, last)
+				} else if told != 0 || last.EventType != model.EventTaskEvent || !strings.Contains(last.Content, model.ArchivedTaskResult) || !isArchiveNote(taskLog[len(taskLog)-2], "1") {
+					t.Fatalf("try %d: the archive cut the task, its parent is told %d times, its log ends with %+v", i, told, last)
 				}
 				if how != "archive" && notes != 0 {
 					t.Fatalf("try %d: a note without an archive", i)

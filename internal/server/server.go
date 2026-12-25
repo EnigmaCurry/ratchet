@@ -17,8 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -197,6 +199,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.preview.ServeHTTP(w, r, target, ok)
 			return
 		}
+	}
+	if stop, _ := path.Match("/api/bots/*/stop", r.URL.EscapedPath()); stop && r.Method == http.MethodPost {
+		r = r.WithContext(store.ForStop(r.Context()))
 	}
 	s.withSecurityHeaders(s.mux).ServeHTTP(w, r)
 }
@@ -2648,26 +2653,26 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	if body.TaskShareParentContextPtr != nil {
 		req.TaskShareParentContext = *body.TaskShareParentContextPtr
 	}
-	openPinned := s.openPinnedTasksForBot(r.Context(), existing.ID)
-	if dec := evaluateCrossEndpointPolicy(r.Context(), s.deps.Store, crossEndpointPolicyInput{
-		OwnerUserID:          botOwnerID,
-		PodEncrypted:         hasPod && pod.Encrypted,
-		ActorIsOwner:         hasPod && s.isStrictPodOwner(r.Context(), pod, actorUserID),
-		ConfirmCrossEndpoint: body.ConfirmCrossEndpoint,
-		Before: crossEndpointState{
-			ParentChatModelID: existing.LLMModelID,
-			BotTaskModelID:    existing.TaskLLMModelID,
-			Share:             existing.TaskShareParentContext,
-			OpenPinnedTasks:   openPinned,
-		},
-		After: crossEndpointState{
-			ParentChatModelID: req.LLMModelID,
-			BotTaskModelID:    req.TaskLLMModelID,
-			Share:             req.TaskShareParentContext,
-			OpenPinnedTasks:   openPinned,
-		},
-	}); !dec.Allowed {
-		writeCrossEndpointPolicyError(w, dec)
+	modelsAllowed := func(before, after botModels) bool {
+		openPinned := s.openPinnedTasksForBot(r.Context(), existing.ID)
+		state := func(m botModels) crossEndpointState {
+			return crossEndpointState{ParentChatModelID: m.llm, BotTaskModelID: m.task, Share: m.share, OpenPinnedTasks: openPinned}
+		}
+		dec := evaluateCrossEndpointPolicy(r.Context(), s.deps.Store, crossEndpointPolicyInput{
+			OwnerUserID:          botOwnerID,
+			PodEncrypted:         hasPod && pod.Encrypted,
+			ActorIsOwner:         hasPod && s.isStrictPodOwner(r.Context(), pod, actorUserID),
+			ConfirmCrossEndpoint: body.ConfirmCrossEndpoint,
+			Before:               state(before),
+			After:                state(after),
+		})
+		if !dec.Allowed {
+			writeCrossEndpointPolicyError(w, dec)
+		}
+		return dec.Allowed
+	}
+	judged := modelsOf(existing)
+	if !modelsAllowed(judged, modelsOf(req)) {
 		return
 	}
 	if body.ContextWindowPtr != nil {
@@ -2751,13 +2756,28 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		defer s.endBotForArchive(r, existing.ID)()
 		req.State = model.BotStateSleeping
 	}
-	updated, err := s.deps.Store.UpdateBot(r.Context(), req)
+	change := botChange(existing, req)
+	if archiving {
+		change.State = &req.State // whatever it is by now
+	}
+	before, updated, err := s.saveBot(r.Context(), existing.ID, judged, change)
+	for errors.Is(err, errBotModelsChanged) {
+		judged = modelsOf(before)
+		after := judged
+		setIfGiven(&after.llm, change.LLMModelID)
+		setIfGiven(&after.task, change.TaskLLMModelID)
+		setIfGiven(&after.share, change.TaskShareParentContext)
+		if !modelsAllowed(judged, after) {
+			return
+		}
+		before, updated, err = s.saveBot(r.Context(), existing.ID, judged, change)
+	}
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.publishArchiveNotes(updated)
-	if archiving && s.deps.Matrix != nil {
+	s.publishArchiveNotes(r.Context(), updated)
+	if !before.Archived && updated.Archived && s.deps.Matrix != nil {
 		s.deps.Matrix.OnBotArchived(r.Context(), updated.ID)
 	}
 	s.applyBotLiveState(&updated)
@@ -2766,15 +2786,15 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A rename migrates the bot's workspace directory (/workspace/bots/<name>).
-	if existing.Name != updated.Name && s.deps.Sandbox != nil {
+	if before.Name != updated.Name && s.deps.Sandbox != nil {
 		if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil {
-			if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, existing.Name, updated.Name); rerr == nil {
-				s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + existing.Name, "/workspace/bots/" + updated.Name}, "rename_bot")
+			if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, before.Name, updated.Name); rerr == nil {
+				s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + before.Name, "/workspace/bots/" + updated.Name}, "rename_bot")
 			}
 		}
 	}
 
-	if updated.LLMModelID != existing.LLMModelID || updated.VisionLLMModelID != existing.VisionLLMModelID || updated.TaskLLMModelID != existing.TaskLLMModelID || (existing.Archived && !updated.Archived) {
+	if updated.LLMModelID != before.LLMModelID || updated.VisionLLMModelID != before.VisionLLMModelID || updated.TaskLLMModelID != before.TaskLLMModelID || (before.Archived && !updated.Archived) {
 		s.resumeBudgetPausedForBot(r.Context(), updated.ID)
 	}
 
@@ -2787,7 +2807,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateTask handles PUT /api/bots/{botID} for a task record. Tasks inherit
 // their live config from the parent, so only task_title and task_description are
-// mutable; any other field is rejected with 400 and UpdateBot is never called on
+// mutable; any other field is rejected with 400 and EditBot is never called on
 // a task (the store also refuses it defensively). A change to a non-empty title is logged as a
 // "titled" task_event on the task's own thread and broadcast as bot_updated.
 func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existing model.Bot) {
@@ -3096,26 +3116,15 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		eyeColor = "#617d89"
 	}
 	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
-	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{
-		"texture":  texURL,
-		"shape":    shape,
-		"eyeColor": eyeColor,
+	updated, ok := s.saveAvatarConfig(w, r, bot.ID, true, func(config string) (string, error) {
+		return mergeAvatarConfigJSON(config, map[string]any{
+			"texture":  texURL,
+			"shape":    shape,
+			"eyeColor": eyeColor,
+		})
 	})
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if !ok {
 		return
-	}
-	bot.AvatarConfig = cfg
-	bot.AvatarHead = model.AvatarHeadGoldeneye
-
-	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bot":                updated,
@@ -3216,36 +3225,20 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 	case "trenchcoat", "suit", "armor", "coat":
 		updates["torsoStyle"] = style
 	}
-	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, updates)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if style == "auto" {
+	if _, ok := s.saveAvatarConfig(w, r, bot.ID, true, func(config string) (string, error) {
+		cfg, err := mergeAvatarConfigJSON(config, updates)
+		if err != nil || style != "auto" {
+			return cfg, err
+		}
 		var m map[string]any
 		if err := json.Unmarshal([]byte(cfg), &m); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+			return "", err
 		}
 		delete(m, "torsoStyle")
 		b, err := json.Marshal(m)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		cfg = string(b)
-	}
-	bot.AvatarConfig = cfg
-	bot.AvatarHead = model.AvatarHeadGoldeneye
-
-	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
-	if err != nil {
-		s.writeStoreError(w, err)
+		return string(b), err
+	}); !ok {
 		return
-	}
-	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
@@ -3305,24 +3298,14 @@ func (s *Server) handleBotAvatarShaderReport(w http.ResponseWriter, r *http.Requ
 		}
 		status.Message = model.CleanAvatarShaderMessage(req.Message)
 	}
-	merged, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{model.AvatarShaderStatusKey: status})
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if _, ok := s.saveAvatarConfig(w, r, bot.ID, false, func(config string) (string, error) {
+		merged, err := mergeAvatarConfigJSON(config, map[string]any{model.AvatarShaderStatusKey: status})
+		if err == nil && len(merged) > 32768 {
+			err = errors.New("avatar_config would exceed 32768 bytes")
+		}
+		return merged, err
+	}); !ok {
 		return
-	}
-	if len(merged) > 32768 {
-		writeError(w, http.StatusBadRequest, "avatar_config would exceed 32768 bytes")
-		return
-	}
-	bot.AvatarConfig = merged
-	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recorded": true})
 }
@@ -3378,22 +3361,11 @@ func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Requ
 	}
 	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_align_texture")
 	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
-	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{"texture": texURL})
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	updated, ok := s.saveAvatarConfig(w, r, bot.ID, true, func(config string) (string, error) {
+		return mergeAvatarConfigJSON(config, map[string]any{"texture": texURL})
+	})
+	if !ok {
 		return
-	}
-	bot.AvatarConfig = cfg
-	bot.AvatarHead = model.AvatarHeadGoldeneye
-
-	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bot":                updated,
@@ -3460,42 +3432,32 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Archived && s.deps.Actor != nil {
 		defer s.endBotForArchive(r, bot.ID)()
-		bot.State = model.BotStateSleeping
-		bot.CurrentActivity = ""
 	}
 	// Archiving renames the bot with a random suffix so its name is freed for
 	// a new bot; restoring strips the suffix again when the original name is
 	// still free.
-	oldName := bot.Name
-	if req.Archived && !bot.Archived {
-		bot.Name = archivedBotName(bot.Name)
-	} else if !req.Archived && bot.Archived {
-		if base, ok := unarchivedBotName(bot.Name); ok {
-			free := true
-			if siblings, lerr := s.deps.Store.ListBotsByPod(r.Context(), bot.PodID); lerr == nil {
-				for _, sb := range siblings {
-					if sb.ID != bot.ID && sb.Name == base {
-						free = false
-						break
-					}
-				}
-			} else {
-				free = false
-			}
-			if free {
-				bot.Name = base
-			}
+	siblings, siblingsErr := s.deps.Store.ListBotsByPod(r.Context(), bot.PodID)
+	before, stored, err := s.deps.Store.EditBot(r.Context(), bot.ID, func(cur model.Bot) (model.BotChange, error) {
+		change := model.BotChange{Archived: &req.Archived}
+		if req.Archived && s.deps.Actor != nil {
+			sleeping := model.BotStateSleeping
+			change.State = &sleeping
 		}
-	}
-	wasArchived := bot.Archived
-	bot.Archived = req.Archived
-	stored, err := s.deps.Store.UpdateBot(r.Context(), bot)
+		if req.Archived && !cur.Archived {
+			name := archivedBotName(cur.Name)
+			change.Name = &name
+		} else if base, ok := unarchivedBotName(cur.Name); ok && !req.Archived && cur.Archived && siblingsErr == nil &&
+			!slices.ContainsFunc(siblings, func(sb model.Bot) bool { return sb.ID != cur.ID && sb.Name == base }) {
+			change.Name = &base
+		}
+		return change, nil
+	})
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.publishArchiveNotes(stored)
-	if !wasArchived && bot.Archived && s.deps.Matrix != nil {
+	s.publishArchiveNotes(r.Context(), stored)
+	if !before.Archived && stored.Archived && s.deps.Matrix != nil {
 		s.deps.Matrix.OnBotArchived(r.Context(), bot.ID)
 	}
 	updated, err := s.deps.Store.GetBot(r.Context(), bot.ID)
@@ -3503,9 +3465,9 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if oldName != updated.Name && s.deps.Sandbox != nil {
-		if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, oldName, updated.Name); rerr == nil {
-			s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + oldName, "/workspace/bots/" + updated.Name}, "archive_bot")
+	if before.Name != stored.Name && s.deps.Sandbox != nil {
+		if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, before.Name, stored.Name); rerr == nil {
+			s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + before.Name, "/workspace/bots/" + stored.Name}, "archive_bot")
 		}
 	}
 	s.applyBotLiveState(&updated)
@@ -3526,14 +3488,26 @@ func (s *Server) endBotForArchive(r *http.Request, botID string) (release func()
 	return release
 }
 
-// publishArchiveNotes shows the notes that UpdateBot put in the logs of a bot and
-// its tasks when it dropped their queued events.
-func (s *Server) publishArchiveNotes(bot model.Bot) {
-	if s.deps.Hub == nil {
-		return
-	}
+// publishArchiveNotes shows the notes that EditBot put in the logs of a bot and
+// its tasks, and of bots that wait for them, and wakes these.
+func (s *Server) publishArchiveNotes(ctx context.Context, bot model.Bot) {
+	woken := map[string]bool{}
 	for _, m := range bot.ArchiveNotes {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
+		if s.deps.Hub != nil {
+			s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
+		}
+		if !woken[m.PodID] {
+			woken[m.PodID] = true
+			s.wakePendingForPod(context.WithoutCancel(ctx), m.PodID)
+		}
+	}
+}
+
+func (s *Server) wakePendingForPod(ctx context.Context, podID string) {
+	if waker, ok := s.deps.Actor.(interface {
+		WakePendingForPod(context.Context, string)
+	}); ok {
+		waker.WakePendingForPod(ctx, podID)
 	}
 }
 

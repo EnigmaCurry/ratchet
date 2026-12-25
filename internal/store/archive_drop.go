@@ -16,8 +16,10 @@ import (
 const botIsArchivedSQL = `EXISTS (SELECT 1 FROM bots b LEFT JOIN bots p ON p.id = b.parent_bot_id
 	WHERE b.id = ? AND (b.archived = 1 OR p.archived = 1))`
 
-// turnIsDroppedSQL is true if the event of a turn (model.TurnEvent) was dropped.
-const turnIsDroppedSQL = `EXISTS (SELECT 1 FROM mailbox_events t WHERE t.id = ? AND t.status = '` + model.MailboxDropped + `')`
+// turnIsDroppedSQL is true if the event of a turn (model.TurnEvent) was dropped, or is
+// gone because the Pod's history was reset.
+const turnIsDroppedSQL = `EXISTS (SELECT 1 FROM (SELECT ? AS id) e LEFT JOIN mailbox_events t ON t.id = e.id
+	WHERE e.id <> '' AND (t.id IS NULL OR t.status = '` + model.MailboxDropped + `'))`
 
 // dropQueuedEvents marks every unfinished mailbox event of a bot and of its tasks
 // as dropped, and puts a note with the count in the log of each that had any. It

@@ -187,7 +187,7 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 
 // GetPod returns a pod by ID.
 func (s *SQLiteStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+podColumns+` FROM pods WHERE id = ?`, id)
+	row := s.reader(ctx).QueryRowContext(ctx, `SELECT `+podColumns+` FROM pods WHERE id = ?`, id)
 	var pod model.Pod
 	if err := s.scanPod(row, &pod); err != nil {
 		if err == sql.ErrNoRows {
