@@ -273,3 +273,17 @@ test("a paused live top is marked also when the list of the Pods tells it", asyn
   assert.doesNotMatch(p.els["#pod-top-gauges"].innerHTML, /last known/);
   assert.match(app, /syncPodSettingsHints\(\);\n    for \(const p of state\.pods\) followVMStatus\(p\);/, "refreshPods");
 });
+
+test("the button that has the focus in the header has it again when the header is redrawn", () => {
+  const button = (attrs, id = "") => ({ tagName: "BUTTON", id, attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })) });
+  const p = { document: {}, CSS: { escape: (s) => s.replace(/"/g, '\\"') } };
+  const again = slice("function renderHeader()", "// headerFocusSelector finds");
+  assert.match(again, /const focused = headerFocusSelector\(head\);\n  head\.innerHTML = /);
+  assert.match(again, /fitHeaderToWidth\(\);\n  const again = focused \? head\.querySelector\(focused\) : null;\n  if \(again\) again\.focus\(/);
+  vm.runInNewContext(slice("function headerFocusSelector(", "// Keep every header control"), p);
+  const of = (el, inside = true) => { p.document.activeElement = el; return p.headerFocusSelector({ contains: () => inside }); };
+  assert.equal(of(button({ class: "pane-dropdown-item", "data-action": "narrow-show-tile", "data-tile-id": 't"1' })), 'button[data-action="narrow-show-tile"][data-tile-id="t\\"1"]');
+  assert.equal(of(button({ "data-action": "toggle-pane-menu" }, "pane-dropdown-btn")), "#pane-dropdown-btn");
+  assert.equal(of(button({ "data-action": "x" }), false), "");
+  assert.equal(of({ tagName: "INPUT", id: "x" }), "");
+});

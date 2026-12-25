@@ -3591,7 +3591,9 @@ function renderHeader() {
     activeSchedCount > 0 ? `${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"}` : "",
     budgetAlertTitle,
   ].filter(Boolean).join(", ");
-  $("#header").innerHTML = `
+  const head = $("#header");
+  const focused = headerFocusSelector(head);
+  head.innerHTML = `
     ${renderTileWorkspaceTabs()}
     <div class="header-spacer"></div>
     ${threadActionsHtml}
@@ -3739,6 +3741,18 @@ function renderHeader() {
   `;
   updateTtsSpeakingPill();
   fitHeaderToWidth();
+  const again = focused ? head.querySelector(focused) : null;
+  if (again) again.focus({ preventScroll: true });
+}
+
+// headerFocusSelector finds the focused button of the header, or of a menu that is open in it,
+// again once the header is redrawn.
+function headerFocusSelector(head) {
+  const el = head.contains && head.contains(document.activeElement) ? document.activeElement : null;
+  if (!el || el.tagName !== "BUTTON") return "";
+  if (el.id) return `#${CSS.escape(el.id)}`;
+  const attrs = [...el.attributes].filter((a) => a.name.startsWith("data-") && a.value);
+  return attrs.length ? `button${attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("")}` : "";
 }
 
 // Keep every header control on screen whatever the width (phones, a narrow
