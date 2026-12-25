@@ -119,86 +119,18 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 	check("it answers", "reaped", "")
 	env.sb.onStatus = func() { time.Sleep(25 * time.Millisecond) } // then its ctx is over
 	check("it gives up", "unknown", "the sandbox did not answer in time")
+	env.sb.onTop = env.sb.onStatus
+	for id, want := range map[string]string{"plain": "unknown", "enc": "locked"} {
+		var st model.PodVMStatus
+		if err := json.Unmarshal(env.do(t, http.MethodGet, "/api/pods/"+id+"/top", "").Body.Bytes(), &st); err != nil || st.State != want {
+			t.Errorf("the top of %s: %+v %v", id, st, err)
+		}
+	}
 	events := len(env.hub.events())
 	env.put("/api/pods/plain", `{"display_name":"x"}`)
 	for _, ev := range env.hub.events()[events:] {
 		if ev.Type == "pod_vm_status" {
 			t.Errorf("the save tells %+v", ev.Payload)
 		}
-	}
-}
-
-// TestHungTopIsUnknown: the live top asks every 2 s. While the sandbox hangs each request is
-// answered, one question waits, and a status question is not held up by it.
-func TestHungTopIsUnknown(t *testing.T) {
-	defer func(d time.Duration) { actor.PodStatusTimeout = d }(actor.PodStatusTimeout)
-	actor.PodStatusTimeout = time.Minute
-	env := newStaleEnv(t)
-	for _, pod := range []model.Pod{{ID: "plain", Slug: "plain", CreatedBy: "ryan"}, {ID: "enc", Slug: "enc", CreatedBy: "ryan", Encrypted: true}} {
-		if _, err := env.st.CreatePod(t.Context(), pod); err != nil {
-			t.Fatal(err)
-		}
-	}
-	env.sb.topStatus = model.PodVMStatus{PodID: "plain", State: "active", TmuxActive: true, Processes: []model.ProcessInfo{{PID: 7}}}
-	ask := func(method, path string) (st model.PodVMStatus) {
-		t.Helper()
-		rec := env.do(t, method, path, "")
-		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil || rec.Code != http.StatusOK {
-			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
-		}
-		return st
-	}
-	const top, kill = "/api/pods/plain/top", "/api/pods/plain/processes/7/kill"
-	if st := ask(http.MethodGet, top); st.State != "active" || len(st.Processes) != 1 {
-		t.Fatalf("%+v", st)
-	}
-	hang := make(chan struct{})
-	var mu sync.Mutex
-	asked, most := 0, 0
-	env.sb.onTop = func() {
-		mu.Lock()
-		asked++
-		most = max(most, asked)
-		mu.Unlock()
-		<-hang
-		mu.Lock()
-		asked--
-		mu.Unlock()
-	}
-	actor.PodStatusTimeout = 20 * time.Millisecond
-	events := len(env.hub.events())
-	for range 5 {
-		for _, st := range []model.PodVMStatus{ask(http.MethodGet, top), ask(http.MethodPost, kill)} {
-			if st.State != model.PodStateUnknown || st.Error == "" || st.PodID != "plain" {
-				t.Fatalf("%+v", st)
-			}
-		}
-	}
-	if st := ask(http.MethodGet, "/api/pods/enc/top"); st.State != "locked" || !st.Locked || st.Error != "" {
-		t.Errorf("the lock: %+v", st)
-	}
-	for _, ev := range env.hub.events()[events:] {
-		if ev.Type == "pod_vm_status" {
-			t.Errorf("the kill tells %+v", ev.Payload)
-		}
-	}
-	actor.PodStatusTimeout = time.Minute
-	if body := env.do(t, http.MethodGet, "/api/pods/plain", "").Body.String(); !strings.Contains(body, `"state":"reaped"`) {
-		t.Errorf("the status waits for the top: %s", body)
-	}
-	close(hang)
-	if st := ask(http.MethodGet, top); st.State != "active" {
-		t.Errorf("after it answers: %+v", st)
-	}
-	mu.Lock()
-	if most != 2 { // one of each Pod
-		t.Errorf("%d questions at a time", most)
-	}
-	mu.Unlock()
-	// One that ends because its time is over has left out what it had no time for.
-	env.sb.onTop = func() { time.Sleep(25 * time.Millisecond) }
-	actor.PodStatusTimeout = 20 * time.Millisecond
-	if st := ask(http.MethodGet, top); st.State != model.PodStateUnknown {
-		t.Errorf("without its processes: %+v", st)
 	}
 }

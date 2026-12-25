@@ -1130,15 +1130,46 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 	return st, st.State != model.PodStateUnknown
 }
 
-// podTopSoon is podVMStatusSoon with the processes. err is one other than that there was no
-// answer in time, also of a client that left: it is logged.
-func (s *Server) podTopSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool, err error) {
-	st, answered, err = actor.PodTopSoon(context.WithoutCancel(ctx), s.deps.Sandbox, pod)
-	if answered && !errors.Is(err, context.DeadlineExceeded) {
-		return st, true, err
+// podTopSoon is the state of pod with its processes, within PodStatusTimeout. Whether the
+// sandbox answers is told by its status alone: the processes of a busy Pod take longer, and
+// until they are there it is the last ones, marked as such. After a kill only a gathering that
+// began since makes them new ones. err is also told to a client that left: it is logged.
+func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) (st model.PodVMStatus, err error) {
+	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), actor.PodStatusTimeout)
+	defer cancel()
+	top, status := actor.AskPodTop(ctx, s.deps.Sandbox, pod, afterKill), actor.AskPodStatus(ctx, s.deps.Sandbox, pod)
+	select {
+	case <-top.Done():
+		if st, err = top.Result(); !errors.Is(err, context.DeadlineExceeded) {
+			return st, err
+		}
+	case <-wait.Done():
 	}
-	st = s.podVMStatusFrom(pod, model.PodVMStatus{}, context.DeadlineExceeded)
-	return st, st.State != model.PodStateUnknown, nil
+	select {
+	case <-status.Done():
+	case <-wait.Done():
+	}
+	serr := context.DeadlineExceeded
+	select {
+	case <-status.Done(): // also if both were
+		st, serr = status.Result()
+	default:
+	}
+	st = s.podVMStatusFrom(pod, st, serr)
+	st.Processes = nil // with the engine's PIDs, not those in the container
+	switch {
+	case st.State == "locked" || st.Locked:
+		actor.ForgetPodTop(s.deps.Sandbox, pod.ID)
+	case st.State == model.PodStateUnknown || st.State == "reaped":
+	case err != nil:
+		return st, err
+	default:
+		st.ProcessesPending = true
+		if last, age, ok := actor.KeptPodTop(s.deps.Sandbox, pod.ID); ok && last.ContainerID == st.ContainerID {
+			st.Processes, st.UserProcs, st.ProcessesAgeSec = last.Processes, last.UserProcs, age.Seconds()
+		}
+	}
+	return st, nil
 }
 
 // podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
@@ -2493,7 +2524,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
 		return
 	}
-	st, _, err := s.podTopSoon(r.Context(), pod)
+	st, err := s.podTopSoon(r.Context(), pod, false)
 	if err != nil {
 		s.writeOperationError(w, r, "sandbox", err)
 		return
@@ -2618,13 +2649,15 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
-	st, answered, err := s.podTopSoon(r.Context(), pod)
+	st, err := s.podTopSoon(r.Context(), pod, true)
 	if err != nil {
 		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
-	if s.deps.Hub != nil && answered {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
+	if s.deps.Hub != nil && st.State != model.PodStateUnknown {
+		told := st
+		told.ProcessesPending, told.ProcessesAgeSec = false, 0 // of this answer
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: told})
 	}
 	writeJSON(w, http.StatusOK, st)
 }

@@ -1127,13 +1127,17 @@ type PodVMStatus struct {
 	QuotaCPUCap      float64       `json:"quota_cpu_cap,omitempty"`
 	QuotaMemoryCapMB int64         `json:"quota_memory_cap_mb,omitempty"`
 	Processes        []ProcessInfo `json:"processes,omitempty"`
-	TmuxActive       bool          `json:"tmux_active,omitempty"`
-	Encrypted        bool          `json:"encrypted,omitempty"`
-	Locked           bool          `json:"locked,omitempty"`
-	UnlockedUntil    *time.Time    `json:"unlocked_until,omitempty"`
-	AutoLockSeconds  int           `json:"auto_lock_seconds,omitempty"`
-	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
-	IdleSince        *time.Time    `json:"idle_since,omitempty"`
+	// Of the live top: newer processes are still being gathered. Processes are the last ones,
+	// from so many seconds ago, or none if there were none lately.
+	ProcessesPending bool       `json:"processes_pending,omitempty"`
+	ProcessesAgeSec  float64    `json:"processes_age_seconds,omitempty"`
+	TmuxActive       bool       `json:"tmux_active,omitempty"`
+	Encrypted        bool       `json:"encrypted,omitempty"`
+	Locked           bool       `json:"locked,omitempty"`
+	UnlockedUntil    *time.Time `json:"unlocked_until,omitempty"`
+	AutoLockSeconds  int        `json:"auto_lock_seconds,omitempty"`
+	SampledAt        *time.Time `json:"sampled_at,omitempty"`
+	IdleSince        *time.Time `json:"idle_since,omitempty"`
 	// Error, when set, says why the Pod cannot boot (e.g. an encrypted Pod
 	// on Podman); the Pod's state and data are otherwise unchanged.
 	Error            string `json:"error,omitempty"`
