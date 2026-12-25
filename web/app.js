@@ -9349,7 +9349,7 @@ function renderPairedStepHeader(e) {
   } else if (e.toolName === "shader_view" && e.shaderView && podPreviewIframeAllowed()) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="shader-view-open-step" data-view="${escAttr(e.shaderView)}" title="Open the live view in a Webview tile">Open</button>`;
   }
-  return `<div class="activity-step-head">#${e.index} ${showText(toolIcon(e.toolName) + " " + e.summary, esc)}${openBtn}${status}</div>`;
+  return `<div class="activity-step-head">#${e.index} ${toolIcon(e.toolName)} ${showText(e.summary, esc)}${openBtn}${status}</div>`;
 }
 
 function renderPairedStepBody(e) {

@@ -34,3 +34,12 @@ test("a call that the stop of the turn came before is not run, and did not fail"
   assert.match(shown(entry("bash", "exit_code: 1\nboom")), /✕ exit 1</);
   assert.match(shown(entry("write_file", "stopped; the file may have changed")), /class="step-status write-stopped">— stopped</);
 });
+
+test("the icon of a step is shown as such, and what is hidden in its text is marked", () => {
+  for (const tool of ["write_file", "edit_file", "bash", "read_file"]) {
+    const html = p.renderPairedStepHeader(entry(tool, "ok"));
+    assert.ok(html.includes(`#1 ${p.toolIcon(tool)} ${tool} — a`), html);
+    assert.doesNotMatch(html, /hidden-char/);
+  }
+  assert.match(p.renderPairedStepHeader({ ...entry("write_file", "ok"), summary: "a\u202Eb<c" }), /a<span class="hidden-char">\\u202E<\/span>b&lt;c/);
+});
