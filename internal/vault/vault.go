@@ -100,12 +100,13 @@ type Vault struct {
 	readPod        func(ctx context.Context, podID string) (model.Pod, error)
 	onLock         func(podID string) error // see OnLock
 	unlocked       map[string]*unlockedPodEntry
-	due            map[string]struct{} // locked by the end of their time, LockPodAndFinish or LockedAtStart, and onLock is still to be done
-	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
-	locking        map[string]struct{} // the Pods that lockExpired has begun with
-	lockSlots      chan struct{}       // of maxLockWork
-	locks          uint64              // how often any Pod was locked
-	lastLock       map[string]uint64   // locks at each Pod's last one
+	due            map[string]struct{}  // locked by the end of their time, LockPodAndFinish or LockedAtStart, and onLock is still to be done
+	held           map[string]*podHold  // the Pods being unlocked or in onLock; see tryHold
+	locking        map[string]struct{}  // the Pods that lockExpired has begun with
+	lockSlots      chan struct{}        // of maxLockWork
+	failing        map[string]time.Time // when it was last logged that the auto-lock of a Pod fails
+	locks          uint64               // how often any Pod was locked
+	lastLock       map[string]uint64    // locks at each Pod's last one
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
 	slotMigrations map[string]PendingSlotMigration
@@ -135,6 +136,7 @@ func New() *Vault {
 		held:           map[string]*podHold{},
 		locking:        map[string]struct{}{},
 		lockSlots:      make(chan struct{}, maxLockWork),
+		failing:        map[string]time.Time{},
 		lastLock:       map[string]uint64{},
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
@@ -259,8 +261,30 @@ func (v *Vault) finishLock(podID string) error {
 	}
 	v.mu.Lock()
 	delete(v.due, podID)
+	_, failed := v.failing[podID]
+	delete(v.failing, podID)
 	v.mu.Unlock()
+	if failed {
+		log.Printf("ratchet [INFO] the auto-lock of pod %s is finished now", podID)
+	}
 	return nil
+}
+
+// logAgainAfter is how often it is logged that the auto-lock of a Pod still fails.
+const logAgainAfter = 10 * time.Minute
+
+func (v *Vault) logFailure(podID string, err error) {
+	v.mu.Lock()
+	now := v.now()
+	last, failed := v.failing[podID]
+	quiet := failed && now.Sub(last) < logAgainAfter
+	if !quiet {
+		v.failing[podID] = now
+	}
+	v.mu.Unlock()
+	if !quiet {
+		log.Printf("ratchet [WARN] the auto-lock of pod %s is not finished: it stays locked, and this is tried again: %v", podID, err)
+	}
 }
 
 // UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod. It returns the zero
@@ -431,6 +455,7 @@ func (v *Vault) ForgetPod(podID string) {
 	}
 	v.wipeLocked(podID)
 	delete(v.due, podID)
+	delete(v.failing, podID)
 }
 
 // TouchPod checks whether an unlocked Pod's FIDO authentication window has
@@ -701,7 +726,7 @@ func (v *Vault) lockExpired(ctx context.Context) *sync.WaitGroup {
 			}
 			defer v.release(podID)
 			if err := v.finishLock(podID); err != nil {
-				log.Printf("ratchet [WARN] the auto-lock of pod %s is not finished: it stays locked, and this is tried again: %v", podID, err)
+				v.logFailure(podID, err)
 			}
 		})
 	}

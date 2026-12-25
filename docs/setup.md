@@ -900,7 +900,8 @@ The key and the recovery key are fine, and no data is lost.
 The same holds for a Pod that was locked when its time was over while the container engine
 (Docker, Podman) did not answer: what ran in the Pod must be ended first, so it can only be
 unlocked once the engine works again. Ratchet tries again every 15 seconds and logs
-`the auto-lock of pod ... is not finished` with the reason; there is nothing else to do.
+`the auto-lock of pod ... is not finished` with the reason, at first and then every 10
+minutes, and `... is finished now` in the end; there is nothing else to do.
 
 ## Auto-lock and suspend
 

@@ -182,7 +182,8 @@ func (h *lockHarness) expire() {
 func (h *lockHarness) due() bool { return slices.Contains(h.vt.SweepExpired(), "p") }
 
 // While a step of the lock fails, as when the engine is down, the Pod stays locked and the
-// lock is tried again at each sweep, with one line in the log. It is done once it works.
+// lock is tried again at each sweep, with one line in the log. It is done once it works, with
+// another line.
 func TestAutoLockIsTriedAgain(t *testing.T) {
 	const every = 100 * time.Millisecond
 	down := errors.New("engine is down")
@@ -230,7 +231,11 @@ func TestAutoLockIsTriedAgain(t *testing.T) {
 				t.Error("does not unlock")
 			}
 			lines := strings.Count(logged.String(), "\n")
-			if lines > tries || lines == 0 != c.done || h.count() > tries+1 {
+			want := 2
+			if c.done {
+				want = 0
+			}
+			if lines != want || h.count() > tries+1 {
 				t.Errorf("%d lines and %d resets in %d sweeps:\n%s", lines, h.count(), tries, logged.String())
 			}
 			if strings.Contains(logged.String(), string(h.dek)) {

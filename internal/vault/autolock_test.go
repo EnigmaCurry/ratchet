@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -592,4 +594,43 @@ func TestLockNeedsNewUnlock(t *testing.T) {
 	if wrong.Load() > 0 || usable.Load() < 100 {
 		t.Errorf("%d of %d times the key of an unlock that began before the lock", wrong.Load(), usable.Load())
 	}
+}
+
+// A lock that fails for long is logged at first, every 10 minutes, and when it is finished.
+func TestFailingLockIsLoggedNowAndThen(t *testing.T) {
+	h := newAutoLockHarness(t)
+	var logged bytes.Buffer
+	before := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(before)
+	fail := errors.New("engine is down")
+	h.lock = func(string) error { return fail }
+	h.start(time.Hour)
+	h.open("p", "q", "deleted")
+	h.expire()
+	want := func(what string, failures, finished int) {
+		t.Helper()
+		f, d := strings.Count(logged.String(), "engine is down"), strings.Count(logged.String(), "finished now")
+		if f != failures || d != finished {
+			t.Errorf("%s: %d failures and %d ends logged, want %d and %d", what, f, d, failures, finished)
+		}
+	}
+	for range 4 * 25 { // every 15 seconds for 25 minutes
+		h.lockExpired(t.Context()).Wait()
+		h.past.Add(int64(15 * time.Second))
+	}
+	want("while it fails", 3*3, 0)
+	h.ForgetPod("deleted")
+	h.lock = nil
+	h.lockExpired(t.Context()).Wait()
+	want("when it works again", 3*3, 2)
+	h.lock = func(string) error { return fail }
+	h.LockPodAndFinish("p")
+	h.lockExpired(t.Context()).Wait()
+	want("the next time", 3*3+1, 2)
+	h.lock = nil
+	if err := h.unlock(t.Context(), "p"); err != nil {
+		t.Error(err)
+	}
+	want("finished by an unlock", 3*3+1, 3)
 }
