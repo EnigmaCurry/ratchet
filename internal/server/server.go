@@ -5313,7 +5313,15 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.publishWebhooksChanged(pod.ID)
 	writeJSON(w, http.StatusCreated, created)
+}
+
+// publishWebhooksChanged tells the windows that show the Pod's webhooks to read them again.
+func (s *Server) publishWebhooksChanged(podID string) {
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "webhooks_changed", PodID: podID, Payload: map[string]string{"pod_id": podID}})
+	}
 }
 
 func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
@@ -5394,15 +5402,21 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.publishWebhooksChanged(updated.PodID)
 	updated.SecretValue = ""
 	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Store.DeleteWebhook(r.Context(), r.PathValue("webhookID")); err != nil {
+	wh, err := s.deps.Store.GetWebhook(r.Context(), r.PathValue("webhookID"))
+	if err == nil {
+		err = s.deps.Store.DeleteWebhook(r.Context(), wh.ID)
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishWebhooksChanged(wh.PodID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -214,4 +215,40 @@ func TestWebhookModeMustBeKnown(t *testing.T) {
 			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
 		}
 	}
+}
+
+// TestWebhookChangesAreTold: the windows that show the webhooks of a Pod are told to read them
+// again, without anything of the webhook.
+func TestWebhookChangesAreTold(t *testing.T) {
+	env, hooks, bot := hookEnv(t)
+	told := func(want int) {
+		t.Helper()
+		var got []model.SSEEvent
+		for _, ev := range env.hub.events() {
+			if ev.Type == "webhooks_changed" {
+				got = append(got, ev)
+			}
+		}
+		if len(got) != want {
+			t.Fatalf("%d events, want %d", len(got), want)
+		}
+		if raw, err := json.Marshal(got[want-1]); err != nil || got[want-1].PodID != bot.PodID || strings.Contains(string(raw), "slug") || strings.Contains(string(raw), "secret") {
+			t.Errorf("%s, %v", raw, err)
+		}
+	}
+	rec := env.do(t, http.MethodPost, hooks, `{"slug":"slug-1","target_bot_id":"`+bot.ID+`","secret_value":"secret-1"}`)
+	told(1)
+	var wh model.Webhook
+	if err := json.Unmarshal(rec.Body.Bytes(), &wh); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/webhooks/" + wh.ID
+	env.put(path, `{"prompt_template":"x"}`)
+	told(2)
+	env.put(path, `{"secret_mode":"other"}`)
+	told(2)
+	if rec := env.do(t, http.MethodDelete, path, ""); rec.Code != http.StatusNoContent {
+		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	told(3)
 }

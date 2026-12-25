@@ -3873,6 +3873,9 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .list-item .grow { flex: 1; min-width: 0; }
 .list-item .title { font-weight: 600; font-size: 13px; }
 .list-item .sub { color: var(--text-dim); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.webhook-edit { margin-bottom: 16px; }
+.webhook-item { flex-wrap: wrap; }
+.webhook-item .grow { flex: 1 1 180px; }
 .list-item code { font-family: var(--mono); font-size: 11px; background: var(--bg-0); padding: 1px 5px; border-radius: 4px; }
 
 .proc-table { width: 100%; border-collapse: collapse; font-size: 12px; }

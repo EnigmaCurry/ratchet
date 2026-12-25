@@ -22508,6 +22508,14 @@ function webhookURL(slug) {
   return `${location.origin}/api/webhooks/${slug}`;
 }
 
+const WEBHOOK_MODES = [["bearer", "Bearer token"], ["hmac_sha256", "HMAC-SHA256"]];
+
+// webhookModeOptions has the modes, and the one of an old webhook if there is none such.
+function webhookModeOptions(mode) {
+  const old = WEBHOOK_MODES.some(([value]) => value === mode) ? [] : [[mode, `unknown: ${mode || "none"}`]];
+  return [...old, ...WEBHOOK_MODES].map(([value, label]) => `<option value="${escAttr(value)}" ${value === mode ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+
 async function loadPodWebhooksPane(podId, root) {
   const pane = root.querySelector('[data-pane="webhooks"]');
   if (!pane) return;
@@ -22516,13 +22524,25 @@ async function loadPodWebhooksPane(podId, root) {
     pane.innerHTML = '<div class="muted small">Incoming webhooks are disabled for encrypted Pods.</div>';
     return;
   }
+  pane.dataset.podId = podId;
+  const nth = (pane._asked = (pane._asked || 0) + 1);
+  let whs;
   try {
-    const whs = await api(`/api/pods/${podId}/webhooks`);
+    whs = (await api(`/api/pods/${podId}/webhooks`)) || [];
+  } catch (e) {
+    if (nth !== pane._asked) return;
+    const list = pane.querySelector("[data-webhook-list]");
+    if (list) toast(e.message, "error"); // what is being written stays
+    else pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+    return;
+  }
+  if (nth !== pane._asked) return; // a newer list is under way
+  if (!pane.querySelector("[data-webhook-list]")) {
     pane.innerHTML = `
       <form data-form="webhook" data-pod-id="${escAttr(podId)}" style="margin-bottom:16px">
         <div class="field-row">
           ${field("Target bot", `<select name="target_bot_id">${botOptions(podId)}</select>`)}
-          ${field("Secret mode", `<select name="secret_mode"><option value="bearer">Bearer token</option><option value="hmac_sha256">HMAC-SHA256</option></select>`)}
+          ${field("Secret mode", `<select name="secret_mode">${webhookModeOptions("bearer")}</select>`)}
         </div>
         <div class="field-row">
           ${field("Slug", `<input type="text" name="slug" placeholder="github">`)}
@@ -22531,25 +22551,121 @@ async function loadPodWebhooksPane(podId, root) {
         ${field("Prompt template", `<textarea name="prompt_template" rows="2" placeholder="Webhook payload:\n{{body}}"></textarea>`)}
         <button type="submit" class="btn primary small">Create webhook</button>
       </form>
-      <div class="list">
-        ${(whs || [])
-          .map(
-            (wh) => `
-          <div class="list-item">
+      <div data-webhook-edit></div>
+      <div class="list" data-webhook-list></div>`;
+  }
+  pane._webhooks = whs;
+  const html =
+    whs
+      .map(
+        (wh) => `
+          <div class="list-item webhook-item">
             <div class="grow">
               <div class="title">${esc(wh.slug)}</div>
               <div class="sub">→ ${esc(botNameById(wh.target_bot_id))} · ${esc(wh.secret_mode)} · ${wh.enabled ? "enabled" : "disabled"}</div>
               <div class="sub mono">${esc(webhookURL(wh.slug))}</div>
             </div>
-            <button class="btn small ghost" data-action="copy-webhook" data-url="${escAttr(webhookURL(wh.slug))}">Copy URL</button>
-            <button class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>
+            <button type="button" class="btn small" data-action="edit-webhook" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook ${escAttr(wh.slug)}">Edit</button>
+            <button type="button" class="btn small ghost" data-action="copy-webhook" data-url="${escAttr(webhookURL(wh.slug))}">Copy URL</button>
+            <button type="button" class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>
           </div>`
-          )
-          .join("") || `<div class="muted small">No webhooks yet.</div>`}
-      </div>`;
-  } catch (e) {
-    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+      )
+      .join("") || `<div class="muted small">No webhooks yet.</div>`;
+  const list = pane.querySelector("[data-webhook-list]");
+  if (pane._listHTML !== html) {
+    const had = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+    list.innerHTML = pane._listHTML = html;
+    const again = had && had.webhookId && list.querySelector(`[data-action="${had.action}"][data-webhook-id="${CSS.escape(had.webhookId)}"]`);
+    if (again) again.focus({ preventScroll: true });
   }
+  followWebhookEdit(pane);
+}
+
+function webhookEditHTML(wh) {
+  return `
+    <form data-form="webhook-edit" class="webhook-edit" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook">
+      <div class="field-row">
+        ${field("Slug", `<input type="text" id="webhook-edit-slug" name="slug" value="${escAttr(wh.slug)}">`, "The last part of its address: a sender needs the new one")}
+        ${field("Secret mode", `<select id="webhook-edit-mode" name="secret_mode">${webhookModeOptions(wh.secret_mode)}</select>`)}
+      </div>
+      ${field("New secret", `<input type="password" id="webhook-edit-secret" name="secret_value" autocomplete="new-password" placeholder="blank keeps the saved one">`, "The saved secret is not shown. An old webhook can be without one: it refuses every delivery until you enter one here")}
+      ${field("Prompt template", `<textarea id="webhook-edit-prompt" name="prompt_template" rows="3" placeholder="Webhook payload:\n{{body}}">${"\n" + esc(wh.prompt_template)}</textarea>`)}
+      <div class="field"><label class="check-row"><input type="checkbox" name="enabled" ${wh.enabled ? "checked" : ""}><span>Enabled</span></label></div>
+      <div class="field"><div class="hint" data-webhook-status role="status"></div></div>
+      <button type="submit" class="btn primary small">Save webhook</button>
+      <button type="button" class="btn small ghost" data-action="cancel-webhook-edit">Cancel</button>
+    </form>`;
+}
+
+// The form to edit a webhook stands in for the one to create one, in the Webhooks tab of the
+// Pod's dialog, whose other tabs keep what was changed in them.
+function editWebhook(id, pane = $('#modal-root [data-pane="webhooks"]')) {
+  const wh = pane && (pane._webhooks || []).find((x) => x.id === id);
+  if (!wh) return;
+  const slot = pane.querySelector("[data-webhook-edit]");
+  slot.innerHTML = webhookEditHTML(wh);
+  pane.querySelector('form[data-form="webhook"]').hidden = true;
+  const form = slot.querySelector("form");
+  noteShown(form);
+  form.scrollIntoView({ block: "nearest" });
+  form.querySelector('[name="slug"]').focus({ preventScroll: true });
+}
+
+function closeWebhookEdit(pane = $('#modal-root [data-pane="webhooks"]')) {
+  if (!pane) return;
+  const id = (pane.querySelector('form[data-form="webhook-edit"]') || { dataset: {} }).dataset.webhookId;
+  pane.querySelector("[data-webhook-edit]").innerHTML = "";
+  pane.querySelector('form[data-form="webhook"]').hidden = false;
+  const btn = [...pane.querySelectorAll('[data-action="edit-webhook"]')].find((el) => el.dataset.webhookId === id);
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+// followWebhookEdit shows in the open form what others saved, but for what was changed here.
+function followWebhookEdit(pane) {
+  const form = pane.querySelector('form[data-form="webhook-edit"]');
+  if (!form || form._saving) return;
+  const wh = pane._webhooks.find((x) => x.id === form.dataset.webhookId);
+  if (!wh) {
+    closeWebhookEdit(pane);
+    toast("This webhook was deleted", "warn");
+    return;
+  }
+  const fresh = document.createElement("template");
+  fresh.innerHTML = webhookEditHTML(wh);
+  followRecord(form, fresh.content, { active: document.activeElement });
+}
+
+async function saveWebhook(form) {
+  if (form._saving) return;
+  const pane = form.closest('[data-pane="webhooks"]');
+  const say = (text, isError) => {
+    const el = form.querySelector("[data-webhook-status]");
+    el.textContent = text;
+    el.style.color = isError ? "var(--danger, #e5484d)" : "";
+  };
+  // Only what was changed here: another field can have waited for the caret to leave it.
+  const body = Object.fromEntries(touched(form).map((el) => [el.name, el.type === "checkbox" ? el.checked : el.name === "prompt_template" ? el.value : el.value.trim()]));
+  if (body.secret_value === "") delete body.secret_value;
+  if (body.slug === "") return say("Slug is required", true);
+  if (!Object.keys(body).length) return say("Nothing was changed");
+  const btn = form.querySelector('[type="submit"]');
+  form._saving = btn.disabled = true;
+  say("Saving…");
+  try {
+    await api(`/api/webhooks/${form.dataset.webhookId}`, { method: "PUT", body });
+    toast("Webhook saved", "ok");
+    if (form.isConnected) closeWebhookEdit(pane);
+  } catch (e) {
+    say(`Not saved: ${e.message}`, true);
+  } finally {
+    form._saving = btn.disabled = false;
+  }
+  if (pane.isConnected) void loadPodWebhooksPane(pane.dataset.podId, $("#modal-root"));
+}
+
+function handleWebhooksChanged(ev) {
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if (pane && ev.pod_id && pane.dataset.podId === ev.pod_id) void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
 }
 
 function renderSkillChecks(skills) {
@@ -28112,6 +28228,7 @@ async function createWebhook(form) {
   try {
     const wh = await api(`/api/pods/${podId}/webhooks`, { method: "POST", body });
     toast(`Webhook created: ${webhookURL(wh.slug)}`, "ok");
+    form.reset();
     loadPodWebhooksPane(podId, $("#modal-root"));
   } catch (e) {
     toast(e.message, "error");
@@ -32649,6 +32766,7 @@ async function handleFormSubmit(form) {
   if (kind === "task-reopen-confirm") return submitReopenTaskConfirm(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
+  if (kind === "webhook-edit") return saveWebhook(form);
   if (kind === "install-skill") return installSkill(form);
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
@@ -41624,7 +41742,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "account_quota_updated", "llm_budget_notice"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "account_quota_updated", "llm_budget_notice", "webhooks_changed"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -41717,6 +41835,9 @@ function handleSSEEvent(data) {
       break;
     case "llm_budget_notice":
       handleLLMBudgetNoticeEvent(ev);
+      break;
+    case "webhooks_changed":
+      handleWebhooksChanged(ev);
       break;
   }
 }
@@ -43804,6 +43925,12 @@ document.addEventListener("click", (e) => {
     }
     case "copy-webhook":
       copyToClipboard(el.dataset.url);
+      break;
+    case "edit-webhook":
+      editWebhook(el.dataset.webhookId);
+      break;
+    case "cancel-webhook-edit":
+      closeWebhookEdit();
       break;
     case "delete-webhook":
       deleteWebhook(el.dataset.webhookId);
