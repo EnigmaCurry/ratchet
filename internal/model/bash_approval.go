@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -391,6 +392,8 @@ type BashApprovalFileText struct {
 	Chars int    `json:"chars"`           // of the whole text
 	Cut   int    `json:"cut,omitempty"`   // characters that Text leaves out at the end
 	Lines int    `json:"lines,omitempty"` // of the whole text
+
+	CutHidden bool `json:"cut_hidden,omitempty"` // hidden characters are among those left out
 }
 
 func newFileText(kind, s string) BashApprovalFileText {
@@ -399,9 +402,23 @@ func newFileText(kind, s string) BashApprovalFileText {
 		t.Lines = strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
 	}
 	if t.Cut = max(t.Chars-MaxBashApprovalFileTextRunes, 0); t.Cut > 0 {
-		t.Text = string([]rune(s)[:MaxBashApprovalFileTextRunes])
+		runes := []rune(s)
+		t.Text = string(runes[:MaxBashApprovalFileTextRunes])
+		t.CutHidden = slices.ContainsFunc(runes[MaxBashApprovalFileTextRunes:], hiddenChar)
 	}
 	return t
+}
+
+// hiddenChar is HIDDEN_CHAR of web/bash-approval.js: characters that show nothing, look like
+// a plain space or change the order of the text. A byte that is not UTF-8 counts too.
+func hiddenChar(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t' || r == ' ':
+		return false
+	case r == utf8.RuneError || r == 0x2800:
+		return true
+	}
+	return unicode.In(r, unicode.C, unicode.Z, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 func fileTexts(p BashApprovalPayload) []BashApprovalFileText {

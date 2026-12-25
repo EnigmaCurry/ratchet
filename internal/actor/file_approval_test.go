@@ -555,3 +555,18 @@ func TestAppendUnreadable(t *testing.T) {
 		t.Errorf("appended to a new file: %q", s)
 	}
 }
+
+// TestFileTextCutHidden: the card says when hidden characters are in the part it leaves out.
+func TestFileTextCutHidden(t *testing.T) {
+	fill := strings.Repeat("a", model.MaxBashApprovalFileTextRunes)
+	for text, want := range map[string]bool{
+		fill + "plain é 漢\t\n": false, "\u202e" + fill: false, "\u202e" + fill[1:]: false,
+		fill + "\u202e": true, fill + "\u200b": true, fill + "\r": true, fill + "\x00": true, fill + "\u00a0": true, fill + "\u2028": true,
+		fill + "\u2800": true, fill + "\ufe0f": true, fill + "\u3164": true, fill + "\u034f": true, fill + "\U000e0041": true, fill + "\ue000": true, fill + "\xff": true, fill + "\u0378": true,
+	} {
+		apr := model.BashApproval{Payload: model.BashApprovalPayload{Tool: "write_file", FilePath: sshConfig, FileContent: text}}
+		if got := apr.ToPrompt().FileTexts[0].CutHidden; got != want {
+			t.Errorf("%+q: %v, want %v", strings.TrimPrefix(text, fill), got, want)
+		}
+	}
+}

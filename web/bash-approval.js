@@ -1442,7 +1442,7 @@ function fileChangeHTML(prompt, esc) {
     const count = `${t.lines === 1 ? "1 line" : `${Number(t.lines) || 0} lines`}, ${Number(t.chars) || 0} characters`;
     let note = "";
     if (Number(t.cut) > 0) {
-      note = `<div class="bash-approval-hidden-warn small" role="note">⚠ The ${label} is longer than this box: ${count}. The last ${Number(t.cut)} characters are NOT shown, and Approve covers them too.</div>`;
+      note = `<div class="bash-approval-hidden-warn small" role="note">⚠ The ${label} is longer than this box: ${count}. The last ${Number(t.cut)} characters are NOT shown, and Approve covers them too.${t.cut_hidden ? " Hidden characters are among them." : ""}</div>`;
     } else if (text === "") {
       note = `<div class="bash-approval-length small muted">The ${label} is empty.</div>`;
     } else if (Number(t.lines) > 10 || Number(t.chars) > 700) {
