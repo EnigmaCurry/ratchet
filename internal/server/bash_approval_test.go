@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -201,6 +202,29 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &d)
 		if d.Action != want {
 			t.Errorf("Pod %s: %d %s, want %s", id, rec.Code, rec.Body.String(), want)
+		}
+	}
+
+	// A file tool instead of a command.
+	for body, want := range map[string]string{
+		`{"tool":"write_file","path":"/workspace/home/.ssh/config"%s}`:             "ask",
+		`{"tool":"edit_file","path":"/workspace/main.go","human_started":false%s}`: "allow",
+		`{"tool":"write_file"%s}`:                                                            "",
+		`{"tool":"write_file","path":" ","command":"ls"%s}`:                                  "",
+		`{"tool":"monitor","command":"ls"%s}`:                                                "",
+		`{"tool":"bash","command":"ls"%s}`:                                                   "allow",
+		`{"tool":"write_file","path":"/workspace/.git/config","command":"echo hello"%s}`:     "ask",
+		`{"tool":"edit_file","path":"/workspace/a/../r/.git/config","human_started":true%s}`: "ruled",
+	} {
+		rules := ""
+		if want == "ruled" {
+			rules, want = `{"action":"allow","pattern":"edit_file /workspace/r/.git/config"}`, "allow"
+		}
+		rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bash-approval-policy/test", fmt.Sprintf(body, `,"policy":{"mode":"rules","rules":[`+rules+`]}`))
+		var d bashgate.Decision
+		_ = json.Unmarshal(rec.Body.Bytes(), &d)
+		if string(d.Action) != want || (rec.Code == http.StatusOK) != (want != "") {
+			t.Errorf("%s: %d %s, want %q", body, rec.Code, rec.Body.String(), want)
 		}
 	}
 
