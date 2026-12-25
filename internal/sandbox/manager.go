@@ -5449,7 +5449,8 @@ func (m *SandboxManager) sendCapsUpdate(ctx context.Context, pod model.Pod, cid 
 // ResetPodVM removes the stateless container (and its ratchet-fw sidecar),
 // preserving the workspace volume. It goes on without its client, but the wait
 // for the Pod counts as part of it (removalContext): requests that their clients
-// gave up do not hold the Pod one after the other.
+// gave up do not hold the Pod one after the other. It returns an error if the container
+// or the workspace of an encrypted Pod may still be there.
 func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
@@ -5472,9 +5473,10 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
 	// of another instance stops the reset before anything of this Pod's
 	// state is torn down (backlog #135).
+	var mounted error
 	if pod.Encrypted {
-		if err := m.stopCryptHelperLocked(ctx, pod); errors.Is(err, ErrForeignInstance) {
-			return err
+		if mounted = m.unmountCryptHelper(ctx, pod); errors.Is(mounted, ErrForeignInstance) {
+			return mounted
 		}
 	}
 	ids := m.podContainerIDs(ps, pod)
@@ -5505,6 +5507,9 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	resetStatsLocked(ps)
 	markJobsKilledLocked(ps)
 	m.fireVMStatus(m.reapedStatus(pod))
+	if mounted != nil && !m.cryptHelperGone(ctx, pod) { // not removed with the container either
+		return mounted
+	}
 	return nil
 }
 

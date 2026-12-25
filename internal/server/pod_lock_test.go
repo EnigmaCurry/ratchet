@@ -1,0 +1,195 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+// lockFaults makes the steps of a Pod's lock fail, and counts the resets.
+type lockFaults struct {
+	mu     sync.Mutex
+	fail   map[string]error
+	resets int
+	hook   func() // called in each reset
+}
+
+func (f *lockFaults) set(step string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fail = map[string]error{step: err}
+}
+
+func (f *lockFaults) at(step string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fail[step]
+}
+
+func (f *lockFaults) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resets
+}
+
+type lockFaultStore struct {
+	*store.SQLiteStore
+	*lockFaults
+}
+
+func (s lockFaultStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	if err := s.at("get pod"); err != nil {
+		return model.Pod{}, err
+	}
+	return s.SQLiteStore.GetPod(ctx, id)
+}
+
+func (s lockFaultStore) ListBotsByPod(ctx context.Context, id string) ([]model.Bot, error) {
+	if err := s.at("list bots"); err != nil {
+		return nil, err
+	}
+	return s.SQLiteStore.ListBotsByPod(ctx, id)
+}
+
+func (s lockFaultStore) ListTasksByPod(ctx context.Context, id string) ([]model.Bot, error) {
+	if err := s.at("list tasks"); err != nil {
+		return nil, err
+	}
+	return s.SQLiteStore.ListTasksByPod(ctx, id)
+}
+
+type lockFaultSandbox struct {
+	*fakeSandbox
+	*lockFaults
+}
+
+func (s lockFaultSandbox) DetachEncryptedWorkspace(context.Context, model.Pod) error {
+	return s.at("unmount")
+}
+
+func (s lockFaultSandbox) ResetPodVM(context.Context, model.Pod) error {
+	s.lockFaults.mu.Lock()
+	s.resets++
+	hook := s.hook
+	s.lockFaults.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return s.at("reset")
+}
+
+// lockHarness is a server with the encrypted Pod "p", which has the bot "b" and is unlocked.
+type lockHarness struct {
+	*lockFaults
+	st  *store.SQLiteStore
+	vt  *vault.Vault
+	srv *server.Server
+	fa  *fakeActor
+	pod model.Pod
+	dek []byte
+}
+
+func newLockHarness(t *testing.T) *lockHarness {
+	t.Helper()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	h := &lockHarness{lockFaults: &lockFaults{}, st: st, vt: vault.New(), dek: bytes.Repeat([]byte("k"), 32), fa: &fakeActor{st: st}}
+	h.srv = server.New(server.Deps{Cfg: config.Config{DataDir: filepath.Join(tmp, "data")}, Store: lockFaultStore{st, h.lockFaults},
+		Sandbox: lockFaultSandbox{newFakeSandbox(), h.lockFaults}, Actor: h.fa, Vault: h.vt})
+	st.SetKeyring(h.vt)
+	h.pod = model.Pod{ID: "p", Slug: "p", CreatedBy: "anonymous", Encrypted: true, EncryptedDEK: "x", AutoLockSeconds: 3600}
+	h.vt.UnlockPodWithDEK(h.pod, h.dek)
+	if h.pod, err = st.CreatePod(t.Context(), h.pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBot(t.Context(), model.Bot{ID: "b", PodID: "p", Name: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// expire lets the time of the Pod run out. The Vault has only the real clock.
+func (h *lockHarness) expire() {
+	h.vt.UpdatePodAutoLock("p", 1)
+	time.Sleep(1100 * time.Millisecond)
+}
+
+func (h *lockHarness) due() bool { return slices.Contains(h.vt.SweepExpired(), "p") }
+
+// While a step of the lock fails, as when the engine is down, the Pod stays locked and the
+// lock is tried again at each sweep, with one line in the log. It is done once it works.
+func TestAutoLockIsTriedAgain(t *testing.T) {
+	const every = 100 * time.Millisecond
+	down := errors.New("engine is down")
+	foreign := fmt.Errorf("theirs: %w", sandbox.ErrForeignInstance)
+	for _, c := range []struct {
+		step string
+		err  error
+		done bool
+	}{
+		{"get pod", down, false}, {"list bots", down, false}, {"list tasks", down, false}, {"unmount", down, false}, {"reset", down, false},
+		{"reset", errors.Join(foreign, down), false}, {"reset", foreign, true}, {"unmount", foreign, true},
+	} {
+		t.Run(fmt.Sprint(c.step, " ", c.err), func(t *testing.T) {
+			h := newLockHarness(t)
+			h.expire()
+			h.set(c.step, c.err)
+			var logged bytes.Buffer
+			before := log.Writer()
+			log.SetOutput(&logged)
+			defer log.SetOutput(before)
+			ctx, stop := context.WithCancel(t.Context())
+			began := time.Now()
+			h.vt.StartAutoLocker(ctx, every)
+			for !(c.done && h.count() > 0) && time.Since(began) < 6*every {
+				time.Sleep(every / 10)
+			}
+			if h.due() == c.done {
+				t.Errorf("still to be done: %v", !c.done)
+			}
+			if !c.done && !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() {
+				t.Error("unlocked although the lock is not finished")
+			}
+			h.set("", nil)
+			for end := time.Now().Add(10 * time.Second); h.due() && time.Now().Before(end); {
+				time.Sleep(every / 10)
+			}
+			tries := int(time.Since(began)/every) + 1
+			stop()
+			time.Sleep(every / 2) // the last sweep
+			log.SetOutput(before)
+			if h.due() || h.count() == 0 {
+				t.Error("not finished although it works again")
+			}
+			if h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() {
+				t.Error("does not unlock")
+			}
+			lines := strings.Count(logged.String(), "\n")
+			if lines > tries || lines == 0 != c.done || h.count() > tries+1 {
+				t.Errorf("%d lines and %d resets in %d sweeps:\n%s", lines, h.count(), tries, logged.String())
+			}
+			if strings.Contains(logged.String(), string(h.dek)) {
+				t.Error("the key is in the log")
+			}
+		})
+	}
+}

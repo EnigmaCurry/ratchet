@@ -188,6 +188,9 @@ func New(deps Deps) *Server {
 	if pcSetter, ok := deps.Actor.(interface{ SetPreviewController(model.PreviewController) }); ok {
 		pcSetter.SetPreviewController(s)
 	}
+	if deps.Vault != nil {
+		deps.Vault.OnLock(s.finishPodLock)
+	}
 	s.registerRoutes()
 	return s
 }

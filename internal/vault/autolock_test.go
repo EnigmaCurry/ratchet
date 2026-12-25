@@ -66,7 +66,7 @@ func (h *autoLockHarness) usable(podID string) bool {
 
 // start starts the auto-locker. It fails the test if a Pod is unlocked during its lock.
 func (h *autoLockHarness) start(interval time.Duration) {
-	h.StartAutoLocker(h.t.Context(), interval, func(podID string) error {
+	h.OnLock(func(podID string) error {
 		h.note("lock " + podID)
 		var err error
 		if h.lock != nil {
@@ -77,6 +77,7 @@ func (h *autoLockHarness) start(interval time.Duration) {
 		}
 		return err
 	})
+	h.StartAutoLocker(h.t.Context(), interval)
 }
 
 // open unlocks the Pods for the first time and forgets the calls of that.

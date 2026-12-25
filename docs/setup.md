@@ -897,6 +897,11 @@ The key and the recovery key are fine, and no data is lost.
 - Otherwise repair the cause (free disk space, the owner and mode of the data directory, the
   mount), and unlock again. A restart is only needed if the errors go on.
 
+The same holds for a Pod that was locked when its time was over while the container engine
+(Docker, Podman) did not answer: what ran in the Pod must be ended first, so it can only be
+unlocked once the engine works again. Ratchet tries again every 15 seconds and logs
+`the auto-lock of pod ... is not finished` with the reason; there is nothing else to do.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

@@ -435,37 +435,7 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_services", PodID: ev.PodID, Payload: ev})
 	})
 	sb.StartReaper(ctx)
-	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) error {
-		pod, gerr := st.GetPod(ctx, podID)
-		if errors.Is(gerr, store.ErrNotFound) {
-			return nil
-		}
-		if gerr != nil {
-			log.Printf("ratchet [WARN] auto-lock of pod %s is not finished, it stays locked: %v", podID, gerr)
-			return gerr
-		}
-		// The key is gone: unmount the plaintext workspace first.
-		sb.DetachEncryptedWorkspace(ctx, pod)
-		srv.ClosePodSSHSessions(podID)
-		srv.ClosePodPreviewTunnels(podID)
-		srv.ClosePodCDPSessions(podID)
-		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
-			for _, b := range bots {
-				engine.StopBot(b.ID)
-			}
-		}
-		if tasks, terr := st.ListTasksByPod(ctx, pod.ID); terr == nil {
-			for _, tk := range tasks {
-				engine.StopBot(tk.ID)
-			}
-		}
-		engine.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")
-		_ = sb.ResetPodVM(ctx, pod)
-		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
-			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})
-		}
-		return nil
-	})
+	vt.StartAutoLocker(ctx, 15*time.Second)
 	if pods, perr := st.ListPods(ctx); perr == nil {
 		go func(pods []model.Pod) {
 			for _, p := range pods {

@@ -658,7 +658,7 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 
 	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(r.Context(), pod, vaultPriv, "webauthn", usedCredIDB64)
 	if errors.Is(err, vault.ErrStaysLocked) {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	if err != nil {

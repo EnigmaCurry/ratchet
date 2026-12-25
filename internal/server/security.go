@@ -1074,7 +1074,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 
 	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(r.Context(), pod, vaultPriv, method, usedCredIDB64)
 	if errors.Is(err, vault.ErrStaysLocked) {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	if err != nil {
@@ -1169,7 +1169,7 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 	// Unmount the plaintext workspace at once, before anything that may
 	// wait (ResetPodVM waits for the Pod's lock).
 	if d, ok := s.deps.Sandbox.(encryptedWorkspaceDetacher); ok {
-		d.DetachEncryptedWorkspace(r.Context(), pod)
+		_ = d.DetachEncryptedWorkspace(r.Context(), pod)
 	}
 	s.podSSH.ClosePod(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
@@ -1348,10 +1348,4 @@ func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request)
 		resp["recovery_key"] = recoveryKey
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// encryptedWorkspaceDetacher is the sandbox's DetachEncryptedWorkspace:
-// unmount an encrypted Pod's plaintext without waiting for the Pod's lock.
-type encryptedWorkspaceDetacher interface {
-	DetachEncryptedWorkspace(ctx context.Context, pod model.Pod)
 }

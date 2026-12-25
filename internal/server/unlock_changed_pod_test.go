@@ -82,7 +82,7 @@ func TestUnlockOfPodChangedMeanwhile(t *testing.T) {
 			return rec
 		}
 		inLock, goOn := make(chan struct{}), make(chan struct{})
-		vt.StartAutoLocker(t.Context(), time.Hour, func(string) error {
+		vt.OnLock(func(string) error {
 			close(inLock)
 			<-goOn
 			return nil
