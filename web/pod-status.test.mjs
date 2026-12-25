@@ -283,6 +283,7 @@ test("the button that has the focus in the header has it again when the header i
   vm.runInNewContext(slice("function headerFocusSelector(", "// Keep every header control"), p);
   const of = (el, inside = true) => { p.document.activeElement = el; return p.headerFocusSelector({ contains: () => inside }); };
   assert.equal(of(button({ class: "pane-dropdown-item", "data-action": "narrow-show-tile", "data-tile-id": 't"1' })), 'button[data-action="narrow-show-tile"][data-tile-id="t\\"1"]');
+  assert.equal(of(button({ "data-action": "open-logs" }, "", { id: "user-menu-popover" })), '#user-menu-popover button[data-action="open-logs"]', "not the badge");
   assert.equal(of(button({ "data-action": "toggle-pane-menu" }, "pane-dropdown-btn")), "#pane-dropdown-btn");
   assert.equal(of(button({ "data-action": "x" }), false), "");
   assert.equal(of({ tagName: "INPUT", id: "x" }), "");

@@ -3751,8 +3751,10 @@ function headerFocusSelector(head) {
   const el = head.contains && head.contains(document.activeElement) ? document.activeElement : null;
   if (!el || el.tagName !== "BUTTON") return "";
   if (el.id) return `#${CSS.escape(el.id)}`;
+  // A badge and an item of the menu can do the same: it is the one in the same part.
+  const part = el.closest("[id]");
   const attrs = [...el.attributes].filter((a) => a.name.startsWith("data-") && a.value);
-  return attrs.length ? `button${attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("")}` : "";
+  return attrs.length ? `${part ? `#${CSS.escape(part.id)} ` : ""}button${attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("")}` : "";
 }
 
 // Keep every header control on screen whatever the width (phones, a narrow
