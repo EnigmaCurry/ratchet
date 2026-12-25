@@ -410,7 +410,7 @@ func (s *Server) podSpeechRespond(ctx context.Context, method, path string, body
 	case method == "GET" && (path == "/v1/voices" || path == "/v1/audio/voices"):
 		voices, err := tts.ListVoices(ctx)
 		if err != nil {
-			return fail(502, "cannot list voices: "+err.Error())
+			return fail(502, "cannot list voices: "+s.publicSpeechError(ctx, "", err))
 		}
 		b, _ := json.Marshal(map[string]any{"default_voice": tts.DefaultVoice(), "voices": voices})
 		return 200, "application/json", nil, b
@@ -440,7 +440,7 @@ func (s *Server) podSpeechRespond(ctx context.Context, method, path string, body
 		}
 		buf := &limitedBuffer{max: podSpeechMaxAudio}
 		if err := tts.StreamSpeech(ctx, model.SpeechRequest{Text: text, Voice: voice, Tone: strings.TrimSpace(req.Tone), Format: "pcm"}, buf); err != nil {
-			return fail(502, "speech failed: "+err.Error())
+			return fail(502, "speech failed: "+s.publicSpeechError(ctx, "", err))
 		}
 		if buf.buf.Len() == 0 {
 			return fail(502, "the speech server returned no audio")

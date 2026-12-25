@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -97,6 +99,43 @@ func TrimURL(raw string) string {
 	return trimmed
 }
 
+// sshError is err of a connection with what ssh said, which can name its user and host.
+type sshError struct {
+	text string
+	err  error
+}
+
+func (e *sshError) Error() string { return e.text + " (" + e.err.Error() + ")" }
+func (e *sshError) Unwrap() error { return e.err }
+
+// PublicError returns err, of a request to baseURL, as someone may read it who must not know
+// more of an ssh:// address of the server's than its host: an error of the tunnel, or of the
+// request itself, is only logged, and an answer that has the path of the address loses it.
+func PublicError(baseURL string, err error) error {
+	address, ok := strings.CutPrefix(TrimURL(baseURL), "ssh://")
+	if err == nil || !ok {
+		return err
+	}
+	var ofSSH *sshError
+	var ofRequest *url.Error // has the URL, and all that ssh said
+	if errors.As(err, &ofSSH) || errors.As(err, &ofRequest) {
+		log.Printf("ratchet [ERROR] a request through an ssh tunnel failed: %v", err)
+		return errors.New("the server's connection to this service failed; an administrator finds the reason in the server's log")
+	}
+	text := err.Error()
+	if i := strings.Index(address, "/"); i >= 0 {
+		for _, path := range []string{address[i:], strings.TrimSuffix(address[i:], "/v1")} { // Caramel's is without /v1
+			if path != "" && path != "/v1" {
+				text = strings.ReplaceAll(text, path, "/…")
+			}
+		}
+	}
+	if text == err.Error() {
+		return err
+	}
+	return errors.New(text)
+}
+
 // Dial starts ssh with args and returns a connection over its stdin and stdout.
 // The connection also has CloseWrite. When ssh fails, the error of Read or Write
 // quotes the end of its stderr.
@@ -180,7 +219,7 @@ func (c *conn) explain(err error, wait bool) error {
 	if len(text) > maxStderrText {
 		text = "..." + strings.ToValidUTF8(text[len(text)-maxStderrText:], "")
 	}
-	return fmt.Errorf("%s ssh: %s (%w)", c.label, text, err)
+	return &sshError{c.label + " ssh: " + text, err}
 }
 
 // settle waits until stderr has been read to its end, for a bounded time.

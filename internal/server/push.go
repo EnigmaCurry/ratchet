@@ -861,7 +861,7 @@ func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
 			if s.deps.Logs != nil {
 				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "Device TTS synthesis failed", Details: err.Error()})
 			}
-			writeError(w, ttsErrorStatus(err), err.Error())
+			writeError(w, ttsErrorStatus(err), s.publicSpeechError(r.Context(), "", err))
 		}
 		return
 	}

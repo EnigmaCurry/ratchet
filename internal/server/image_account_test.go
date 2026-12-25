@@ -15,6 +15,8 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/transcribe"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
 )
 
 const imageSettingsPath = "/api/account/image-settings"
@@ -114,12 +116,12 @@ func TestImageSettingsOfOthersAreNotUsed(t *testing.T) {
 }
 
 // fakeSSH puts a stand-in ssh first on PATH, and returns a function that tells how it was
-// started since the last call.
-func fakeSSH(t *testing.T) (started func() string) {
+// started since the last call. It fails, after what it does.
+func fakeSSH(t *testing.T, does ...string) (started func() string) {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "log")
-	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho \"$*\" >> "+log+"\nexit 255\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\necho \"$*\" >> "+log+"\n"+strings.Join(does, "\n")+"\nexit 255\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -342,5 +344,47 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 	}
 	if s := started(); s != "" {
 		t.Errorf("ssh was started: %s", s)
+	}
+}
+
+// TestTunnelErrorsShowUsersNoDetails: what fails behind an ssh:// address of the server's
+// tells an admin why, and nobody else the user or the path of the address.
+func TestTunnelErrorsShowUsersNoDetails(t *testing.T) {
+	const address = "ssh://tunneler@home:9/secretpath/v1"
+	const said = "echo 'tunneler@home: Permission denied' >&2"
+	for name, does := range map[string][]string{
+		"no connection": {said},
+		"answer with the path": {"read method path version", `text="Cannot serve $path"`,
+			`printf 'HTTP/1.1 400 Bad\r\nConnection: close\r\nContent-Length: %s\r\n\r\n%s' "${#text}" "$text"`, "exec cat >/dev/null"},
+		"broken answer": {"read line", `printf 'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{'`, said},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newStaleEnv(t)
+			fakeSSH(t, does...)
+			bot := env.useImages(t, address, "")
+			cfg := env.cfg
+			cfg.ImageBaseURL, cfg.STTBaseURL, cfg.TTSBaseURL = address, address, address
+			env.srv = server.New(server.Deps{Cfg: cfg, Store: env.st, Sandbox: env.sb, Hub: env.hub, Actor: env.fa, Secrets: env.sealer,
+				ImageGen: imagegen.NewClient(address, "", "m", nil), Transcriber: transcribe.NewClient(address, "", "", "", "", nil), TTS: tts.NewClient(address, "", "v", nil),
+				AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: asRyan})
+			for _, role := range []string{model.UserRoleAdmin, model.UserRoleUser} {
+				env.setRole(t, role)
+				recs := append(env.makeImages(t, bot), env.do(t, http.MethodPost, imageSettingsPath+"/models", `{}`))
+				if name != "broken answer" { // speech of one byte is an answer to these
+					recs = append(recs, env.do(t, http.MethodPost, "/api/transcribe", `{"audio_base64":"aGk="}`),
+						env.do(t, http.MethodPost, "/api/tts/speak", `{"text":"hi","voice":"v"}`))
+				}
+				for i, rec := range recs {
+					body := rec.Body.String()
+					details := strings.Contains(body, "tunneler") || strings.Contains(body, "secretpath")
+					if role == model.UserRoleAdmin && name == "broken answer" {
+						details = true // what ssh says can come too late to be in the error
+					}
+					if rec.Code < 400 || details != (role == model.UserRoleAdmin) {
+						t.Errorf("%s, request %d: %d %s", role, i, rec.Code, body)
+					}
+				}
+			}
+		})
 	}
 }

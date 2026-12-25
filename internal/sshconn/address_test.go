@@ -1,6 +1,12 @@
 package sshconn
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"testing"
+)
 
 func TestParseAddress(t *testing.T) {
 	for in, want := range map[string][2]string{
@@ -29,10 +35,43 @@ func TestParseAddress(t *testing.T) {
 func TestTrimURL(t *testing.T) {
 	for in, want := range map[string]string{
 		"": "", " ": "", "/": "", " ssh://h/v1// ": "ssh://h/v1", "ssh://h/": "ssh://h", "ssh://": "ssh://", "ssh:///": "ssh://", " https://// ": "https://",
-		"http://h:/": "http://h:", "ssh:": "ssh:", "ssh:/": "ssh:", "http://h/a:/": "http://h/a:",
+		"http://h:/": "http://h:", "http://h://": "http://h:", "ssh:": "ssh:", "ssh:/": "ssh:", "http://h/a:/": "http://h/a:",
 	} {
 		if got := TrimURL(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestPublicError(t *testing.T) {
+	const address = "ssh://me@home:9/secret/v1/"
+	request := &url.Error{Op: "Get", URL: "http://ssh-x/secret/v1/models", Err: io.EOF}
+	said := &sshError{"x ssh: me@home: Permission denied", io.ErrUnexpectedEOF}
+	for _, c := range []struct {
+		baseURL string
+		err     error
+		want    string // "" is the general message
+	}{
+		{address, request, ""},
+		{" " + address, fmt.Errorf("x: %w", request), ""},
+		{address, said, ""},
+		{address, errors.Join(errors.New("other"), fmt.Errorf("x: %w", said)), ""},
+		{address, errors.New("400: no /secret/v1/models or /secret/x"), "400: no /…/models or /…/x"},
+		{address, errors.New("400: bad prompt"), "400: bad prompt"},
+		{"ssh://home/v1", errors.New("404: no /v1/models"), "404: no /v1/models"},
+		{"ssh://home", errors.New("404: no /v1/models"), "404: no /v1/models"},
+		{"http://home/secret", request, request.Error()},
+		{"", request, request.Error()},
+	} {
+		got := PublicError(c.baseURL, c.err)
+		if want := c.want; want == "" && got.Error() != PublicError(address, request).Error() || want != "" && got.Error() != want {
+			t.Errorf("%q, %v: %v", c.baseURL, c.err, got)
+		}
+	}
+	if PublicError(address, nil) != nil {
+		t.Error("an error out of none")
+	}
+	if text := PublicError(address, said).Error(); text == said.Error() || !errors.Is(said, io.ErrUnexpectedEOF) {
+		t.Errorf("%q", text)
 	}
 }

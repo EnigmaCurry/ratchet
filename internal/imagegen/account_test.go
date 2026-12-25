@@ -209,3 +209,11 @@ func TestErrorsDoNotShowTheKey(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHHost(t *testing.T) {
+	for in, want := range map[string]string{"ssh://me@h:9/p": "ssh://h", " ssh://h/": "ssh://h", "ssh://me@[::1]:9/p": "ssh://[::1]", "ssh://": "", "ssh://h:-L1": "", "http://h": ""} {
+		if got := imagegen.SSHHost(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}

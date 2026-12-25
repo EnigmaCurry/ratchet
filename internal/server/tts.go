@@ -421,7 +421,7 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 			if s.deps.Logs != nil {
 				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
 			}
-			writeError(w, ttsErrorStatus(err), err.Error())
+			writeError(w, ttsErrorStatus(err), s.publicSpeechError(r.Context(), s.deps.UserFromContext(r.Context()), err))
 			return
 		}
 		if s.deps.Logs != nil {
@@ -550,7 +550,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 				if s.deps.Logs != nil {
 					s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
 				}
-				writeError(w, ttsErrorStatus(err), err.Error())
+				writeError(w, ttsErrorStatus(err), s.publicSpeechError(r.Context(), s.deps.UserFromContext(r.Context()), err))
 			}
 			return
 		}
@@ -561,6 +561,11 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	if !lw.wroteHeader {
 		lw.WriteHeader(http.StatusOK)
 	}
+}
+
+// publicSpeechError is the text of err, of the speech servers, for user (see publicError).
+func (s *Server) publicSpeechError(ctx context.Context, user string, err error) string {
+	return s.publicError(ctx, user, err, s.deps.Cfg.TTSBaseURL, s.deps.Cfg.CaramelBaseURL).Error()
 }
 
 // ttsErrorStatus maps a synthesis failure to 503 when the backend is busy or

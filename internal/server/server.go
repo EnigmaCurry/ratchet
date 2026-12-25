@@ -584,6 +584,18 @@ func (s *Server) serverImageURL(admin bool) string {
 	return imagegen.SSHHost(u)
 }
 
+// publicError returns err, of a request to one of baseURLs, which are the server's if they are
+// ssh:// addresses, as user may read it; an empty user is a program or a device.
+func (s *Server) publicError(ctx context.Context, user string, err error, baseURLs ...string) error {
+	if s.resolveUserReadOnly(ctx, user).IsAdmin() {
+		return err
+	}
+	for _, u := range baseURLs {
+		err = sshconn.PublicError(u, err)
+	}
+	return err
+}
+
 // parseImageURL returns the image_base_url of a request, trimmed.
 func parseImageURL(raw string) (string, error) {
 	if raw = strings.TrimSpace(raw); raw == "" {
@@ -826,7 +838,7 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 	baseURL, apiKey, _, _ = s.imageAccount(r.Context(), user, &model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
 	models, rec, err := s.listImageModels(r.Context(), baseURL, apiKey)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), user, err, baseURL).Error())
 		return
 	}
 	if models == nil {
@@ -974,7 +986,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 				Details: err.Error(),
 			})
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, s.deps.Cfg.STTBaseURL).Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -3168,7 +3180,7 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		InputFidelity:  "high",
 	})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, baseURL).Error())
 		return
 	}
 
@@ -3290,7 +3302,7 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 		InputFidelity:  "high",
 	})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, baseURL).Error())
 		return
 	}
 
