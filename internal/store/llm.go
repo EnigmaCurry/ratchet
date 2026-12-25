@@ -250,7 +250,7 @@ func (s *SQLiteStore) EditLLMEndpoint(ctx context.Context, ownerUserID, id strin
 		return before, before, tx.Commit()
 	}
 	columns.set("updated_at", toNanos(nowUTC()))
-	if err := columns.update(ctx, tx, "llm_endpoints", id); err != nil {
+	if err := columns.update(ctx, tx, "llm_endpoints", "id", id); err != nil {
 		return before, after, err
 	}
 	if err := read(&after); err != nil {

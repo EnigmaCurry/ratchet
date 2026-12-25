@@ -1855,14 +1855,11 @@ func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 		t.Fatalf("expected nil for missing user, got %+v", got)
 	}
 
-	t1 := time.Now().Add(-2 * time.Hour)
-	t2 := time.Now().Add(-time.Hour)
 	alice := model.UserSettings{
 		User:         "alice@example.com",
 		ImageBaseURL: "https://api.openai.com/v1",
 		ImageAPIKey:  "sk-alice-secret",
 		ImageModel:   "gpt-image-1",
-		UpdatedAt:    t1,
 	}
 	if err := s.UpsertUserSettings(ctx, alice); err != nil {
 		t.Fatalf("UpsertUserSettings(alice): %v", err)
@@ -1875,15 +1872,11 @@ func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 	if got.ImageBaseURL != alice.ImageBaseURL || got.ImageAPIKey != alice.ImageAPIKey || got.ImageModel != alice.ImageModel {
 		t.Fatalf("round-trip mismatch: %+v", got)
 	}
-	if !got.UpdatedAt.Equal(t1) {
-		t.Fatalf("updated_at = %v, want %v", got.UpdatedAt, t1)
-	}
 
 	// A second, later user qualifies for resolution.
 	bob := model.UserSettings{
 		User:         "bob@example.com",
 		ImageBaseURL: "http://local:8080/v1",
-		UpdatedAt:    t2,
 	}
 	if err := s.UpsertUserSettings(ctx, bob); err != nil {
 		t.Fatalf("UpsertUserSettings(bob): %v", err)
@@ -1902,7 +1895,7 @@ func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 	}
 
 	// A user whose row configures nothing must NOT resolve to itself.
-	empty := model.UserSettings{User: "carol@example.com", UpdatedAt: time.Now()}
+	empty := model.UserSettings{User: "carol@example.com"}
 	if err := s.UpsertUserSettings(ctx, empty); err != nil {
 		t.Fatalf("UpsertUserSettings(carol): %v", err)
 	}

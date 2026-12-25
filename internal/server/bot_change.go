@@ -60,6 +60,19 @@ func named[T comparable](change **T, found, want T) {
 // request found it. Together they would be a pair that nobody asked for.
 var errChangedMeanwhile = errors.New("the settings were changed meanwhile; load them again and retry")
 
+// checkTogether is for settings that belong together, such as an address and its key. A
+// request found them as found, and they are cur now; change makes the request's changes, and
+// says whether the result holds a secret at all. The error is errChangedMeanwhile if the
+// result is neither what is stored already nor what the request asked for when it came.
+func checkTogether[T comparable](found, cur T, change func(*T) (secret bool)) error {
+	asked, after := found, cur
+	change(&asked)
+	if change(&after) && after != cur && after != asked {
+		return errChangedMeanwhile
+	}
+	return nil
+}
+
 // botModels are the settings of a bot that evaluateCrossEndpointPolicy judges together.
 type botModels struct {
 	llm, task string

@@ -774,8 +774,8 @@ func (f *fakeStore) ListLoginCredentialsForUser(ctx context.Context, user string
 func (f *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
-	return nil
+func (f *fakeStore) EditUserSettings(context.Context, string, func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
+	return before, after, nil
 }
 func (f *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
 	return nil, nil

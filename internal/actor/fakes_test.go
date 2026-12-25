@@ -1336,6 +1336,11 @@ func (s *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.Us
 	return &us, nil
 }
 
+func (s *fakeStore) EditUserSettings(context.Context, string, func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
+	return before, after, nil
+}
+
+// UpsertUserSettings is for tests.
 func (s *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

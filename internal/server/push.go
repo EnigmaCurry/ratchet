@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -466,38 +467,53 @@ func (s *Server) handleUpdateNotifications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	existing := model.DefaultPushPreferences()
-	var us *model.UserSettings
-	if us, err = s.deps.Store.GetUserSettings(r.Context(), user); err != nil {
+	found := model.DefaultPushPreferences()
+	us, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	if us != nil {
-		existing = model.NormalizePushPreferences(us.PushPrefsJSON)
+		found = model.NormalizePushPreferences(us.PushPrefsJSON)
 	}
-	merged, err := mergePushPreferences(existing, body)
+	want, err := mergePushPreferences(found, body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	settings := model.UserSettings{User: user, PushPrefsJSON: string(raw)}
-	if us != nil {
-		settings.ImageBaseURL = us.ImageBaseURL
-		settings.ImageAPIKey = us.ImageAPIKey
-		settings.ImageModel = us.ImageModel
-		settings.TTSPronunciationsJSON = us.TTSPronunciationsJSON
-	}
-	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+	var saved model.PushPreferences
+	if _, _, err := s.deps.Store.EditUserSettings(r.Context(), user, func(cur model.UserSettings) (c model.UserSettingsChange, _ error) {
+		saved = changePushPreferences(model.NormalizePushPreferences(cur.PushPrefsJSON), found, want)
+		raw, err := json.Marshal(saved)
+		prefs := string(raw)
+		c.PushPrefsJSON = &prefs
+		return c, err
+	}); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, merged)
+	writeJSON(w, http.StatusOK, saved)
+}
+
+// changePushPreferences returns cur with what makes want of found. What is as it was found
+// stays as it is now: the page sends it along.
+func changePushPreferences(cur, found, want model.PushPreferences) model.PushPreferences {
+	if want.Enabled != found.Enabled {
+		cur.Enabled = want.Enabled
+	}
+	if want.RepliesMode != found.RepliesMode {
+		cur.RepliesMode = want.RepliesMode
+	}
+	if want.AlwaysPushAlerts != found.AlwaysPushAlerts {
+		cur.AlwaysPushAlerts = want.AlwaysPushAlerts
+	}
+	if want.RedactEncryptedPods != found.RedactEncryptedPods {
+		cur.RedactEncryptedPods = want.RedactEncryptedPods
+	}
+	if !slices.Equal(want.MutedBotIDs, found.MutedBotIDs) {
+		cur.MutedBotIDs = want.MutedBotIDs
+	}
+	return cur
 }
 
 // mergePushPreferences overlays a partial JSON patch onto existing preferences,

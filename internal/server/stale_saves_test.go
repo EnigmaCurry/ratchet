@@ -77,7 +77,7 @@ func (e staleEnv) race(t *testing.T, path, body string, meanwhile func()) (code 
 // overlay is what is stored if state, with the settings of names, gets those of body that
 // are not as in found, and every secret of body. ok is false if a value whose name is in secret ends up with an
 // address (the setting named address) that it was not given for: each secret holds the
-// host of its address.
+// host of its address. address can be empty.
 func overlay(t *testing.T, found, state map[string]any, body, address string, secret ...string) (after map[string]any, ok bool) {
 	t.Helper()
 	var sent map[string]any
@@ -93,6 +93,9 @@ func overlay(t *testing.T, found, state map[string]any, body, address string, se
 		if clear, _ := sent["clear_"+name].(bool); clear {
 			after[name] = ""
 		}
+	}
+	if address == "" {
+		return after, true
 	}
 	u, err := url.Parse(after[address].(string))
 	if err != nil {
@@ -211,4 +214,155 @@ func mapsEqual(a, b map[string]any) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
+}
+
+func (s *beforeSaves) EditUserSettings(ctx context.Context, user string, edit func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
+	s.run()
+	return s.SQLiteStore.EditUserSettings(ctx, user, edit)
+}
+
+// asked says whether the values of together in after, if the one named secret is not
+// empty, are stored already (between) or are what body made of what it found.
+func asked(t *testing.T, found, between, after map[string]any, body, secret string, together ...string) bool {
+	t.Helper()
+	want, _ := overlay(t, found, found, body, "", secret)
+	same := func(a, b map[string]any) bool {
+		return !slices.ContainsFunc(together, func(name string) bool { return a[name] != b[name] })
+	}
+	return after[secret] == "" || same(after, between) || same(after, want)
+}
+
+// TestImageSettingsSavedTogether: as TestEndpointSavesTogether, for the image settings: a
+// key and a URL that come from two requests are not combined.
+func TestImageSettingsSavedTogether(t *testing.T) {
+	env := newStaleEnv(t)
+	const path = "/api/account/image-settings"
+	state := func() map[string]any {
+		us, err := env.st.GetUserSettings(t.Context(), "ryan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if us == nil {
+			us = &model.UserSettings{}
+		}
+		return map[string]any{"image_base_url": us.ImageBaseURL, "image_api_key": us.ImageAPIKey, "image_model": us.ImageModel, "tts": us.TTSPronunciationsJSON, "push": us.PushPrefsJSON}
+	}
+	requests := []string{
+		`{"image_base_url":"http://10.0.0.1/v1","image_model":"n"}`, // what the page sends for a new model
+		`{"image_base_url":"http://10.0.0.1/v1","image_model":"m","image_api_key":""}`,
+		`{"image_base_url":"http://10.0.0.1/v1","image_model":"m","image_api_key":"secret-1-new"}`,
+		`{"image_base_url":"http://10.0.0.2/v1","image_model":"m"}`,
+		`{"image_base_url":"http://10.0.0.2/v1","image_model":"m","image_api_key":"secret-2"}`,
+		`{"image_base_url":"http://10.0.0.3/v1","image_model":"o","image_api_key":"secret-3"}`,
+		`{"image_base_url":"http://10.0.0.3/v1","image_model":"o","image_api_key":""}`,
+	}
+	for _, start := range []string{"", "secret-1"} {
+		refused := 0
+		for _, other := range requests {
+			for _, body := range requests {
+				if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: "http://10.0.0.1/v1", ImageAPIKey: start, ImageModel: "m", TTSPronunciationsJSON: "[]", PushPrefsJSON: "{}"}); err != nil {
+					t.Fatal(err)
+				}
+				found := state()
+				var between map[string]any
+				code := env.race(t, path, body, func() {
+					env.do(t, http.MethodPut, path, other)
+					between = state()
+				})
+				want, _ := overlay(t, found, between, body, "", "image_api_key")
+				ok := asked(t, found, between, want, body, "image_api_key", "image_api_key", "image_base_url")
+				if !ok {
+					want = between
+					refused++
+				}
+				if got := state(); (code == 200) != ok || !ok && code != 409 || !mapsEqual(got, want) {
+					t.Errorf("%q: %s while %s is saved: %d, stored %v, want %v", start, body, other, code, got, want)
+				}
+			}
+		}
+		if refused == 0 {
+			t.Errorf("%q: nothing was refused", start)
+		}
+	}
+}
+
+// TestAccountSettingsKeepEachOther: the image settings, the notifications and the
+// pronunciations of an account are in one row, and a save of one leaves the others, also
+// of a user who had none of them.
+func TestAccountSettingsKeepEachOther(t *testing.T) {
+	const image, push, tts = "/api/account/image-settings", "/api/account/notifications", "/api/account/tts-pronunciations"
+	bodies := map[string]string{
+		image: `{"image_base_url":"http://10.0.0.2/v1","image_model":"n","image_api_key":"secret-2"}`,
+		push:  `{"enabled":true,"replies_mode":"off","always_push_alerts":true,"redact_encrypted_pods":true,"muted_bot_ids":["b1"]}`,
+		tts:   `{"rules":[{"term":"a","spoken":"b"}]}`,
+	}
+	clearing := map[string]string{image: `{"clear_api_key":true,"image_model":"m"}`, push: `{"replies_mode":"async_only","muted_bot_ids":[]}`, tts: `{"reset_defaults":true}`}
+	column := func(us *model.UserSettings, path string) string {
+		switch path {
+		case image:
+			return us.ImageBaseURL + " " + us.ImageAPIKey + " " + us.ImageModel
+		case push:
+			return us.PushPrefsJSON
+		}
+		return us.TTSPronunciationsJSON
+	}
+	for path := range bodies {
+		for other := range bodies {
+			for _, was := range []bool{false, true} {
+				if path == other {
+					continue
+				}
+				env := newStaleEnv(t)
+				save := func(path, body string) {
+					if rec := env.do(t, http.MethodPut, path, body); rec.Code != 200 {
+						t.Fatalf("%s %s: %d: %s", path, body, rec.Code, rec.Body)
+					}
+				}
+				mine, others := bodies[path], bodies[other]
+				if was {
+					for path, body := range bodies {
+						save(path, body)
+					}
+					mine, others = clearing[path], clearing[other]
+				}
+				var between *model.UserSettings
+				if code := env.race(t, path, mine, func() {
+					save(other, others)
+					between, _ = env.st.GetUserSettings(t.Context(), "ryan")
+				}); code != 200 {
+					t.Fatalf("%s: %d", path, code)
+				}
+				got, err := env.st.GetUserSettings(t.Context(), "ryan")
+				if err != nil || got == nil || between == nil {
+					t.Fatal(got, between, err)
+				}
+				if a, b := column(got, other), column(between, other); a != b {
+					t.Errorf("%s undid %s: %s, want %s", path, other, a, b)
+				}
+				if column(got, path) == column(between, path) {
+					t.Errorf("%s was not saved: %s", path, column(got, path))
+				}
+			}
+		}
+	}
+}
+
+// TestNotificationSavesKeepEachOther: a page sends all notification settings; those that
+// it leaves as they were do not undo another save.
+func TestNotificationSavesKeepEachOther(t *testing.T) {
+	env := newStaleEnv(t)
+	const path = "/api/account/notifications"
+	if code := env.race(t, path, `{"enabled":true,"replies_mode":"unfocused","always_push_alerts":false,"redact_encrypted_pods":true,"muted_bot_ids":["b1"]}`, func() {
+		env.do(t, http.MethodPut, path, `{"enabled":false,"redact_encrypted_pods":false,"replies_mode":"off"}`)
+	}); code != 200 {
+		t.Fatal(code)
+	}
+	us, err := env.st.GetUserSettings(t.Context(), "ryan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"enabled":false,"replies_mode":"off","always_push_alerts":false,"redact_encrypted_pods":false,"muted_bot_ids":["b1"]}`
+	if us.PushPrefsJSON != want {
+		t.Errorf("stored %s, want %s", us.PushPrefsJSON, want)
+	}
 }

@@ -659,21 +659,23 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		s.writeStoreError(w, err)
 		return
 	}
+	var found model.UserSettings
+	if existing != nil {
+		found = *existing
+	}
 	settings := model.UserSettings{
-		User:         user,
 		ImageBaseURL: strings.TrimRight(req.ImageBaseURL, "/"),
+		ImageAPIKey:  found.ImageAPIKey,
 		ImageModel:   req.ImageModel,
 	}
-	if existing != nil {
-		settings.ImageAPIKey = existing.ImageAPIKey
-		settings.TTSPronunciationsJSON = existing.TTSPronunciationsJSON
-		settings.PushPrefsJSON = existing.PushPrefsJSON
-	}
+	var change model.UserSettingsChange
 	switch {
 	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):
 		settings.ImageAPIKey = ""
+		change.ImageAPIKey = &settings.ImageAPIKey
 	case req.ImageAPIKey != nil:
 		settings.ImageAPIKey = normalizeImageAPIKey(*req.ImageAPIKey)
+		change.ImageAPIKey = &settings.ImageAPIKey
 	}
 	if settings.ImageModel == "" {
 		effectiveBase := settings.ImageBaseURL
@@ -690,11 +692,26 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 			}
 		}
 	}
-	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+	// What is as it was found is not named, as in botChange: the page sends it along.
+	named(&change.ImageBaseURL, found.ImageBaseURL, settings.ImageBaseURL)
+	named(&change.ImageModel, found.ImageModel, settings.ImageModel)
+	_, saved, err := s.deps.Store.EditUserSettings(r.Context(), user, func(cur model.UserSettings) (model.UserSettingsChange, error) {
+		type pair struct{ url, key string }
+		return change, checkTogether(pair{found.ImageBaseURL, found.ImageAPIKey}, pair{cur.ImageBaseURL, cur.ImageAPIKey}, func(p *pair) bool {
+			setIfGiven(&p.url, change.ImageBaseURL)
+			setIfGiven(&p.key, change.ImageAPIKey)
+			return p.key != ""
+		})
+	})
+	if errors.Is(err, errChangedMeanwhile) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &settings))
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &saved))
 }
 
 func (s *Server) listImageModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error) {

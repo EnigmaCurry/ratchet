@@ -1862,7 +1862,9 @@ type Store interface {
 
 	// User Settings (account-level optional image generation & default LLM)
 	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
-	UpsertUserSettings(ctx context.Context, settings UserSettings) error
+	// EditUserSettings writes the settings that edit names, and no others, as EditPod does.
+	// A user who has none stored yet has empty ones, and a row with the first that is named.
+	EditUserSettings(ctx context.Context, user string, edit func(current UserSettings) (UserSettingsChange, error)) (before, after UserSettings, err error)
 	SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error
 	SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error
 	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)

@@ -29,8 +29,8 @@ func setBoolIf(c *columnSet, column string, value *bool) {
 	}
 }
 
-// update writes the columns to the row with this id.
-func (c *columnSet) update(ctx context.Context, tx *sql.Tx, table, id string) error {
-	_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET `+strings.Join(c.names, " = ?, ")+` = ? WHERE id = ?`, append(c.args, id)...)
+// update writes the columns to the row whose key column is id.
+func (c *columnSet) update(ctx context.Context, tx *sql.Tx, table, key, id string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET `+strings.Join(c.names, " = ?, ")+` = ? WHERE `+key+` = ?`, append(c.args, id)...)
 	return err
 }
