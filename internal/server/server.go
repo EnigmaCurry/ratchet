@@ -1131,10 +1131,10 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 }
 
 // podTopSoon is podVMStatusSoon with the processes. err is one other than that there was no
-// answer in time.
+// answer in time, also of a client that left: it is logged.
 func (s *Server) podTopSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool, err error) {
-	st, answered, err = actor.PodTopSoon(ctx, s.deps.Sandbox, pod)
-	if answered && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+	st, answered, err = actor.PodTopSoon(context.WithoutCancel(ctx), s.deps.Sandbox, pod)
+	if answered && !errors.Is(err, context.DeadlineExceeded) {
 		return st, true, err
 	}
 	st = s.podVMStatusFrom(pod, model.PodVMStatus{}, context.DeadlineExceeded)
