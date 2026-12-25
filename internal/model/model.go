@@ -1533,7 +1533,9 @@ type SandboxManager interface {
 	ApplyPodLimits(ctx context.Context, pod Pod) error
 	// ChangePodLimits applies a Pod's new CPU and memory limits, if it runs, and stores
 	// them with save. On an error nothing is stored: an ErrUserQuotaExceeded if they would
-	// take the owner of a running Pod over their quota, or that the engine failed.
+	// take the owner of a running Pod over their quota, or that the engine failed. Only if
+	// save stored other limits than pod's can an error come after it: that these were not
+	// applied.
 	ChangePodLimits(ctx context.Context, pod Pod, save func(ctx context.Context) (Pod, error)) (Pod, error)
 	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
 	// PodFirewallTakenBack says that the policy failed could not be applied, and that the one

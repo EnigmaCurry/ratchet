@@ -20,6 +20,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 )
 
@@ -1313,6 +1314,110 @@ func TestStoredFirewallIsNotWaitedFor(t *testing.T) {
 	b.firewallIs("limits not applied", "offline")
 	if n := b.srv.OpenFirewallWrites(); n != 0 {
 		t.Errorf("%d open", n)
+	}
+	if calls := b.sb.firewallCalls; len(calls) != 1 || calls[0].EgressPolicy.Mode != "offline" {
+		t.Errorf("applied %+v", calls)
+	}
+}
+
+// otherLimits is a sandbox that applies the limits asked for, and then, as the real one does,
+// those that were stored if they are others. The engine takes these as engine says.
+type otherLimits struct {
+	*firewallHook
+	engine func() error
+}
+
+func (f *otherLimits) ChangePodLimits(ctx context.Context, pod model.Pod, save func(context.Context) (model.Pod, error)) (model.Pod, error) {
+	updated, err := save(ctx)
+	if err != nil || updated.CPULimit == pod.CPULimit && updated.MemoryLimitMB == pod.MemoryLimitMB {
+		return updated, err
+	}
+	return updated, f.engine()
+}
+
+// otherWriter is a store in which a change of the CPU limit finds another memory limit, as if
+// that was stored just before.
+type otherWriter struct{ *lostStore }
+
+func (s *otherWriter) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	memory := int64(900)
+	return s.lostStore.EditPod(ctx, id, func(cur model.Pod) (model.PodChange, error) {
+		change, err := edit(cur)
+		if change.CPULimit != nil && change.MemoryLimitMB == nil {
+			change.MemoryLimitMB = &memory
+		}
+		return change, err
+	})
+}
+
+// TestPolicyAfterFailedLimits: a new approval policy that is stored with limits that the engine
+// does not take is settled too: the owner is asked about the start-up files.
+func TestPolicyAfterFailedLimits(t *testing.T) {
+	b := newBootAPI(t)
+	b.sb.set("c1", nil, shFile("echo hi"))
+	sb := &otherLimits{&firewallHook{bootFakeSandbox: b.sb}, func() error { return errors.New("no limits") }}
+	b.serveWith(&otherWriter{&lostStore{failingClearStore: b.fst}}, sb)
+	b.do("owner", "PUT", "/api/pods/p1", `{"cpu_limit":1.5,"bash_approval_policy":{"mode":"all"}}`, 500)
+	if n := len(b.list("p1").Approvals); n != 1 {
+		t.Errorf("asked about %d files", n)
+	}
+}
+
+// TestFirewallAfterFailedLimits: another limit is stored while a request changes limits and
+// firewall, and the engine does not take the two together. The rest of the request is applied
+// all the same: the container has the stored policy, and the answer names all that failed.
+func TestFirewallAfterFailedLimits(t *testing.T) {
+	const (
+		both   = "all but the firewall policy was saved, but the limits were not applied: %s; the firewall policy was not applied either: no rules"
+		body   = `{"display_name":"Two","cpu_limit":1.5,"egress_policy":{"mode":"offline"}}`
+		resent = `{"display_name":"Two","cpu_limit":1.5,"egress_policy":{"mode":"strict"}}`
+	)
+	noLimits := errors.New("no limits")
+	quota := &model.UserQuotaError{OwnerUserID: "u-owner", Reason: "too much beside " + model.OtherPodMark, Advice: "stop it", OtherPod: "mine"}
+	for _, tc := range []struct {
+		name, body         string
+		limitsErr, fireErr error
+		lost               bool // the Pod, while the engine is asked
+		code               int
+		says, mode         string
+	}{
+		{"limits", body, noLimits, nil, false, 500, "no limits", "offline"},
+		{"both", body, noLimits, errors.New("no rules"), false, 500, fmt.Sprintf(both, "no limits"), "strict"},
+		{"both, resent", resent, noLimits, errors.New("no rules"), false, 500, fmt.Sprintf(both, "no limits"), "strict"},
+		{"quota", body, quota, nil, false, 429, `too much beside Pod "mine": stop it`, "offline"},
+		{"quota, both", body, quota, errors.New("no rules"), false, 429, fmt.Sprintf(both, `too much beside Pod "mine": stop it`), "strict"},
+		{"other instance", body, fmt.Errorf("p1: %w", sandbox.ErrForeignInstance), nil, false, 409, "p1: " + sandbox.ErrForeignInstance.Error(), "offline"},
+		{"lost", body, noLimits, nil, true, 404, "not found", "offline"},
+		{"lost, both", body, noLimits, errors.New("no rules"), true, 404, "not found", "strict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			st := &lostStore{failingClearStore: b.fst}
+			sb := &otherLimits{firewallHook: &firewallHook{bootFakeSandbox: b.sb, rules: "strict"}}
+			sb.managed(b, func(string) error { return tc.fireErr })
+			sb.engine = func() error {
+				if tc.lost {
+					st.lost = "u-owner"
+				}
+				return tc.limitsErr
+			}
+			b.serveWith(&otherWriter{lostStore: st}, sb)
+			var answer struct{ Error string }
+			if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
+				t.Errorf("answered %q, %v\nwant %q", answer.Error, err, tc.says)
+			}
+			b.firewallIs("stored", tc.mode)
+			if sb.rules != tc.mode {
+				t.Errorf("the container has %q, want %q", sb.rules, tc.mode)
+			}
+			if pod := b.stored("p1"); pod.DisplayName != "Two" || pod.CPULimit != 1.5 || pod.MemoryLimitMB != 900 {
+				t.Errorf("stored %q, %v CPUs, %d MiB", pod.DisplayName, pod.CPULimit, pod.MemoryLimitMB)
+			}
+			if n := b.srv.OpenFirewallWrites(); n != 0 {
+				t.Errorf("%d open", n)
+			}
+		})
 	}
 }
 

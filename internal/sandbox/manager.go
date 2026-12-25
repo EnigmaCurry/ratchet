@@ -5216,7 +5216,9 @@ func limitsTime(ctx context.Context) (context.Context, context.CancelFunc) {
 // them with save, which returns the Pod as stored. pod is the Pod as it is, with the new
 // limits. On an error nothing is stored, and the container goes on with what it had: if the
 // limits would take the Pod's owner over their quota (a model.ErrUserQuotaExceeded), or the
-// engine does not apply them. If save fails, the container gets its old limits back. Those
+// engine does not apply them. If save fails, the container gets its old limits back. If it
+// stores other limits than pod's, these are applied too, and an error of that comes with the
+// stored Pod. Those
 // of a stopped Pod are stored as they are and checked when it starts. No start of the Pod
 // comes between the check and the end of the change.
 func (m *SandboxManager) ChangePodLimits(ctx context.Context, pod model.Pod, save func(ctx context.Context) (model.Pod, error)) (model.Pod, error) {

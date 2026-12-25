@@ -1899,6 +1899,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		return updated, err
 	}
 	limitsFailed := false // at the engine, not in the store
+	var limitsErr error   // of the engine, for limits that are stored
 	next := existing
 	setIfGiven(&next.CPULimit, change.CPULimit)
 	setIfGiven(&next.MemoryLimitMB, change.MemoryLimitMB)
@@ -1913,6 +1914,12 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				notStored = err
 				return pod, err
 			})
+			if err != nil && saved {
+				// The stored limits are not those asked for, as something else changed one
+				// meanwhile, and the engine did not take them. The rest is still to be applied.
+				limitsErr = err
+				return pod, nil // as stored
+			}
 			limitsFailed = err != nil && notStored == nil
 			return pod, err
 		}
@@ -1933,22 +1940,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, lost.status, lost.text)
 		return
 	}
-	if errors.Is(err, model.ErrUserQuotaExceeded) {
-		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
-		return
-	}
-	if errors.Is(err, model.ErrLimitsNotApplied) { // the store is fine
-		if s.deps.Logs != nil {
-			s.deps.Logs.Record(model.LogEntry{Level: "warn", Source: "sandbox", PodID: existing.ID, PodSlug: existing.Slug,
-				Message: "New limits of a Pod were not applied", Details: err.Error()})
-		} else {
-			log.Printf("ratchet [WARN] sandbox: pod %s: %v", existing.Slug, err)
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if limitsFailed {
-		s.writeOperationError(w, r, "sandbox", err)
+	if limitsFailed || errors.Is(err, model.ErrUserQuotaExceeded) || errors.Is(err, model.ErrLimitsNotApplied) {
+		s.writeLimitsError(w, r, u.ID, existing, err)
 		return
 	}
 	if err != nil {
@@ -1979,7 +1972,12 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !updated.Locked && applies {
-			if _, ferr := s.applyFirewallWrite(r.Context(), updated, firewall); ferr != nil {
+			_, ferr := s.applyFirewallWrite(r.Context(), updated, firewall)
+			if limitsErr != nil {
+				s.writeStoredLimitsError(w, r, u.ID, updated, limitsErr, ferr)
+				return
+			}
+			if ferr != nil {
 				failure := "failed to apply pod firewall"
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
 					failure = "the other settings were saved, but the firewall policy was not applied"
@@ -1988,6 +1986,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if limitsErr != nil {
+		s.writeStoredLimitsError(w, r, u.ID, updated, limitsErr, nil)
+		return
 	}
 	vm, answered := s.podVMStatusSoon(r.Context(), updated)
 	if s.deps.Hub != nil && answered {
@@ -2000,6 +2002,44 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	s.publishPod(r.Context(), updated)
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// writeLimitsError answers a change of a Pod's limits that failed at the engine or the quota.
+func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err error) {
+	if errors.Is(err, model.ErrUserQuotaExceeded) {
+		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, userID))
+		return
+	}
+	if errors.Is(err, model.ErrLimitsNotApplied) { // the store is fine
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{Level: "warn", Source: "sandbox", PodID: pod.ID, PodSlug: pod.Slug,
+				Message: "New limits of a Pod were not applied", Details: err.Error()})
+		} else {
+			log.Printf("ratchet [WARN] sandbox: pod %s: %v", pod.Slug, err)
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.writeOperationError(w, r, "sandbox", err)
+}
+
+// writeStoredLimitsError is writeLimitsError for limits that are stored. firewallErr is the
+// error of the firewall policy of the same request, if that was not applied either.
+func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err, firewallErr error) {
+	// The engine can have taken long, and its words are for the Pod's owner only.
+	if oerr := s.stillOwner(context.WithoutCancel(r.Context()), userID, pod.ID); oerr != nil {
+		var lost *accessLostError
+		if errors.As(oerr, &lost) {
+			writeError(w, lost.status, lost.text)
+		} else {
+			s.writeStoreError(w, oerr)
+		}
+		return
+	}
+	if firewallErr != nil {
+		err = fmt.Errorf("all but the firewall policy was saved, but the limits were not applied: %w; the firewall policy was not applied either: %v", err, firewallErr)
+	}
+	s.writeLimitsError(w, r, userID, pod, err)
 }
 
 func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {

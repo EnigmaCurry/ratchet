@@ -189,3 +189,34 @@ func TestLimitsAreStoredOnlyIfApplied(t *testing.T) {
 		b.has("as stored", stored, 0.5, 256)
 	})
 }
+
+// TestOtherLimitsStored: if others were stored than those asked for, as something else changed
+// one meanwhile, these are applied. If the engine fails then, the caller learns what is stored.
+func TestOtherLimitsStored(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		b := newLimitsBench(t)
+		b.start(b.a)
+		b.m.BeginTurn(b.a.ID)
+		other := withLimits(b.a, 1.5, 900)
+		got, err := b.m.ChangePodLimits(context.Background(), withLimits(b.a, 1.5, 512), func(context.Context) (model.Pod, error) {
+			b.f.mu.Lock()
+			defer b.f.mu.Unlock()
+			b.f.requestHook = func(_, path string) int {
+				if fails && strings.HasSuffix(path, "/update") {
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+			return other, nil
+		})
+		if (err != nil) != fails || errors.Is(err, model.ErrLimitsNotApplied) { // which says that nothing is stored
+			t.Errorf("fails %v: %v", fails, err)
+		}
+		if got.ID != other.ID || got.CPULimit != 1.5 || got.MemoryLimitMB != 900 {
+			t.Errorf("fails %v: returned %v CPUs, %d MiB", fails, got.CPULimit, got.MemoryLimitMB)
+		}
+		if !fails {
+			b.has("applied", other, 1.5, 900)
+		}
+	}
+}
