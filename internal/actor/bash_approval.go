@@ -314,6 +314,35 @@ func (e *Engine) podForGate(tc *toolCtx) (model.Pod, error) {
 	return pod, nil
 }
 
+// refuseProtectedOutput is for the tools that save an image under a name the bot gives. An
+// image is of no use as a control file, so where write_file would ask they refuse.
+func (e *Engine) refuseProtectedOutput(tc *toolCtx, file string) error {
+	pod, err := e.podForGate(tc)
+	if err != nil {
+		return err
+	}
+	if pod.BashApprovalPolicy == nil || pod.BashApprovalPolicy.EffectiveMode() == model.BashApprovalModeOff {
+		return nil
+	}
+	policy := *pod.BashApprovalPolicy
+	policy.Rules = nil // a rule for write_file is not for images
+	dec, err := e.bashGate().Evaluate(tc.ctx, bashgate.EvalRequest{
+		Tool: model.BashApprovalToolWriteFile, Path: file, Cwd: resolveToolCwd("", tc.bot.DefaultCwd), HumanStarted: tc.wakeSource.HumanStarted,
+		Policy: policy, PodEnv: tc.pod.Env, BotEnv: tc.bot.Env,
+	})
+	if err != nil {
+		return fmt.Errorf("approval gate evaluation failed: %w", err)
+	}
+	if dec.Action == bashgate.ActionAllow {
+		return nil
+	}
+	why := dec.OpaqueReason
+	if why == "" {
+		why = strings.TrimSuffix(dec.Reason, ".")
+	}
+	return fmt.Errorf("an image is not saved there: %s. Save it under another name, or give no path", why)
+}
+
 // checkBashApprovalGate evaluates a bash or monitor command, or a file write, against the Pod's
 // current approval policy. If the command must ask, it persists a durable
 // bash_approvals row, sets tc.approvalOut, and returns the serialized

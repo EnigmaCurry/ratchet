@@ -717,6 +717,11 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	if cleanOut == "/workspace/.ratchet" || strings.HasPrefix(cleanOut, "/workspace/.ratchet/") {
 		return "", fmt.Errorf("output_path must stay inside /workspace")
 	}
+	if strArg(args, "output_path") != "" {
+		if err := e.refuseProtectedOutput(tc, cleanOut); err != nil {
+			return "", err
+		}
+	}
 
 	// Optional reference image (image-to-image edit / UV template repaint).
 	var refImage []byte
@@ -1435,6 +1440,11 @@ func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, erro
 	captureScreenshot, screenshotPath, err := parseShowPreviewScreenshotArg(args["screenshot"], tc.bot.DefaultCwd)
 	if err != nil {
 		return "", err
+	}
+	if screenshotPath != "" {
+		if err := e.refuseProtectedOutput(tc, screenshotPath); err != nil {
+			return "", err
+		}
 	}
 
 	fullPage, err := optionalStrictBoolArg(args, "full_page", false)

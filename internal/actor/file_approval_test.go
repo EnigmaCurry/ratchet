@@ -280,6 +280,53 @@ func TestFileApprovalModes(t *testing.T) {
 	}
 }
 
+// TestImageToolsRefuseControlFiles: a tool that saves an image takes no name for which
+// write_file would ask, whatever the rules are, and an ordinary one as before.
+func TestImageToolsRefuseControlFiles(t *testing.T) {
+	const refused = "an image is not saved there"
+	try := func(mode string, env map[string]string, path string) map[string]error {
+		g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: mode, Rules: []model.BashApprovalRule{{Action: "allow", Pattern: "write_file /workspace/.git/hooks/x.png"}}}}, env)
+		errs := map[string]error{}
+		for tool, args := range map[string]map[string]any{
+			"generate_image":    {"prompt": "a cat", "output_path": path},
+			"shader_screenshot": {"path": "a.frag", "output_path": path},
+			"shader_filmstrip":  {"path": "a.frag", "output_path": path},
+			"show_preview":      {"port": float64(3000), "screenshot": path},
+		} {
+			g.engine.deps.Cfg.ImageBaseURL = "http://img.invalid/v1"
+			g.engine.deps.ImageGen = &fakeImageGen{result: model.ImageGenResult{Data: []byte("PNG"), MIME: "image/png"}}
+			tc := &toolCtx{ctx: context.Background(), pod: g.pod, bot: g.bot}
+			_, err := g.engine.dispatchTool(tc, tool, args)
+			errs[tool] = err
+			if _, ok := g.file(path); ok && err != nil && strings.Contains(err.Error(), refused) {
+				t.Errorf("%s: %s was written", tool, path)
+			}
+		}
+		return errs
+	}
+	flagged := map[string]string{"GIT_SSH_COMMAND": "ssh -F $X"}
+	for _, c := range []struct {
+		mode string
+		env  map[string]string
+		path string
+		want bool
+	}{
+		{"rules", nil, "/workspace/.git/hooks/x.png", true}, {"all", nil, "/workspace/.git/hooks/x.png", true}, {"rules", nil, "/workspace/home/.ssh/x.png", true}, {"rules", nil, "/workspace/etc/x.png", true},
+		{"off", nil, "/workspace/.git/hooks/x.png", false}, {"rules", nil, "/workspace/images/x.png", false}, {"all", nil, "/workspace/images/x.png", false}, {"rules", flagged, "/workspace/images/x.png", true}, {"all", flagged, "/workspace/images/x.png", true}, {"off", flagged, "/workspace/images/x.png", false},
+	} {
+		for tool, err := range try(c.mode, c.env, c.path) {
+			if got := err != nil && strings.Contains(err.Error(), refused); got != c.want {
+				t.Errorf("%s to %s in mode %s: %v", tool, c.path, c.mode, err)
+			}
+		}
+	}
+	for _, path := range []string{"/workspace/.git/config", "/workspace/.git/hooks/pre-commit", sshConfig, "/workspace/home/.bashrc"} {
+		if err := try("all", nil, path)["generate_image"]; err == nil || !strings.Contains(err.Error(), refused) {
+			t.Errorf("generate_image to %s: %v", path, err)
+		}
+	}
+}
+
 // TestFileApprovalFlaggedValue: while the bot's GIT_SSH_COMMAND names a file that cannot
 // be told every write asks, and there is no rule for it.
 func TestFileApprovalFlaggedValue(t *testing.T) {
