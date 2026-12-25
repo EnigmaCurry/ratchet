@@ -126,15 +126,11 @@ func TestPushDeviceCRUDAndResult(t *testing.T) {
 	}
 
 	// Rotate endpoint + label; status resets to active, last_error cleared.
-	updated, err := s.UpdatePushDevice(ctx, model.PushDevice{
-		ID:         "dev-1",
-		Label:      "Pixel 9 Pro",
-		Endpoint:   "https://ntfy.example/rotated-token",
-		P256DH:     "x2",
-		AuthSecret: "y2",
+	_, updated, err := s.EditPushDevice(ctx, "dev-1", func(model.PushDevice) (model.PushDeviceChange, error) {
+		return model.PushDeviceChange{Label: new("Pixel 9 Pro"), Endpoint: new("https://ntfy.example/rotated-token"), P256DH: new("x2"), AuthSecret: new("y2")}, nil
 	})
 	if err != nil {
-		t.Fatalf("UpdatePushDevice: %v", err)
+		t.Fatalf("EditPushDevice: %v", err)
 	}
 	if updated.Label != "Pixel 9 Pro" || updated.Endpoint != "https://ntfy.example/rotated-token" {
 		t.Fatalf("unexpected updated device: %+v", updated)

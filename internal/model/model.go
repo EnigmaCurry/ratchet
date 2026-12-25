@@ -1937,7 +1937,8 @@ type Store interface {
 	GetPushDevice(ctx context.Context, id string) (PushDevice, error)
 	ListPushDevicesByUser(ctx context.Context, user string) ([]PushDevice, error)
 	ListActivePushDevices(ctx context.Context) ([]PushDevice, error)
-	UpdatePushDevice(ctx context.Context, dev PushDevice) (PushDevice, error)
+	// EditPushDevice writes the settings that edit names, and no others, as EditPod does.
+	EditPushDevice(ctx context.Context, id string, edit func(current PushDevice) (PushDeviceChange, error)) (before, after PushDevice, err error)
 	MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error
 	UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error
 	DeletePushDevice(ctx context.Context, id string) error

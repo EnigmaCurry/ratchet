@@ -1439,14 +1439,8 @@ func (s *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevi
 	return out, nil
 }
 
-func (s *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	dev.Status = model.PushDeviceStatusActive
-	dev.LastError = ""
-	dev.UpdatedAt = time.Now().UTC()
-	s.pushDevices[dev.ID] = dev
-	return dev, nil
+func (s *fakeStore) EditPushDevice(context.Context, string, func(model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	return before, after, model.ErrNotFound
 }
 
 func (s *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {

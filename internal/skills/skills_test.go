@@ -799,8 +799,8 @@ func (f *fakeStore) ListPushDevicesByUser(ctx context.Context, user string) ([]m
 func (f *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevice, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
-	return dev, nil
+func (f *fakeStore) EditPushDevice(context.Context, string, func(model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	return before, after, model.ErrNotFound
 }
 func (f *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {
 	return nil

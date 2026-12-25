@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -668,8 +669,8 @@ func (s *Server) handlePushDeviceRegister(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handlePushDeviceUpdate rotates endpoint/p256dh/auth/label, resetting the
-// device to active (UnifiedPush onNewEndpoint flow).
+// handlePushDeviceUpdate rotates endpoint/p256dh/auth/label. A new endpoint or
+// key resets the device to active (UnifiedPush onNewEndpoint flow).
 func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	dev, err := s.deps.Store.GetPushDevice(r.Context(), id)
@@ -691,17 +692,24 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The device knows its own endpoint and keys, so all that it sends counts, also what is
+	// as it was found.
+	var change model.PushDeviceChange
+	found := dev
 	if v := strings.TrimSpace(req.Endpoint); v != "" {
 		dev.Endpoint = v
+		change.Endpoint = &dev.Endpoint
 	}
 	if v := strings.TrimSpace(req.Label); v != "" {
-		dev.Label = v
+		change.Label = &v
 	}
 	if v := strings.TrimSpace(req.P256DH); v != "" {
 		dev.P256DH = v
+		change.P256DH = &dev.P256DH
 	}
 	if v := strings.TrimSpace(req.Auth); v != "" {
 		dev.AuthSecret = v
+		change.AuthSecret = &dev.AuthSecret
 	}
 
 	if _, err := push.DecodeP256DH(dev.P256DH); err != nil {
@@ -716,7 +724,20 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.deps.Store.UpdatePushDevice(r.Context(), dev); err != nil {
+	_, _, err = s.deps.Store.EditPushDevice(r.Context(), id, func(cur model.PushDevice) (model.PushDeviceChange, error) {
+		type subscription struct{ endpoint, key, auth string }
+		return change, checkTogether(subscription{found.Endpoint, found.P256DH, found.AuthSecret}, subscription{cur.Endpoint, cur.P256DH, cur.AuthSecret}, func(p *subscription) bool {
+			setIfGiven(&p.endpoint, change.Endpoint)
+			setIfGiven(&p.key, change.P256DH)
+			setIfGiven(&p.auth, change.AuthSecret)
+			return true
+		})
+	})
+	if errors.Is(err, errChangedMeanwhile) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}

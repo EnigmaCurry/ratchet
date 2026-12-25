@@ -1,10 +1,17 @@
 package server_test
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -41,6 +48,7 @@ type staleEnv struct {
 	*taskTestEnv
 	st     *beforeSaves
 	sealer *secrets.Sealer
+	bearer string // sent by put, for a device
 }
 
 func newStaleEnv(t *testing.T) staleEnv {
@@ -55,7 +63,16 @@ func newStaleEnv(t *testing.T) staleEnv {
 	}
 	st := &beforeSaves{SQLiteStore: env.st}
 	env.srv = server.New(server.Deps{Cfg: env.cfg, Store: st, Sandbox: env.sb, Hub: env.hub, Actor: env.fa, Secrets: sealer, AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: asRyan})
-	return staleEnv{env, st, sealer}
+	return staleEnv{taskTestEnv: env, st: st, sealer: sealer}
+}
+
+func (e staleEnv) put(path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
+	req.Header.Set("X-Forwarded-User", taskTestUser)
+	req.Header.Set("Authorization", "Bearer "+e.bearer)
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	return rec
 }
 
 // race sends body to path, and the request that meanwhile sends is answered after body's
@@ -63,7 +80,7 @@ func newStaleEnv(t *testing.T) staleEnv {
 func (e staleEnv) race(t *testing.T, path, body string, meanwhile func()) (code int) {
 	t.Helper()
 	e.st.hook = meanwhile
-	rec := e.do(t, http.MethodPut, path, body)
+	rec := e.put(path, body)
 	if e.st.hook != nil && rec.Code == http.StatusOK {
 		t.Errorf("%s: saved without the store's edit", body)
 	}
@@ -182,16 +199,16 @@ func TestEndpointSavesTogether(t *testing.T) {
 		refused := 0
 		for _, other := range requests {
 			for _, body := range requests {
-				if rec := env.do(t, http.MethodPut, path, `{"base_url":"https://10.0.0.1/v1","clear_api_key":true,"clear_headers":true}`); rec.Code != 200 {
+				if rec := env.put(path, `{"base_url":"https://10.0.0.1/v1","clear_api_key":true,"clear_headers":true}`); rec.Code != 200 {
 					t.Fatal(rec.Body)
 				}
-				if rec := env.do(t, http.MethodPut, path, send(start)); rec.Code != 200 {
+				if rec := env.put(path, send(start)); rec.Code != 200 {
 					t.Fatal(rec.Body)
 				}
 				found := state()
 				var between map[string]any
 				code := env.race(t, path, send(body), func() {
-					env.do(t, http.MethodPut, path, send(other))
+					env.put(path, send(other))
 					between = state()
 				})
 				want, ok := overlay(t, found, between, body, "base_url", "api_key", "headers")
@@ -266,7 +283,7 @@ func TestImageSettingsSavedTogether(t *testing.T) {
 				found := state()
 				var between map[string]any
 				code := env.race(t, path, body, func() {
-					env.do(t, http.MethodPut, path, other)
+					env.put(path, other)
 					between = state()
 				})
 				want, _ := overlay(t, found, between, body, "", "image_api_key")
@@ -314,7 +331,7 @@ func TestAccountSettingsKeepEachOther(t *testing.T) {
 				}
 				env := newStaleEnv(t)
 				save := func(path, body string) {
-					if rec := env.do(t, http.MethodPut, path, body); rec.Code != 200 {
+					if rec := env.put(path, body); rec.Code != 200 {
 						t.Fatalf("%s %s: %d: %s", path, body, rec.Code, rec.Body)
 					}
 				}
@@ -353,7 +370,7 @@ func TestNotificationSavesKeepEachOther(t *testing.T) {
 	env := newStaleEnv(t)
 	const path = "/api/account/notifications"
 	if code := env.race(t, path, `{"enabled":true,"replies_mode":"unfocused","always_push_alerts":false,"redact_encrypted_pods":true,"muted_bot_ids":["b1"]}`, func() {
-		env.do(t, http.MethodPut, path, `{"enabled":false,"redact_encrypted_pods":false,"replies_mode":"off"}`)
+		env.put(path, `{"enabled":false,"redact_encrypted_pods":false,"replies_mode":"off"}`)
 	}); code != 200 {
 		t.Fatal(code)
 	}
@@ -415,7 +432,7 @@ func TestWebhookSavesTogether(t *testing.T) {
 			found := state()
 			var between map[string]any
 			code := env.race(t, path, body, func() {
-				env.do(t, http.MethodPut, path, other)
+				env.put(path, other)
 				between = state()
 			})
 			sent := strings.Replace(body, `"secret_value":"",`, "", 1) // empty: not sent
@@ -509,7 +526,7 @@ func TestModelSavesTogether(t *testing.T) {
 			found := state()
 			var between map[string]any
 			code := env.race(t, path, body, func() {
-				env.do(t, http.MethodPut, path, other)
+				env.put(path, other)
 				between = state()
 			})
 			want, _ := overlay(t, found, between, body, "")
@@ -520,5 +537,85 @@ func TestModelSavesTogether(t *testing.T) {
 				t.Errorf("%s while %s is saved: %d, stored %v, want %v", body, other, code, got, want)
 			}
 		}
+	}
+}
+
+func (s *beforeSaves) EditPushDevice(ctx context.Context, id string, edit func(model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	s.run()
+	return s.SQLiteStore.EditPushDevice(ctx, id, edit)
+}
+
+// TestDeviceSavesTogether: as TestEndpointSavesTogether, for a paired device: an endpoint
+// and keys of two requests are not combined, and only a new one of them ends "expired".
+func TestDeviceSavesTogether(t *testing.T) {
+	env := newStaleEnv(t)
+	env.bearer = "device"
+	hash := sha256.Sum256([]byte(env.bearer))
+	var keys, auths [3]string
+	for i := range keys {
+		key, err := ecdh.P256().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
+		auths[i] = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{byte(i)}, 16))
+	}
+	const path = "/api/push/device/dev"
+	state := func() map[string]any {
+		dev, err := env.st.GetPushDevice(t.Context(), "dev")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"label": dev.Label, "endpoint": dev.Endpoint, "p256dh": dev.P256DH, "auth": dev.AuthSecret, "status": dev.Status, "error": dev.LastError}
+	}
+	fill := strings.NewReplacer("KEY1", keys[1], "KEY2", keys[2], "AUTH1", auths[1], "AUTH2", auths[2], "KEY0", keys[0], "AUTH0", auths[0]).Replace
+	requests := []string{
+		`{"label":"new"}`,
+		`{"endpoint":"https://8.8.8.8/1"}`,
+		`{"p256dh":"KEY1","auth":"AUTH1"}`,
+		`{"auth":"AUTH1"}`,
+		`{"endpoint":"https://8.8.8.8/1","label":"one","p256dh":"KEY1","auth":"AUTH1"}`,
+		`{"endpoint":"https://8.8.8.8/2","label":"two","p256dh":"KEY2","auth":"AUTH2"}`,
+		`{"endpoint":"https://8.8.8.8/0","label":"old","p256dh":"KEY0","auth":"AUTH0"}`,
+	}
+	refused := 0
+	for _, other := range requests {
+		for _, body := range requests {
+			other, body := fill(other), fill(body)
+			_ = env.st.DeletePushDevice(t.Context(), "dev")
+			if _, err := env.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "dev", User: "ryan", Label: "old", Endpoint: "https://8.8.8.8/0", P256DH: keys[0], AuthSecret: auths[0], DeviceSecretHash: hex.EncodeToString(hash[:])}); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.st.MarkPushDeviceResult(t.Context(), "dev", model.PushDeviceStatusExpired, "gone", nil); err != nil {
+				t.Fatal(err)
+			}
+			found := state()
+			var between map[string]any
+			code := env.race(t, path, body, func() {
+				env.put(path, other)
+				between = state()
+			})
+			secrets := []string{"label", "endpoint", "p256dh", "auth"} // all that is sent counts
+			want, _ := overlay(t, found, between, body, "", secrets...)
+			own, _ := overlay(t, found, found, body, "", secrets...)
+			same := func(a, b map[string]any) bool {
+				return a["endpoint"] == b["endpoint"] && a["p256dh"] == b["p256dh"] && a["auth"] == b["auth"]
+			}
+			ok := same(want, between) || same(want, own)
+			if !ok {
+				want = between
+				refused++
+			}
+			want["status"], want["error"] = model.PushDeviceStatusActive, ""
+			if body == requests[0] && other == requests[0] { // a label
+				want["status"], want["error"] = model.PushDeviceStatusExpired, "gone"
+			}
+			if got := state(); (code == 200) != ok || !ok && code != 409 || !mapsEqual(got, want) {
+				t.Errorf("%s while %s is saved: %d, stored %v, want %v", body, other, code, got, want)
+			}
+		}
+	}
+	if refused == 0 {
+		t.Error("nothing was refused")
 	}
 }
