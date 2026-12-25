@@ -451,10 +451,6 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		return true, nil
 	}
 	autoS := effectiveAutoLockS(e.autoLockSeconds)
-	if pod.AutoLockSeconds > 0 && pod.AutoLockSeconds > autoS {
-		autoS = pod.AutoLockSeconds
-		e.autoLockSeconds = autoS
-	}
 	until := e.unlockedAt.Add(time.Duration(autoS) * time.Second)
 	return false, &until
 }

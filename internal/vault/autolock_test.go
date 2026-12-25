@@ -243,3 +243,15 @@ func TestLongerAutoLockAfterExpiry(t *testing.T) {
 		t.Error("the key can be used again without an unlock")
 	}
 }
+
+// Whoever read the Pod before its time was made shorter does not make it longer again.
+func TestOlderPodKeepsAutoLockTime(t *testing.T) {
+	h := newAutoLockHarness(t)
+	h.open("p")
+	h.UpdatePodAutoLock("p", 5)
+	h.PodLockState(model.Pod{ID: "p", Encrypted: true, AutoLockSeconds: 60})
+	h.past.Add(int64(5 * time.Second))
+	if h.usable("p") {
+		t.Error("usable after the new time")
+	}
+}
