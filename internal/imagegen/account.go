@@ -3,6 +3,7 @@ package imagegen
 import (
 	"cmp"
 	"errors"
+	"net/url"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -37,7 +38,8 @@ func CheckURL(baseURL string) error {
 		_, _, _, err := parseSSHURL(baseURL)
 		return err
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" || !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		return errors.New("image_base_url must be empty or an http://, https://, or ssh:// URL")
 	}
 	return nil
@@ -50,7 +52,11 @@ func SSHHost(baseURL string) string {
 	if err != nil {
 		return ""
 	}
-	return "ssh://" + target[strings.LastIndex(target, "@")+1:]
+	host := target[strings.LastIndex(target, "@")+1:]
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "ssh://" + host
 }
 
 // Account completes the image settings of an account (nil: none) with those of the server.

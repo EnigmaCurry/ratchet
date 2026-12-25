@@ -93,7 +93,8 @@ func TestSSHArguments(t *testing.T) {
 	for address, want := range map[string]string{
 		"ssh://me@host:9/v1":               before + "[127.0.0.1:9][--][me@host]",
 		"ssh://host":                       before + "[127.0.0.1:8091][--][host]",
-		"ssh://-oProxyCommand=x@host:9/v1": "", "ssh://-Ffile": "", "ssh://me@-Ffile/v1": "", "ssh://ho st": "", "ssh:///v1": "",
+		"ssh://me@[::1]/v1":                before + "[127.0.0.1:8091][--][me@::1]",
+		"ssh://-oProxyCommand=x@host:9/v1": "", "ssh://-Ffile": "", "ssh://me@-Ffile/v1": "", "ssh://ho st": "", "ssh://": "", "ssh://host:-L1": "", "ssh:///v1": "",
 	} {
 		_ = os.Remove(log)
 		if err := use(address); err == nil {

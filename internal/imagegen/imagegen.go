@@ -55,7 +55,7 @@ type Client struct {
 // /v1). httpClient may be nil to use a 180s-timeout default client.
 func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *http.Client) *Client {
 	c := &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/"),
+		baseURL: sshconn.TrimURL(defaultBaseURL),
 		apiKey:  normalizeBearer(defaultAPIKey),
 		model:   strings.TrimSpace(defaultModel),
 		httpc:   httpClient,
@@ -98,7 +98,7 @@ func (c *Client) Generate(ctx context.Context, req model.ImageGenRequest) (model
 		return model.ImageGenResult{}, c.sshErr
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	baseURL := sshconn.TrimURL(req.BaseURL)
 	if baseURL == "" {
 		baseURL = c.baseURL
 	}
@@ -396,7 +396,7 @@ func (c *Client) ListModels(ctx context.Context, reqBaseURL, reqAPIKey string) (
 	if c.sshErr != nil && reqBaseURL == "" {
 		return nil, "", c.sshErr
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(reqBaseURL), "/")
+	baseURL := sshconn.TrimURL(reqBaseURL)
 	if baseURL == "" {
 		baseURL = c.baseURL
 	}
@@ -627,16 +627,9 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 		}
 	}
 
-	if err := sshconn.CheckAddress(hostPort); err != nil {
+	target, remotePort, err = sshconn.ParseAddress(hostPort, "8091")
+	if err != nil {
 		return "", "", "", fmt.Errorf("imagegen: %w", err)
-	}
-	target = hostPort
-	remotePort = "8091"
-	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
-		if p := hostPort[i+1:]; p != "" {
-			target = hostPort[:i]
-			remotePort = p
-		}
 	}
 	return target, remotePort, basePath, nil
 }

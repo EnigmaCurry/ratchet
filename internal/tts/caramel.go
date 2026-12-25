@@ -15,6 +15,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/origin"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
 var defaultCaramelVoices = []string{
@@ -73,7 +74,7 @@ type CaramelClient struct {
 // ("http://host:63983") and "/v1"-suffixed URLs ("http://host:63983/v1") are
 // normalized so requests hit /v1/voices, /v1/audio/speech, and /health cleanly.
 func NewCaramelClient(opts CaramelOptions, httpc *http.Client) *CaramelClient {
-	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	baseURL := sshconn.TrimURL(opts.BaseURL)
 	stream := true
 	if opts.Stream != nil {
 		stream = *opts.Stream

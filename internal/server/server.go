@@ -37,6 +37,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -583,12 +584,12 @@ func (s *Server) serverImageURL(admin bool) string {
 	return imagegen.SSHHost(u)
 }
 
-// parseImageURL returns the image_base_url of a request without space and slashes at its end.
+// parseImageURL returns the image_base_url of a request, trimmed.
 func parseImageURL(raw string) (string, error) {
 	if raw = strings.TrimSpace(raw); raw == "" {
 		return "", nil
 	}
-	raw = strings.TrimRight(raw, "/")
+	raw = sshconn.TrimURL(raw)
 	return raw, imagegen.CheckURL(raw)
 }
 
@@ -599,7 +600,7 @@ func (s *Server) ownImageURL(ctx context.Context, user, baseURL string) (string,
 	if !imagegen.IsSSH(baseURL) || s.resolveUserReadOnly(ctx, user).IsAdmin() {
 		return baseURL, nil
 	}
-	if baseURL == strings.TrimRight(strings.TrimSpace(s.deps.Cfg.ImageBaseURL), "/") || baseURL == s.serverImageURL(false) {
+	if baseURL == sshconn.TrimURL(s.deps.Cfg.ImageBaseURL) || baseURL == s.serverImageURL(false) {
 		return "", nil
 	}
 	return "", errors.New(imagegen.AdminsOnly)
@@ -690,9 +691,9 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		found = *existing
 	}
 	// Clearing the key leaves the saved address, also one that could not be saved now.
-	ownURL := strings.TrimSpace(req.ImageBaseURL)
-	if !clearKey || ownURL != found.ImageBaseURL {
-		if ownURL, err = parseImageURL(ownURL); err != nil {
+	ownURL := found.ImageBaseURL
+	if !clearKey || sshconn.TrimURL(req.ImageBaseURL) != sshconn.TrimURL(ownURL) {
+		if ownURL, err = parseImageURL(req.ImageBaseURL); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

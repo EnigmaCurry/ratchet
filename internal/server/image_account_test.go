@@ -219,7 +219,7 @@ func TestImageSSHForAdminsOnly(t *testing.T) {
 	}
 	// The page sends the saved address along when it clears the key.
 	refused("demoted, another address with the key cleared", env.put(imageSettingsPath, `{"image_base_url":"ssh://other","image_model":"m","clear_api_key":true}`))
-	if rec := env.put(imageSettingsPath, `{"image_base_url":"ssh://mine","image_model":"m","clear_api_key":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), imagegen.AdminsOnly) {
+	if rec := env.put(imageSettingsPath, `{"image_base_url":" ssh://mine/ ","image_model":"m","clear_api_key":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), imagegen.AdminsOnly) {
 		t.Errorf("clearing with the old address: %d %s", rec.Code, rec.Body)
 	}
 	if us := stored(); us.ImageBaseURL != "ssh://mine" || us.ImageAPIKey != "" {
@@ -294,7 +294,7 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 	env := newStaleEnv(t)
 	started := fakeSSH(t)
 	bot := env.useImages(t, "", "")
-	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "https://"} {
+	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "ssh://host:-L1", "ssh://host:0", "ssh://::1", "https://", "https:///v1"} {
 		body, err := json.Marshal(map[string]string{"image_base_url": u, "image_model": ""})
 		if err != nil {
 			t.Fatal(err)
@@ -309,8 +309,11 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 			t.Errorf("%q: stored %+v, %v", u, us, err)
 		}
 	}
-	for _, own := range []bool{true, false} { // stored earlier, or the server's
-		const bad = "ssh://-oProxyCommand=x@host:9/v1"
+	for _, c := range []struct {
+		own bool // stored earlier, or the server's
+		bad string
+	}{{true, "ssh://-oProxyCommand=x@host:9/v1"}, {false, "ssh://-oProxyCommand=x@host:9/v1"}, {false, "ssh://"}, {false, "ssh://host:-L1"}} {
+		own, bad := c.own, c.bad
 		if own {
 			if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: bad}); err != nil {
 				t.Fatal(err)
@@ -323,10 +326,17 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 			cfg.ImageBaseURL = bad
 			env.srv = newImageServer(env, cfg)
 		}
+		for role, want := range map[string]string{model.UserRoleAdmin: bad, model.UserRoleUser: ""} {
+			env.setRole(t, role)
+			if body := env.do(t, http.MethodGet, imageSettingsPath, "").Body.String(); !own && !strings.Contains(body, `"image_base_url":"`+want+`"`) {
+				t.Errorf("%s is shown %s", role, body)
+			}
+		}
+		env.setRole(t, model.UserRoleAdmin)
 		recs := append(env.makeImages(t, bot), env.do(t, http.MethodPost, imageSettingsPath+"/models", `{}`))
 		for _, rec := range recs {
-			if rec.Code < 400 || !strings.Contains(rec.Body.String(), "must not start with") {
-				t.Errorf("own %v: %d %s", own, rec.Code, rec.Body)
+			if rec.Code < 400 || !strings.Contains(rec.Body.String(), "ssh:// address") {
+				t.Errorf("%+v: %d %s", c, rec.Code, rec.Body)
 			}
 		}
 	}
