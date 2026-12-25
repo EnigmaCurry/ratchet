@@ -102,6 +102,8 @@ type Vault struct {
 	unlocked       map[string]*unlockedPodEntry
 	expired        map[string]struct{} // locked by the end of their time, and onLock is still to be done
 	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
+	locking        map[string]struct{} // the Pods that lockExpired has begun with
+	lockSlots      chan struct{}       // of maxLockWork
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
 	slotMigrations map[string]PendingSlotMigration
@@ -129,6 +131,8 @@ func New() *Vault {
 		unlocked:       map[string]*unlockedPodEntry{},
 		expired:        map[string]struct{}{},
 		held:           map[string]*podHold{},
+		locking:        map[string]struct{}{},
+		lockSlots:      make(chan struct{}, maxLockWork),
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
 		slotMigrations: map[string]PendingSlotMigration{},
@@ -559,10 +563,10 @@ func (v *Vault) SweepExpired() []string {
 	return lockedIDs
 }
 
-// OnLock has fn called for each Pod whose time is over, to end what still runs in it. The
-// Pod is not unlocked before fn is done: an unlock waits for it, or calls it if the
-// auto-locker has not come to the Pod yet. If fn fails, the Pod stays locked until a
-// later call, at the next unlock or sweep, succeeds. fn must not unlock a Pod.
+// OnLock has fn called for each Pod whose time is over, to end what still runs in it, for
+// several Pods at once. The Pod is not unlocked before fn is done: an unlock waits for it,
+// or calls it if the auto-locker has not come to the Pod yet. If fn fails, the Pod stays
+// locked until a later call, at the next unlock or sweep, succeeds. fn must not unlock a Pod.
 func (v *Vault) OnLock(fn func(podID string) error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -582,22 +586,50 @@ func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				v.lockExpired()
+				v.lockExpired(ctx)
 			}
 		}
 	}()
 }
 
-func (v *Vault) lockExpired() {
+// maxLockWork is how many Pods the auto-locker runs onLock for at once. Each can wait
+// minutes for the container engine, and must not keep the others from being locked.
+const maxLockWork = 8
+
+// lockExpired begins to finish the lock of each Pod whose time is over, unless an earlier
+// call still has it. It waits for none; the caller can.
+func (v *Vault) lockExpired(ctx context.Context) *sync.WaitGroup {
+	var wg sync.WaitGroup
 	for _, podID := range v.SweepExpired() {
-		if v.tryHold(podID) != nil {
-			continue // an unlock has it, and finishes the lock first
+		v.mu.Lock()
+		_, begun := v.locking[podID]
+		v.locking[podID] = struct{}{}
+		v.mu.Unlock()
+		if begun {
+			continue
 		}
-		if err := v.finishLock(podID); err != nil {
-			log.Printf("ratchet [WARN] the auto-lock of pod %s is not finished: it stays locked, and this is tried again: %v", podID, err)
-		}
-		v.release(podID)
+		wg.Go(func() {
+			defer func() {
+				v.mu.Lock()
+				delete(v.locking, podID)
+				v.mu.Unlock()
+			}()
+			select {
+			case v.lockSlots <- struct{}{}:
+				defer func() { <-v.lockSlots }()
+			case <-ctx.Done():
+				return
+			}
+			if v.tryHold(podID) != nil {
+				return // an unlock has it, and finishes the lock first
+			}
+			defer v.release(podID)
+			if err := v.finishLock(podID); err != nil {
+				log.Printf("ratchet [WARN] the auto-lock of pod %s is not finished: it stays locked, and this is tried again: %v", podID, err)
+			}
+		})
 	}
+	return &wg
 }
 
 func entryExpired(e *unlockedPodEntry, now time.Time) bool {

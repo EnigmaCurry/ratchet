@@ -625,7 +625,7 @@ func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
 		if again := v.SweepExpired(); len(again) != 1 {
 			t.Fatalf("%s: second SweepExpired = %v, want [%s] until its lock is finished", tc.name, again, pod.ID)
 		}
-		v.lockExpired()
+		v.lockExpired(t.Context()).Wait()
 		if again := v.SweepExpired(); len(again) != 0 {
 			t.Fatalf("%s: SweepExpired after the lock = %v, want empty", tc.name, again)
 		}
@@ -642,7 +642,7 @@ func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
 	if len(sweptBoth) != 2 {
 		t.Fatalf("SweepExpired both = %v, want 2 pods", sweptBoth)
 	}
-	v.lockExpired()
+	v.lockExpired(t.Context()).Wait()
 
 	// 3. Explicit LockPod clears pending lazy expiry (whether called before or
 	//    after a lazy-expiry check).

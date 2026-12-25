@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -127,7 +129,7 @@ func TestUnlockBeforeAutoLocker(t *testing.T) {
 			t.Errorf("%v, usable %v", err, h.usable("p"))
 		}
 		h.want("unlock", "lock p", "cancel p")
-		h.lockExpired()
+		h.lockExpired(t.Context()).Wait()
 		h.want("the auto-locker after it", "lock p", "cancel p")
 	}
 }
@@ -140,14 +142,14 @@ func TestAutoLockFails(t *testing.T) {
 	h.start(time.Hour)
 	h.open("p")
 	h.expire()
-	h.lockExpired()
+	h.lockExpired(t.Context()).Wait()
 	if err := h.unlock(t.Context(), "p"); !errors.Is(err, ErrStaysLocked) || !errors.Is(err, fail) || h.usable("p") {
 		t.Errorf("%v, usable %v; want the Pod to stay locked", err, h.usable("p"))
 	}
 	h.want("failed", "lock p", "lock p")
 	h.lock = nil
-	h.lockExpired()
-	h.lockExpired()
+	h.lockExpired(t.Context()).Wait()
+	h.lockExpired(t.Context()).Wait()
 	h.want("then finished once", "lock p", "lock p", "lock p")
 	if err := h.unlock(t.Context(), "p"); err != nil {
 		t.Error(err)
@@ -158,6 +160,7 @@ func TestAutoLockFails(t *testing.T) {
 // touched when its turn comes, and the first is not unlocked before its lock is finished.
 func TestUnlockDuringAutoLocker(t *testing.T) {
 	h := newAutoLockHarness(t)
+	h.lockSlots = make(chan struct{}, 1) // so that b has to wait
 	began, goOn := make(chan string, 1), make(chan struct{})
 	var slow atomic.Bool
 	h.lock = func(podID string) error {
@@ -218,7 +221,7 @@ func TestUnlockWaitsAlone(t *testing.T) {
 	defer cancel()
 	a := async(func() error { return h.unlock(ctx, "a") })
 	<-inCancel
-	soon(t, "auto-locker", async(func() error { h.lockExpired(); return nil }))
+	soon(t, "auto-locker", async(func() error { h.lockExpired(t.Context()).Wait(); return nil }))
 	h.want("auto-locker", "lock b")
 	if err := soon(t, "unlock of b", async(func() error { return h.unlock(t.Context(), "b") })); err != nil || !h.usable("b") {
 		t.Errorf("b: %v", err)
@@ -274,7 +277,7 @@ func TestPodChangesDuringUnlock(t *testing.T) {
 					<-goOn
 					return nil
 				}
-				locker := async(func() error { h.lockExpired(); return nil })
+				locker := async(func() error { h.lockExpired(t.Context()).Wait(); return nil })
 				<-inLock
 				unlock := async(func() error { return h.unlock(t.Context(), "p") })
 				time.Sleep(20 * time.Millisecond)
@@ -312,5 +315,52 @@ func TestOlderPodKeepsAutoLockTime(t *testing.T) {
 	h.past.Add(int64(5 * time.Second))
 	if h.usable("p") {
 		t.Error("usable after the new time")
+	}
+}
+
+// The lock of one Pod hangs. All others are locked in the same round, a few at a time, and
+// the hung one is not begun again.
+func TestHungLockHoldsUpNoOther(t *testing.T) {
+	h := newAutoLockHarness(t)
+	var now, most atomic.Int32
+	goOn := make(chan struct{})
+	h.lock = func(podID string) error {
+		if n := now.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer now.Add(-1)
+		if podID == "p7" {
+			<-goOn
+		}
+		time.Sleep(time.Millisecond)
+		return nil
+	}
+	h.start(time.Hour)
+	var ids []string
+	for i := range 100 {
+		ids = append(ids, fmt.Sprintf("p%d", i))
+	}
+	h.open(ids...)
+	h.expire()
+	first := h.lockExpired(t.Context())
+	left := func() []string {
+		h.Vault.mu.Lock()
+		defer h.Vault.mu.Unlock()
+		return slices.Collect(maps.Keys(h.expired))
+	}
+	for end := time.Now().Add(10 * time.Second); len(left()) > 1 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if got := left(); !slices.Equal(got, []string{"p7"}) {
+		t.Errorf("%d Pods left, want only the hung one", len(got))
+	}
+	h.lockExpired(t.Context()).Wait()
+	close(goOn)
+	first.Wait()
+	if n := len(h.noted()); n != 100 || len(left()) != 0 {
+		t.Errorf("%d locks for 100 Pods, %v left", n, left())
+	}
+	if n := most.Load(); n < 2 || n > maxLockWork {
+		t.Errorf("%d locks at once, want at most %d", n, maxLockWork)
 	}
 }
