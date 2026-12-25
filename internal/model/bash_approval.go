@@ -303,6 +303,13 @@ type BashApproval struct {
 	CreatedAt     time.Time           `json:"created_at"`
 }
 
+// ApprovalCancelledByLock is the DecidedBy of an approved command that did not start before
+// its Pod was locked. All that begin with ApprovalCancelledByLockPrefix mean so.
+const (
+	ApprovalCancelledByLockPrefix = "system:pod_"
+	ApprovalCancelledByLock       = ApprovalCancelledByLockPrefix + "locked"
+)
+
 // BashApprovalRecord is what a decision on an approval leaves: rows for the bot's log, and
 // the event that tells the bot. Messages with OfEvent set to the event's ID are its text.
 type BashApprovalRecord struct {

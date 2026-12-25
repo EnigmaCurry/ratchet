@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -866,5 +867,43 @@ func TestVaultEphemeralPendingStepUpAndFailedAttemptBounds(t *testing.T) {
 	v.SweepExpired()
 	if _, exists := v.failedAttempts["dana"]; exists {
 		t.Fatal("expected stale failedAttempts key deleted by SweepExpired")
+	}
+}
+
+func TestBeforeUnlock(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+	pod, dek := model.Pod{ID: "p", Encrypted: true, AutoLockSeconds: 60}, bytes.Repeat([]byte{1}, 32)
+	calls := 0
+	var fail error
+	v.BeforeUnlock(func(podID string) error {
+		calls++
+		if _, ok := v.GetPodDEK(podID); ok {
+			t.Error("the key can be used already")
+		}
+		return fail
+	})
+	unlock := func(what string, want int) {
+		t.Helper()
+		v.UnlockPodWithDEK(pod, dek)
+		if _, ok := v.GetPodDEK("p"); !ok || calls != want {
+			t.Errorf("%s: unlocked %v after %d calls, want %d", what, ok, calls, want)
+		}
+	}
+	unlock("first unlock", 1)
+	unlock("unlocked already", 1)
+	v.LockPod("p")
+	unlock("locked", 2)
+	cur = cur.Add(time.Minute)
+	unlock("time is over, not noticed yet", 3)
+	cur = cur.Add(time.Minute)
+	v.TouchPod("p")
+	unlock("time is over", 4)
+	v.LockPod("p")
+	fail = errors.New("disk I/O error")
+	until, err := v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+	if _, ok := v.GetPodDEK("p"); ok || !until.IsZero() || !errors.Is(err, ErrStaysLocked) || !errors.Is(err, fail) {
+		t.Errorf("until %v, %v, unlocked %v; want the Pod to stay locked", until, err, ok)
 	}
 }

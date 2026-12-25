@@ -18,6 +18,7 @@ type lockStore struct {
 	*store.SQLiteStore
 	lock          func()
 	before, after bool
+	afterEdit     bool
 }
 
 func (s *lockStore) around() func() {
@@ -31,6 +32,14 @@ func (s *lockStore) around() func() {
 			s.lock()
 		}
 	}
+}
+
+func (s *lockStore) EditPodBashApprovalPolicy(ctx context.Context, podID string, edit func(*model.PodBashApprovalPolicy) (model.PodBashApprovalPolicy, error)) (model.Pod, error) {
+	pod, err := s.SQLiteStore.EditPodBashApprovalPolicy(ctx, podID, edit)
+	if s.afterEdit {
+		s.lock()
+	}
+	return pod, err
 }
 
 func (s *lockStore) DenyBashApproval(ctx context.Context, id, botID, by, reason string, now time.Time, rec model.BashApprovalRecorder) (model.BashApproval, error) {
@@ -181,7 +190,8 @@ func TestApprovalDecidedAsPodIsLocked(t *testing.T) {
 	}
 }
 
-// faultStore fails what fail returns an error for: "claim", "pod", "bot", "message".
+// faultStore fails what fail returns an error for: "claim", "pod", "bot", "message" (a
+// notice too), "drain".
 type faultStore struct {
 	*store.SQLiteStore
 	fail atomic.Pointer[func(what string) error]

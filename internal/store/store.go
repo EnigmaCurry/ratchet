@@ -112,7 +112,16 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 
 // SetKeyring wires the in-memory Vault keyring used to seal/open Pod content at
 // rest. A nil keyring means encrypted Pods fail closed (model.ErrPodLocked).
+//
+// It also has the Vault cancel, at each unlock and before the key can be used, the commands
+// of the Pod that were approved before and have not started: none may outlive a lock.
 func (s *SQLiteStore) SetKeyring(kr model.PodKeyring) {
+	if v, ok := kr.(*vault.Vault); ok && v != nil {
+		v.BeforeUnlock(func(podID string) error {
+			_, err := s.CancelApprovedBashApprovalsByPod(context.Background(), podID, model.ApprovalCancelledByLock, nowUTC())
+			return err
+		})
+	}
 	s.krMu.Lock()
 	defer s.krMu.Unlock()
 	s.keyring = kr

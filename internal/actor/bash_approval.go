@@ -824,7 +824,7 @@ func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStor
 		apr = model.BashApproval{ID: p.ApprovalID, BotID: ev.BotID, PodID: ev.PodID, Payload: model.BashApprovalPayload{ChainID: ev.ChainID, HopCount: ev.HopCount}}
 	case apr.Status == model.BashApprovalStatusExecuted, apr.Status == model.BashApprovalStatusRunning && e.isExecuting(apr.ID):
 		return true, nil
-	case strings.HasPrefix(apr.DecidedBy, "system:pod_"):
+	case cancelledByLock(apr):
 		why = "it was cancelled because the Pod was locked"
 	case apr.Status != model.BashApprovalStatusApproved && apr.Status != model.BashApprovalStatusRunning:
 		return false, nil
@@ -839,6 +839,12 @@ func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStor
 	}
 	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: ev.BotID, Payload: saved})
 	return true, nil
+}
+
+// cancelledByLock reports whether an approved command was cancelled because its Pod was
+// locked before it started.
+func cancelledByLock(apr model.BashApproval) bool {
+	return apr.Status == model.BashApprovalStatusCancelled && strings.HasPrefix(apr.DecidedBy, model.ApprovalCancelledByLockPrefix)
 }
 
 // setExecuting reports whether it changed something.

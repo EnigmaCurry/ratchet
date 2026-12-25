@@ -1073,6 +1073,10 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	defer vault.ZeroBytes(vaultPriv)
 
 	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, method, usedCredIDB64)
+	if errors.Is(err, vault.ErrStaysLocked) {
+		s.writeStoreError(w, err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "Failed to decrypt Pod volume key: "+err.Error())
 		return
