@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Prefix tags every ciphertext produced by Sealer.Seal so callers can tell
@@ -357,6 +358,9 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 		if errors.Is(lerr, os.ErrExist) {
 			// Another process atomically published the complete key file first.
 			k, rerr := readKeyFile(s.path)
+			if rerr == nil {
+				rerr = syncKeyDir(dir)
+			}
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -367,9 +371,34 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 	}
 	_ = os.Remove(tmpPath)
 	cleanupTmp = false
+	if serr := syncKeyDir(dir); serr != nil {
+		return nil, serr
+	}
 
 	s.key = fresh
 	return s.key, nil
+}
+
+// syncKeyDir has the disk keep the name of a new key file in dir, and that of dir, which can
+// be new too, before anything is sealed with it: a power failure must not leave sealed secrets
+// without their key.
+func syncKeyDir(dir string) error {
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		f, err := os.Open(d)
+		if errors.Is(err, os.ErrPermission) { // it need not be readable to hold the file
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: sync key directory: %v", ErrKeyUnavailable, err)
+		}
+		err = f.Sync()
+		_ = f.Close()
+		// Some file systems cannot do this for a directory.
+		if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) {
+			return fmt.Errorf("%w: sync key directory: %v", ErrKeyUnavailable, err)
+		}
+	}
+	return nil
 }
 
 func readKeyFile(path string) ([]byte, error) {
