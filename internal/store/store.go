@@ -39,6 +39,7 @@ func (e notFoundError) Is(target error) bool {
 // SQLiteStore persists all Control Plane entities in a single SQLite database.
 type SQLiteStore struct {
 	db               *sql.DB
+	hold             *sql.DB         // see Open; nil if not opened by it
 	activePrivileged map[string]bool // latched once at startup; immutable after Open
 
 	krMu    sync.RWMutex
@@ -96,19 +97,37 @@ func Open(dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("store: pragma journal_mode: %w", err)
 	}
 
+	// A second connection that reads once and then does nothing until Close. In WAL mode
+	// SQLite keeps its shared lock on the file for as long, by which OpenExclusive of
+	// another process knows that the database is in use. The connection above has that lock
+	// too, but not while it is replaced after a cancelled call.
+	if s.hold, err = sql.Open("sqlite", dbPath+params); err == nil {
+		s.hold.SetMaxOpenConns(1)
+		err = s.hold.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(new(int))
+	}
+	if err != nil {
+		s.Close()
+		return nil, fmt.Errorf("store: hold the database: %w", err)
+	}
+
 	if err := s.migrate(); err != nil {
-		db.Close()
+		s.Close()
 		return nil, err
 	}
 	if err := s.latchPrivileged(); err != nil {
-		db.Close()
+		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-// Close closes the underlying database handle.
-func (s *SQLiteStore) Close() error { return s.db.Close() }
+// Close closes the underlying database handles.
+func (s *SQLiteStore) Close() error {
+	if s.hold != nil {
+		s.hold.Close()
+	}
+	return s.db.Close()
+}
 
 // SetKeyring wires the in-memory Vault keyring used to seal/open Pod content at
 // rest. A nil keyring means encrypted Pods fail closed (model.ErrPodLocked).

@@ -57,6 +57,13 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) (found []OrphanRows, s
 		return nil, nil, err
 	}
 	defer tx.Rollback()
+	return findOrphanRows(ctx, tx, nil)
+}
+
+// findOrphanRows is FindOrphanRows in tx. It calls orphans, if not nil, for the n rows of
+// table that have these values in the columns of links and are counted as left over (not
+// for those with Sender). A value of "" stands for NULL too.
+func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, links []rowLink, values []string, n int)) (found []OrphanRows, skipped []string, err error) {
 	links, skipped, err := rowLinks(ctx, tx)
 	if err != nil {
 		return nil, nil, err
@@ -117,6 +124,9 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) (found []OrphanRows, s
 		err := eachRow(ctx, tx, `SELECT `+columns+`, count(*) FROM `+quoteName(table)+` GROUP BY `+columns, len(ls), func(v []string, n int) {
 			if m := missing(ls, v, 0); m != nil {
 				add(kind{m.table, false}, m.id, n)
+				if orphans != nil {
+					orphans(table, ls, v, n)
+				}
 				return
 			}
 			for i, l := range ls {
