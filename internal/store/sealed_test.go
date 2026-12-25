@@ -131,13 +131,13 @@ func TestStoredSecretsAreSealed(t *testing.T) {
 	}
 	text := func(v string) *string { return &v }
 	for _, change := range []string{"", "again"} {
-		image, hook, public, auth := "PLAINimage"+change, "PLAINhook"+change, "PLAINpublic"+change, "PLAINauth"+change
+		image, hook, public, auth := "PLAINimage"+change, "PLAINhook-of-the-pod"+change, "PLAINpublic"+change, "PLAINauth"+change
 		if change == "" {
 			// The first secret of all: the key is made, which asks the database, while this waits.
 			if err := s.UpsertUserSettings(ctx, model.UserSettings{User: "ryan", ImageAPIKey: image}); err != nil {
 				t.Fatal(err)
 			}
-			if wh, err := s.CreateWebhook(ctx, model.Webhook{ID: "w", Slug: "w", PodID: pod.ID, TargetBotID: bot.ID, SecretValue: hook}); err != nil || wh.SecretValue != hook {
+			if wh, err := s.CreateWebhook(ctx, model.Webhook{ID: "w", Slug: "w", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: hook}); err != nil || wh.SecretValue != hook {
 				t.Fatal(wh, err)
 			}
 			if dev, err := s.CreatePushDevice(ctx, model.PushDevice{ID: "d", User: "ryan", Endpoint: "e", P256DH: public, AuthSecret: auth, DeviceSecretHash: "h"}); err != nil || dev.AuthSecret != auth {
@@ -206,8 +206,8 @@ func TestStoredSecretsAreSealed(t *testing.T) {
 	}
 	// An empty one stays empty, and an unreadable one can be replaced.
 	if _, after, err := s.EditWebhook(ctx, "w", func(model.Webhook) (model.WebhookChange, error) {
-		return model.WebhookChange{SecretValue: text("new")}, nil
-	}); err != nil || after.SecretValue != "new" || after.SecretUnreadable {
+		return model.WebhookChange{SecretValue: text("a-new-secret-for-it")}, nil
+	}); err != nil || after.SecretValue != "a-new-secret-for-it" || after.SecretUnreadable {
 		t.Errorf("%+v, %v", after, err)
 	}
 	if _, after, err := s.EditUserSettings(ctx, "other", func(model.UserSettings) (model.UserSettingsChange, error) {

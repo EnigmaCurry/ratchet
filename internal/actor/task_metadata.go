@@ -190,7 +190,7 @@ func (e *Engine) inferTaskMetadata(ctx context.Context, pod model.Pod, task mode
 		})
 	}
 	if titleChanged || descChanged {
-		e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: updated.ID, Payload: updated})
+		e.publishBot(ctx, updated)
 	}
 }
 

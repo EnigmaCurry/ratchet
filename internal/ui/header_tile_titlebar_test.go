@@ -324,7 +324,7 @@ func TestTileTitleBarsLiveRefreshVM(t *testing.T) {
 		slice("function updateTileHeadEl(", "function updateTileBanner("),
 		slice("function reconcileMountedTileEl(", "function renderMain("),
 		slice("function handleBotState(ev)", "function handleBotCreated("),
-		slice("function handleBotUpdated(ev)", "function handleBotDeleted("),
+		slice("// takeTaskRecord puts what the server sent", "function handleBotDeleted("),
 		slice("// The tool tile a narrow window shows now", "// Shows a tile on a narrow window"),
 		slice("const TOOL_TILE_SWITCHER_ICONS", "// Removes a tool tile from the grid"),
 	}, "\n")

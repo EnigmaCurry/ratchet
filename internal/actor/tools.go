@@ -851,7 +851,7 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 			return "", err
 		}
 		tc.bot = updated
-		e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: updated.ID, Payload: updated})
+		e.publishBot(tc.ctx, updated)
 		if goldeneyeTorso {
 			msg += " Applied as this bot's Goldeneye avatar torso texture."
 		} else {
@@ -2228,9 +2228,7 @@ func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, erro
 		if err != nil {
 			return "", err
 		}
-		if freshBot, gerr := e.deps.Store.GetBot(tc.ctx, tc.bot.ID); gerr == nil && e.deps.Hub != nil {
-			e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: freshBot.ID, Payload: freshBot})
-		}
+		e.publishBot(tc.ctx, tc.bot)
 		return fmt.Sprintf("Schedule created: id=%s kind=%s next_run=%s", created.ID, created.Kind, created.NextRunAt.Format(time.RFC3339)), nil
 	case "list":
 		scs, err := e.deps.Store.ListSchedulesByBot(tc.ctx, tc.bot.ID)
@@ -2254,9 +2252,7 @@ func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, erro
 		if err := e.deps.Store.CancelSchedule(tc.ctx, id, tc.bot.ID); err != nil {
 			return "", err
 		}
-		if freshBot, gerr := e.deps.Store.GetBot(tc.ctx, tc.bot.ID); gerr == nil && e.deps.Hub != nil {
-			e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: freshBot.ID, Payload: freshBot})
-		}
+		e.publishBot(tc.ctx, tc.bot)
 		return "Schedule cancelled.", nil
 	default:
 		return "", fmt.Errorf("unknown action %q", action)

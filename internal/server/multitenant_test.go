@@ -632,7 +632,7 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 		PodID:       adminPod.ID,
 		TargetBotID: adminBot.ID,
 		SecretMode:  "bearer",
-		SecretValue: "s",
+		SecretValue: "a-secret-for-tests",
 	})
 	if err != nil {
 		t.Fatalf("CreateWebhook(admin): %v", err)
@@ -642,7 +642,7 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 		PodID:       alicePod.ID,
 		TargetBotID: aliceBot.ID,
 		SecretMode:  "bearer",
-		SecretValue: "s",
+		SecretValue: "a-secret-for-tests",
 	})
 	if err != nil {
 		t.Fatalf("CreateWebhook(alice): %v", err)

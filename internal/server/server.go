@@ -431,7 +431,7 @@ func (s *Server) registerRoutes() {
 
 	// Webhook management (authenticated)
 	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleViewer, s.handleListPodWebhooks))
-	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleEditor, s.handleCreateWebhook))
+	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.withPodWebhookAccess(s.handleCreateWebhook))
 	authed.HandleFunc("PUT /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleUpdateWebhook))
 	authed.HandleFunc("DELETE /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleDeleteWebhook))
 
@@ -1108,21 +1108,45 @@ func (s *Server) completeEvent(ev *model.SSEEvent) {
 }
 
 func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStatus {
-	var st model.PodVMStatus
-	var foreign bool
-	var foreignErr string
-	if s.deps.Sandbox != nil {
-		var err error
-		st, err = s.deps.Sandbox.PodStatus(ctx, pod)
-		if err == nil {
-			st.ImageQuarantined = st.ImageQuarantined || pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
-			s.overlayVaultLockState(pod, &st)
-			return st
-		}
-		foreign = errors.Is(err, sandbox.ErrForeignInstance)
-		if foreign {
-			foreignErr = err.Error()
-		}
+	if s.deps.Sandbox == nil {
+		return s.podVMStatusFrom(pod, model.PodVMStatus{}, errors.ErrUnsupported)
+	}
+	st, err := s.deps.Sandbox.PodStatus(ctx, pod)
+	return s.podVMStatusFrom(pod, st, err)
+}
+
+// podVMStatusSoon is podVMStatus for a request that has more to do: it does not wait long
+// for a sandbox that hangs, or for a Pod that starts. Without an answer in time the state is
+// PodStateUnknown.
+func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool) {
+	if s.deps.Sandbox == nil {
+		return s.podVMStatusFrom(pod, st, errors.ErrUnsupported), true
+	}
+	st, answered, err := actor.PodStatusSoon(ctx, s.deps.Sandbox, pod)
+	if !answered {
+		err = context.DeadlineExceeded
+	}
+	st = s.podVMStatusFrom(pod, st, err)
+	return st, st.State != model.PodStateUnknown
+}
+
+// podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
+func (s *Server) podVMStatusesSoon(ctx context.Context, pods []model.Pod) []model.PodVMStatus {
+	out := make([]model.PodVMStatus, len(pods))
+	var wg sync.WaitGroup
+	for i, p := range pods {
+		wg.Go(func() { out[i], _ = s.podVMStatusSoon(ctx, p) })
+	}
+	wg.Wait()
+	return out
+}
+
+// podVMStatusFrom completes what the sandbox answered about pod.
+func (s *Server) podVMStatusFrom(pod model.Pod, st model.PodVMStatus, err error) model.PodVMStatus {
+	if err == nil {
+		st.ImageQuarantined = st.ImageQuarantined || pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
+		s.overlayVaultLockState(pod, &st)
+		return st
 	}
 	st = model.PodVMStatus{
 		PodID:         pod.ID,
@@ -1133,11 +1157,17 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 	}
 	// The container under the Pod's name is another instance's: say so,
 	// rather than a bare "reaped" (backlog #139).
-	if foreign {
-		st.Error = foreignErr
+	if errors.Is(err, sandbox.ErrForeignInstance) {
+		st.Error = err.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		st.State, st.Error = model.PodStateUnknown, "the sandbox did not answer in time"
 	}
 	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 	s.overlayVaultLockState(pod, &st)
+	if st.Locked && st.State == model.PodStateUnknown { // nothing runs in it
+		st.State, st.Error = "locked", ""
+	}
 	return st
 }
 
@@ -1261,8 +1291,9 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	approvalCounts := s.pendingApprovalCountMap(r.Context())
 	bootCounts := s.pendingBootApprovalCounts(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
-	for _, p := range pods {
-		vm := s.podVMStatus(r.Context(), p)
+	vms := s.podVMStatusesSoon(r.Context(), pods)
+	for i, p := range pods {
+		vm := vms[i]
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
 		p.QuotaCPUCap, p.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
@@ -1713,7 +1744,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
-	vm := s.podVMStatus(r.Context(), pod)
+	vm, _ := s.podVMStatusSoon(r.Context(), pod)
 	pod.Locked = vm.Locked
 	pod.QuotaCPUCap, pod.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	s.decoratePod(&pod)
@@ -1947,8 +1978,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	vm := s.podVMStatus(r.Context(), updated)
-	if s.deps.Hub != nil {
+	vm, answered := s.podVMStatusSoon(r.Context(), updated)
+	if s.deps.Hub != nil && answered {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
 			PodID:   updated.ID,
@@ -1956,11 +1987,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
-	if s.deps.Hub != nil { // for the other windows that show the Pod
-		shown := actor.StoredNow(r.Context(), s.deps.Store, updated)
-		s.decoratePod(&shown)
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: shown})
-	}
+	s.publishPod(r.Context(), updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -2597,6 +2624,15 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 	}
 }
 
+// checkTemperature allows what the OpenAI API does, which the servers of models follow. 0 is
+// not sent to them: the model's default counts.
+func checkTemperature(t float64) error {
+	if t < 0 || t > 2 {
+		return errors.New("temperature must be from 0 to 2, and 0 means the model's default")
+	}
+	return nil
+}
+
 func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -2662,6 +2698,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "context_window must be >= 0")
 		return
 	}
+	if err := checkTemperature(req.Temperature); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if strings.TrimSpace(req.DefaultCwd) == "" {
 		req.DefaultCwd = "/workspace"
 	}
@@ -2687,9 +2727,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_created", PodID: created.PodID, BotID: created.ID, Payload: created})
-	}
+	s.publishBot(r.Context(), "bot_created", created)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -2890,8 +2928,12 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if body.TemperaturePtr != nil {
-		req.Temperature = *body.TemperaturePtr
+	if t := body.TemperaturePtr; t != nil {
+		if err := checkTemperature(*t); err != nil && *t != existing.Temperature { // an older version stored any
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.Temperature = *t
 	}
 
 	// Preserve archived and disable_auto_tasks unless the request explicitly
@@ -2958,9 +3000,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		s.resumeBudgetPausedForBot(r.Context(), updated.ID)
 	}
 
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -3032,9 +3072,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existi
 		}
 	}
 	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -3631,9 +3669,7 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -5245,7 +5281,7 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
-	bot, pod, ok := s.requireUnlockedBot(w, r)
+	bot, _, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -5253,11 +5289,7 @@ func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.Hub != nil {
-		if freshBot, gerr := s.deps.Store.GetBot(r.Context(), bot.ID); gerr == nil {
-			s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: freshBot.ID, Payload: freshBot})
-		}
-	}
+	s.publishBot(r.Context(), "bot_updated", bot)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -5314,7 +5346,16 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.publishWebhooksChanged(pod.ID)
+	created.SecretValue = ""
 	writeJSON(w, http.StatusCreated, created)
+}
+
+// publishWebhooksChanged tells the windows that show the Pod's webhooks to read them again.
+func (s *Server) publishWebhooksChanged(podID string) {
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "webhooks_changed", PodID: podID, Payload: map[string]string{"pod_id": podID}})
+	}
 }
 
 func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
@@ -5395,15 +5436,21 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.publishWebhooksChanged(updated.PodID)
 	updated.SecretValue = ""
 	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Store.DeleteWebhook(r.Context(), r.PathValue("webhookID")); err != nil {
+	wh, err := s.deps.Store.GetWebhook(r.Context(), r.PathValue("webhookID"))
+	if err == nil {
+		err = s.deps.Store.DeleteWebhook(r.Context(), wh.ID)
+	}
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishWebhooksChanged(wh.PodID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

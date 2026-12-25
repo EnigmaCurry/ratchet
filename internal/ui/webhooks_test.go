@@ -15,3 +15,8 @@ func TestWebhooksNodeTests(t *testing.T) {
 		t.Fatalf("node --test web/webhooks.test.mjs failed: %v\n%s", err, out)
 	}
 }
+
+// TestPodStatusNodeTests runs web/pod-status.test.mjs: a Pod whose sandbox does not answer.
+func TestPodStatusNodeTests(t *testing.T) {
+	runWebNodeTest(t, "pod-status.test.mjs")
+}

@@ -256,15 +256,15 @@ func TestFileApprovalAlwaysAllow(t *testing.T) {
 // TestAlwaysAllowEventHasTheQuotaCaps: as after a save of the Pod. A sandbox that does not
 // answer holds the approval up for a moment only.
 func TestAlwaysAllowEventHasTheQuotaCaps(t *testing.T) {
-	defer func(d time.Duration) { quotaCapsTimeout = d }(quotaCapsTimeout)
+	defer func(d time.Duration) { PodStatusTimeout = d }(PodStatusTimeout)
 	for _, answers := range []bool{true, false} {
 		g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
 		g.say(t, model.BotStateWaitingInput, writeCall(sshConfig, "Host a\n", false))
 		hung, want := make(chan struct{}), 0.0
 		if answers {
-			want, quotaCapsTimeout = 1.5, time.Minute
+			want, PodStatusTimeout = 1.5, time.Minute
 		} else {
-			quotaCapsTimeout = 20 * time.Millisecond
+			PodStatusTimeout = 20 * time.Millisecond
 		}
 		g.sandbox.podStatus = func() model.PodVMStatus {
 			if !answers {

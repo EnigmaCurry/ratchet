@@ -492,7 +492,11 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
   them again and pair devices again.
 - **Upgrade notes, webhooks**: a webhook now needs a secret. Those that were created
-  without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret).
+  without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret). Also, a `secret_mode` other
+  than `bearer` and `hmac_sha256` is refused: see
+  [Webhooks with an unknown mode](#webhooks-with-an-unknown-mode). A new secret needs at
+  least 16 characters. Shorter ones that are stored keep working, and are named at each
+  start: see [Webhooks with a short secret](#webhooks-with-a-short-secret).
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -835,7 +839,7 @@ environment of the bots of deleted plain Pods.
 
 ## Webhooks without a secret
 
-Until 2026-12-25 a webhook could be created without a secret. The form in the web UI said
+In older versions a webhook could be created without a secret. The form in the web UI said
 that one would be generated if the field was empty, but none was. In mode HMAC-SHA256 anyone
 who knew the address could then sign a request and give the bot a prompt; in mode bearer
 token no delivery was accepted.
@@ -850,10 +854,36 @@ start and `ratchet doctor` name them if they are enabled:
 For each of them:
 
 - Look at what the bot did after its webhook messages, if others could know the address.
-- Delete the webhook in the **Webhooks** tab of the Pod and create it again with a secret, or
-  keep it and send one: `PUT /api/webhooks/<id>` with `{"secret_value": "..."}`. A good one
-  is the output of `openssl rand -hex 32`.
+- Enter a secret: **Edit** in the **Webhooks** tab of the Pod, or `PUT /api/webhooks/<id>` with
+  `{"secret_value": "..."}`. A good one is the output of `openssl rand -hex 32`.
 - Enter the same secret at the service that sends the deliveries.
+
+## Webhooks with an unknown mode
+
+In older versions the API stored any `secret_mode`. A webhook with another one than `bearer` or
+`hmac_sha256` never accepted a delivery, and still answers `401` to each. Now such a mode is
+refused with `400`, and the log of each start and `ratchet doctor` name the enabled webhooks
+that have one. Choose the mode that the sender uses: **Edit** in the **Webhooks** tab of the
+Pod, or `PUT /api/webhooks/<id>` with `{"secret_mode": "hmac_sha256"}`.
+
+## Webhooks with a short secret
+
+In older versions a secret could have any length. Now a new or changed one needs at least 16
+characters, or it is refused with `400`. Each letter, digit or sign counts as one, also one
+such as `é` (Unicode code points, not bytes). Spaces and invisible characters at the start
+and the end do not count, so a secret of only those is refused too.
+
+A shorter secret that is stored keeps working, and the other settings of its webhook can be
+changed without a new one. The log of each start and `ratchet doctor` name the enabled
+webhooks that have one, but not the secret. One that cannot be read is not judged.
+
+```text
+[WARN] webhook-secrets        1 webhook with a short secret (under 16 characters), which still works but is easier to guess: "github" (id 6f1c..., Pod 0b7e...). ...
+```
+
+Enter a longer one, such as the output of `openssl rand -hex 32`, with **Edit** in the
+**Webhooks** tab of the Pod, or with `PUT /api/webhooks/<id>` and `{"secret_value": "..."}`,
+and the same one at the service that sends the deliveries. Deliveries in between get `401`.
 
 ## Lost secrets key
 

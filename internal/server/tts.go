@@ -151,9 +151,7 @@ func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
 	if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil && s.isPodLocked(pod) {
 		updated.LatestReplySeq = 0
 	}
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 

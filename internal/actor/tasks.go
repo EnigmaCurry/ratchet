@@ -90,9 +90,7 @@ func (e *Engine) markTaskHoldsParentContext(ctx context.Context, pod model.Pod, 
 	bot.HoldsParentContext = true
 	if e.deps.Store != nil {
 		if err := e.deps.Store.SetTaskHoldsParentContext(ctx, bot.ID); err == nil {
-			if fresh, gerr := e.deps.Store.GetBot(ctx, bot.ID); gerr == nil {
-				e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: bot.ID, Payload: fresh})
-			}
+			e.publishBot(ctx, *bot)
 		}
 	}
 }
@@ -436,7 +434,7 @@ func (e *Engine) reopenTask(ctx context.Context, task model.Bot) (model.Bot, err
 			TaskTitle: displayTaskTitle(reopened),
 		})
 	}
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: reopened.ID, Payload: reopened})
+	e.publishBot(ctx, reopened)
 	return reopened, nil
 }
 
@@ -571,7 +569,7 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 		TaskMode:  task.EffectiveTaskMode(),
 		Summary:   description,
 	})
-	e.publish(model.SSEEvent{Type: "bot_created", PodID: pod.ID, BotID: task.ID, Payload: task})
+	PublishBot(ctx, e.deps.Hub, e.deps.Store, "bot_created", task, nil)
 
 	if prompt == "" {
 		// Blank user-created task: nothing to work on yet.
@@ -622,7 +620,7 @@ func (e *Engine) closeUnstartedTask(ctx context.Context, pod model.Pod, task mod
 	payload := model.TaskEventPayload{Action: model.TaskActionClosed, TaskID: task.ID, TaskTitle: displayTaskTitle(task), TaskMode: task.EffectiveTaskMode(), Summary: model.ArchivedTaskResult}
 	e.appendTaskEvent(ctx, pod, task, payload)
 	e.appendTaskEvent(ctx, pod, model.Bot{ID: task.ParentBotID}, payload)
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	e.publishBot(ctx, closed)
 }
 
 // CloseTask is a user-initiated silent task close (no parent notification),
@@ -691,7 +689,7 @@ func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts m
 	e.appendTaskEvent(ctx, pod, task, payload)
 	e.appendTaskEvent(ctx, pod, parent, payload)
 
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	e.publishBot(ctx, closed)
 	return closed, nil
 }
 
@@ -739,7 +737,7 @@ func (e *Engine) closeAndReport(ctx context.Context, pod model.Pod, task, parent
 	if err != nil {
 		return model.Bot{}, err
 	}
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	e.publishBot(ctx, closed)
 	return closed, nil
 }
 
@@ -1251,7 +1249,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 
 	// Notify live UI clients that the task transitioned to closed.
 	if closed, err := e.deps.Store.GetBot(ctx, tc.bot.ID); err == nil {
-		e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: closed.ID, Payload: closed})
+		e.publishBot(ctx, closed)
 	}
 
 	// Terminal: stop any further tool calls this turn. The turn's own context is

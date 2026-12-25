@@ -41,6 +41,12 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 	if model.NoWebhookSecret(wh.SecretValue) {
 		return model.Webhook{}, model.ErrWebhookNeedsSecret
 	}
+	if model.ShortWebhookSecret(wh.SecretValue) {
+		return model.Webhook{}, model.ErrWebhookSecretShort
+	}
+	if !model.KnownWebhookSecretMode(wh.SecretMode) {
+		return model.Webhook{}, model.ErrWebhookSecretMode
+	}
 	if wh.ID == "" {
 		wh.ID = newUUID()
 	}
@@ -124,25 +130,38 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	return whs, rows.Err()
 }
 
-// EnabledWebhooksWithoutSecret returns the enabled webhooks of existing Pods that an older
-// version stored without a secret, by slug. They accept no delivery.
-func (s *SQLiteStore) EnabledWebhooksWithoutSecret(ctx context.Context) ([]model.Webhook, error) {
+// WebhookFaults are the enabled webhooks of existing Pods that could not be stored like this
+// now, each kind by slug. One can be of two kinds.
+type WebhookFaults struct {
+	NoSecret, UnknownMode []model.Webhook // these accept no delivery
+	ShortSecret           []model.Webhook // but not none; these work
+}
+
+// WebhookFaults returns those that an older version stored. A secret that cannot be read is
+// not judged.
+func (s *SQLiteStore) WebhookFaults(ctx context.Context) (faults WebhookFaults, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE enabled != 0 AND pod_id IN (SELECT id FROM pods) ORDER BY slug`)
 	if err != nil {
-		return nil, err
+		return faults, err
 	}
 	defer rows.Close()
-	var whs []model.Webhook
 	for rows.Next() {
 		var wh model.Webhook
 		if err := s.scanWebhook(rows, &wh); err != nil {
-			return nil, err
+			return faults, err
 		}
-		if !wh.SecretUnreadable && model.NoWebhookSecret(wh.SecretValue) {
-			whs = append(whs, wh)
+		if wh.SecretUnreadable {
+			// not judged
+		} else if model.NoWebhookSecret(wh.SecretValue) {
+			faults.NoSecret = append(faults.NoSecret, wh)
+		} else if model.ShortWebhookSecret(wh.SecretValue) {
+			faults.ShortSecret = append(faults.ShortSecret, wh)
+		}
+		if !model.KnownWebhookSecretMode(wh.SecretMode) {
+			faults.UnknownMode = append(faults.UnknownMode, wh)
 		}
 	}
-	return whs, rows.Err()
+	return faults, rows.Err()
 }
 
 // EditWebhook writes the settings of a webhook that edit names, as model.Store says. One
@@ -195,6 +214,12 @@ func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(curr
 		if onlyEnabled := c == (model.WebhookChange{Enabled: c.Enabled}); enabled || !onlyEnabled {
 			return before, after, model.ErrWebhookNeedsSecret
 		}
+	}
+	if c.SecretValue != nil && model.ShortWebhookSecret(*c.SecretValue) {
+		return before, after, model.ErrWebhookSecretShort
+	}
+	if c.SecretMode != nil && !model.KnownWebhookSecretMode(*c.SecretMode) {
+		return before, after, model.ErrWebhookSecretMode
 	}
 	if len(columns.names) == 0 {
 		return before, before, tx.Commit()

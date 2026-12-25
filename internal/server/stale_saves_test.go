@@ -402,8 +402,8 @@ func TestWebhookSavesTogether(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	start := model.WebhookChange{Slug: new("hook"), TargetBotID: new("b1"), SecretMode: new("bearer"), SecretValue: new("secret-1"), PromptTemplate: new("p"), Enabled: new(true)}
-	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: "b1", SecretValue: "s"})
+	start := model.WebhookChange{Slug: new("hook"), TargetBotID: new("b1"), SecretMode: new("bearer"), SecretValue: new("secret-1-of-the-bot"), PromptTemplate: new("p"), Enabled: new(true)}
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: "b1", SecretMode: "bearer", SecretValue: "a-secret-for-tests"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,9 +417,9 @@ func TestWebhookSavesTogether(t *testing.T) {
 	}
 	requests := []string{
 		`{"target_bot_id":"b2"}`,
-		`{"target_bot_id":"b3","secret_value":"secret-3","secret_mode":"hmac_sha256"}`,
-		`{"target_bot_id":"b1","secret_value":"secret-1-new"}`,
-		`{"secret_value":"secret-1-new"}`,
+		`{"target_bot_id":"b3","secret_value":"secret-3-of-the-bot","secret_mode":"hmac_sha256"}`,
+		`{"target_bot_id":"b1","secret_value":"secret-1-new-of-the-bot"}`,
+		`{"secret_value":"secret-1-new-of-the-bot"}`,
 		`{"secret_mode":"hmac_sha256"}`,
 		`{"enabled":false}`,
 		`{"prompt_template":""}`,
@@ -466,7 +466,7 @@ func TestWebhookDeletedMeanwhile(t *testing.T) {
 	}
 	var ids []string
 	for _, slug := range []string{"one", "two"} {
-		wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: slug, PodID: pod.ID, TargetBotID: bot.ID, SecretValue: "s"})
+		wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: slug, PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "a-secret-for-tests"})
 		if err != nil {
 			t.Fatal(err)
 		}

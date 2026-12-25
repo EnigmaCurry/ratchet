@@ -1104,10 +1104,14 @@ type SkillMeta struct {
 }
 
 // PodVMStatus describes the live container state of a Pod's stateless sandbox.
+// PodStateUnknown is the state of a Pod whose sandbox did not answer in time. Only what the
+// server knows by itself, such as the lock, is in that status; the page keeps the rest that it has.
+const PodStateUnknown = "unknown"
+
 type PodVMStatus struct {
 	PodID            string  `json:"pod_id"`
 	PodSlug          string  `json:"pod_slug"`
-	State            string  `json:"state"` // reaped | booting | active | idle_grace
+	State            string  `json:"state"` // reaped | booting | active | idle_grace | locked | unknown
 	ContainerName    string  `json:"container_name"`
 	ContainerID      string  `json:"container_id,omitempty"`
 	Image            string  `json:"image"`
@@ -1643,7 +1647,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import, account_quota_updated
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered, pod_import, account_quota_updated, webhooks_changed
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`

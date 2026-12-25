@@ -212,11 +212,21 @@ func (s *Server) requireWebhookAccess(w http.ResponseWriter, r *http.Request, we
 		// A legacy Pod with no owner is reachable only by active admins, never
 		// by every tenant; everything else stays 404 to prevent probing.
 		if strings.TrimSpace(pod.OwnerUserID) != "" || !u.IsAdmin() {
-			writeError(w, http.StatusNotFound, "not found")
+			s.refuseWebhookChange(w, r, u, pod)
 			return model.Webhook{}, model.Pod{}, model.User{}, false
 		}
 	}
 	return wh, pod, u, true
+}
+
+// refuseWebhookChange answers a user who may not change the webhooks of pod. One who can see
+// them, as a viewer, is told why; to others the Pod does not exist.
+func (s *Server) refuseWebhookChange(w http.ResponseWriter, r *http.Request, u model.User, pod model.Pod) {
+	if sees, err := s.hasPodAccess(r.Context(), u, pod, model.PodRoleViewer); err != nil || !sees {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeError(w, http.StatusForbidden, "only an owner or an editor of this Pod can change its webhooks")
 }
 
 // writeAccessLookupError maps a missing target row to the same generic 404 body
@@ -726,6 +736,23 @@ func (s *Server) withPodAccess(minRole model.PodRole, h http.HandlerFunc) http.H
 			return
 		}
 		h(w, r)
+	}
+}
+
+// withPodWebhookAccess is withPodAccess for an editor, with the answer of refuseWebhookChange.
+func (s *Server) withPodWebhookAccess(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pod, u, ok := s.requirePodAccess(w, r, r.PathValue("podID"), model.PodRoleViewer)
+		if !ok {
+			return
+		}
+		if allowed, err := s.hasPodAccess(r.Context(), u, pod, model.PodRoleEditor); err != nil {
+			s.writeStoreError(w, err)
+		} else if !allowed {
+			s.refuseWebhookChange(w, r, u, pod)
+		} else {
+			h(w, r)
+		}
 	}
 }
 

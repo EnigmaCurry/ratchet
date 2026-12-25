@@ -399,7 +399,7 @@ func TestStage2SecRegression_D4_Gate409EnforcedEverywhere(t *testing.T) {
 		Slug:           "alice-hook",
 		TargetBotID:    bot.ID,
 		SecretMode:     "bearer",
-		SecretValue:    "wh-secret-123",
+		SecretValue:    "wh-secret-1234567",
 		PromptTemplate: "Hook fired: {{body}}",
 		Enabled:        true,
 	})
@@ -415,7 +415,7 @@ func TestStage2SecRegression_D4_Gate409EnforcedEverywhere(t *testing.T) {
 	}
 
 	reqGood := httptest.NewRequest(http.MethodPost, "/api/webhooks/"+wh.Slug, strings.NewReader(`{"ok":true}`))
-	reqGood.Header.Set("Authorization", "Bearer wh-secret-123")
+	reqGood.Header.Set("Authorization", "Bearer wh-secret-1234567")
 	recGood := httptest.NewRecorder()
 	srv.ServeHTTP(recGood, reqGood)
 	if recGood.Code != http.StatusConflict {

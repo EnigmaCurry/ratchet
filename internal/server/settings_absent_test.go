@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -190,19 +192,28 @@ func TestBashPolicySaveWithHungSandbox(t *testing.T) {
 	env.sb.onStatus = func() { asked <- struct{}{}; <-hung }
 	old := len(env.hub.events())
 	answers := make(chan *httptest.ResponseRecorder, 2)
-	for _, mode := range []string{"all", "off"} { // the second while the first waits
+	for i, mode := range []string{"all", "off"} { // the second while the first waits
 		go func() {
 			answers <- env.put("/api/pods/"+pod.ID+"/bash-approval-policy", `{"mode":"`+mode+`"}`)
 		}()
-		select {
-		case <-asked:
-		case rec := <-answers:
-			t.Fatalf("%s: answered before the sandbox was asked: %d %s", mode, rec.Code, rec.Body)
-		case <-time.After(20 * time.Second):
-			t.Fatalf("%s: the sandbox is not asked", mode)
+		if i == 0 {
+			select {
+			case <-asked:
+			case rec := <-answers:
+				t.Fatalf("answered before the sandbox was asked: %d %s", rec.Code, rec.Body)
+			case <-time.After(20 * time.Second):
+				t.Fatal("the sandbox is not asked")
+			}
 		}
-		if p, err := env.st.GetPod(t.Context(), pod.ID); err != nil || p.BashApprovalPolicy == nil || p.BashApprovalPolicy.Mode != mode {
-			t.Errorf("%s is not stored while the sandbox is asked: %+v, %v", mode, p.BashApprovalPolicy, err)
+		stored := func() bool {
+			p, err := env.st.GetPod(t.Context(), pod.ID)
+			return err == nil && p.BashApprovalPolicy != nil && p.BashApprovalPolicy.Mode == mode
+		}
+		for wait := 0; !stored(); wait++ {
+			if i == 0 || wait > 1000 || len(answers) > 0 {
+				t.Fatalf("%s is not stored while the sandbox is asked", mode)
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 	for range 2 {
@@ -310,5 +321,73 @@ func TestImageSettingsKeepWhatIsLeftOut(t *testing.T) {
 		if got := put(tc.body); got.ImageBaseURL != tc.url || got.ImageModel != tc.model || got.HasAPIKey != tc.key {
 			t.Errorf("%v: %+v", tc.body, got)
 		}
+	}
+}
+
+// TestPodLockedDuringSaveIsShownLocked: a Pod that is locked while its save waits for the
+// sandbox is not shown unlocked again by the event.
+func TestPodLockedDuringSaveIsShownLocked(t *testing.T) {
+	for path, body := range map[string]string{"/bash-approval-policy": `{"mode":"all"}`, "": `{"display_name":"Two"}`} {
+		b := newBootAPI(t)
+		pod := b.newPod(model.Pod{ID: "enc", Encrypted: true})
+		b.vt.UnlockPodWithDEK(pod, make([]byte, 32))
+		b.do("owner", http.MethodPut, "/api/pods/enc", `{"env":{"KEY":"sesame"}}`, http.StatusOK)
+		b.sb.onStatus = func() { b.vt.LockPod("enc") }
+		events, stop := b.hub.Subscribe()
+		b.do("owner", http.MethodPut, "/api/pods/enc"+path, body, http.StatusOK)
+		seen := false
+		for len(events) > 0 {
+			if p, ok := (<-events).Payload.(model.Pod); ok {
+				seen = true
+				if !p.Locked || p.Env["KEY"] == "sesame" {
+					t.Errorf("%q: locked %v, env %v", path, p.Locked, p.Env)
+				}
+			}
+		}
+		stop()
+		if !seen {
+			t.Errorf("%q: no event with the Pod", path)
+		}
+	}
+}
+
+// TestTemperatureRange: a temperature that no server of models takes is refused, 0 is the
+// model's default, and one that an older version stored keeps no other setting from being saved.
+func TestTemperatureRange(t *testing.T) {
+	env := newStaleEnv(t)
+	pod := env.makePod(t, "p")
+	bot := env.makeBot(t, pod, "b")
+	path := "/api/bots/" + bot.ID
+	stored := func() float64 {
+		b, err := env.st.GetBot(t.Context(), bot.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.Temperature
+	}
+	for i, c := range []struct {
+		sent string
+		ok   bool
+	}{{"0.4", true}, {"-0.1", false}, {"2.01", false}, {"1e300", false}, {"2", true}, {"0", true}} {
+		before := stored()
+		put := env.put(path, `{"temperature":`+c.sent+`}`)
+		post := env.do(t, http.MethodPost, "/api/pods/"+pod.ID+"/bots", fmt.Sprintf(`{"name":"n%d","temperature":%s}`, i, c.sent))
+		want := before
+		if c.ok {
+			want, _ = strconv.ParseFloat(c.sent, 64)
+		}
+		if (put.Code == http.StatusOK) != c.ok || (post.Code == http.StatusCreated) != c.ok || stored() != want {
+			t.Errorf("%s: %d, %d, stored %v", c.sent, put.Code, post.Code, stored())
+		}
+		if !c.ok && (put.Code != http.StatusBadRequest || post.Code != http.StatusBadRequest || !strings.Contains(put.Body.String(), "from 0 to 2, and 0 means")) {
+			t.Errorf("%s: %d %s, %d", c.sent, put.Code, put.Body, post.Code)
+		}
+	}
+	old := 5.0
+	if _, _, err := env.st.EditBot(t.Context(), bot.ID, func(model.Bot) (model.BotChange, error) { return model.BotChange{Temperature: &old}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if rec := env.put(path, `{"temperature":5,"description":"x"}`); rec.Code != http.StatusOK || stored() != 5 {
+		t.Errorf("%d %s", rec.Code, rec.Body)
 	}
 }

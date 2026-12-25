@@ -19,7 +19,7 @@ func TestPodLimitsModuleNodeTests(t *testing.T) {
 		"/app.js": {`from "/podlimits.js";`,
 			`<span data-limit-hint="cpu">${esc(limitHint(p, me, "cpu"))}</span>`,
 			`<span data-limit-hint="memory">${esc(limitHint(p, me, "memory"))}</span>`,
-			"    pod.vm_status = p;\n    syncPodSettingsHints();",         // an event
+			"    takeVMStatus(pod, p);\n    syncPodSettingsHints();",      // an event
 			"    forgetPreviewOfGonePods();\n    syncPodSettingsHints();", // refreshPods
 			"syncLLMGateUI();\n  syncPodSettingsHints();",                 // updateMe
 			`"account_quota_updated":

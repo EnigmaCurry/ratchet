@@ -449,7 +449,7 @@ func TestSecurityInterviewSkipAndAnswerFromNonHumanKeepTaintAndHop(t *testing.T)
 		bot, _ := h.st.CreateBot(ctx, model.Bot{ID: "b-launder1", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-l1"})
 		wh, _ := h.st.CreateWebhook(ctx, model.Webhook{
 			PodID: pod.ID, TargetBotID: bot.ID, Slug: "wh-l1",
-			SecretMode: "bearer", SecretValue: "tok", PromptTemplate: "hook: {{payload}}", Enabled: true,
+			SecretMode: "bearer", SecretValue: "a-secret-for-tests", PromptTemplate: "hook: {{payload}}", Enabled: true,
 		})
 
 		h.llm.byModel["m-l1"] = []model.ChatResponse{
@@ -494,7 +494,7 @@ func TestSecurityInterviewSkipAndAnswerFromNonHumanKeepTaintAndHop(t *testing.T)
 		bot, _ := h.st.CreateBot(ctx, model.Bot{ID: "b-launder2", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-l2"})
 		wh, _ := h.st.CreateWebhook(ctx, model.Webhook{
 			PodID: pod.ID, TargetBotID: bot.ID, Slug: "wh-l2",
-			SecretMode: "bearer", SecretValue: "tok", PromptTemplate: "hook: {{payload}}", Enabled: true,
+			SecretMode: "bearer", SecretValue: "a-secret-for-tests", PromptTemplate: "hook: {{payload}}", Enabled: true,
 		})
 
 		h.llm.byModel["m-l2"] = []model.ChatResponse{
@@ -585,7 +585,7 @@ func TestSecurityInterviewSkipAndAnswerFromNonHumanKeepTaintAndHop(t *testing.T)
 		bot, _ := h.st.CreateBot(ctx, model.Bot{ID: "b-launder4", PodID: pod.ID, Name: "b1", DisplayName: "B1", Model: "m-l4"})
 		wh, _ := h.st.CreateWebhook(ctx, model.Webhook{
 			PodID: pod.ID, TargetBotID: bot.ID, Slug: "wh-l4",
-			SecretMode: "bearer", SecretValue: "tok", PromptTemplate: "hook: {{payload}}", Enabled: true,
+			SecretMode: "bearer", SecretValue: "a-secret-for-tests", PromptTemplate: "hook: {{payload}}", Enabled: true,
 		})
 
 		h.llm.byModel["m-l4"] = []model.ChatResponse{

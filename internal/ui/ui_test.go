@@ -3569,7 +3569,7 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 	ttsPronJS := sliceSection("const DEFAULT_TTS_PRONUNCIATIONS =", "async function handleFormSubmit(form)")
 	logsModalJS := sliceSection("async function openLogsModal()", "async function clearLogs()")
 	destroyTmuxJS := sliceSection("function openDestroyPodTerminalModal(pod)", "async function stopPodTerminal(pod)")
-	recreateWorkspaceJS := sliceSection("async function recreatePodWorkspace(id)", "async function setBotArchived(botId, archived, opts = {})")
+	recreateWorkspaceJS := sliceSection("// takeVMStatus makes", "function handleCheckpointCreated(ev)") + sliceSection("async function recreatePodWorkspace(id)", "async function setBotArchived(botId, archived, opts = {})")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -8504,7 +8504,7 @@ func TestTaskCreateEditAndBotUpdatedVM(t *testing.T) {
 	updateSection := sliceSection("async function updateTaskById(taskId, fields)", "async function deleteTaskById(taskId)")
 	editSection := sliceSection("function openEditTaskModal(task)", "function taskCloseAction(")
 	slashSection := sliceSection("async function runTaskCommand(args, ctx)", "async function runInterviewCommand(args, ctx)")
-	botUpdatedSection := sliceSection("function handleBotUpdated(ev)", "function handleBotDeleted(ev)")
+	botUpdatedSection := sliceSection("// takeTaskRecord puts what the server sent", "function handleBotDeleted(ev)")
 	taskTitleSection := sliceSection("function taskTitle(t)", "// Human label for any bot or task")
 
 	script := `

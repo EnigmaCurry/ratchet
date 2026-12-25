@@ -36,7 +36,7 @@ import {
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
   leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, isFollowedName, dropFollowedName,
-  noteEvent, withEvents, latestAnswer,
+  noteEvent, noteGone, withEvents, latestAnswer,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -3950,7 +3950,7 @@ function isPodLocked(pod) {
   if (!pod || !pod.encrypted) return false;
   const vm = pod.vm_status || {};
   if (vm.state === "locked" || vm.locked === true) return true;
-  if (vm.locked === false && (vm.state === "reaped" || vm.state === "active" || vm.state === "idle_grace" || vm.state === "booting")) {
+  if (vm.locked === false && (vm.state === "reaped" || vm.state === "active" || vm.state === "idle_grace" || vm.state === "booting" || vm.state === "unknown")) {
     return false;
   }
   return Boolean(pod.locked);
@@ -4275,6 +4275,9 @@ function vmPill(vm, pod) {
     return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
   }
   if (s === "reaped") return "";
+  if (s === "unknown") {
+    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="Not known whether this Pod runs: the sandbox does not answer" aria-label="Pod state unknown — open live top">\u2753</button></span>`;
+  }
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
   const cname = (vm && vm.container_name) || "—";
@@ -4282,7 +4285,7 @@ function vmPill(vm, pod) {
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
-  const tip = `Container: ${cname}\nState: ${s}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const tip = `Container: ${cname}\nState: ${s}${vm.stale ? " (last known: the sandbox does not answer)" : ""}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
   return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button></span>`;
 }
@@ -4296,10 +4299,13 @@ function podTerminalButton(pod) {
   const vm = pod.vm_status || null;
   if (isPodLocked(pod) || (vm && vm.state === "locked")) return "";
   const running = Boolean(vm && vm.tmux_active);
+  const unknown = !running && Boolean(vm && vm.state === "unknown");
   const tip = running
     ? "Pod terminal: running (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one"
+    : unknown
+    ? "Pod terminal: not known whether it runs — click to open a terminal tile, Shift+click for a new one"
     : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
-  const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
+  const label = running ? "Open Pod terminal (running)" : unknown ? "Open Pod terminal (state unknown)" : "Open Pod terminal (not running)";
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
 }
 
@@ -22508,6 +22514,14 @@ function webhookURL(slug) {
   return `${location.origin}/api/webhooks/${slug}`;
 }
 
+const WEBHOOK_MODES = [["bearer", "Bearer token"], ["hmac_sha256", "HMAC-SHA256"]];
+
+// webhookModeOptions has the modes, and the one of an old webhook if there is none such.
+function webhookModeOptions(mode) {
+  const old = WEBHOOK_MODES.some(([value]) => value === mode) ? [] : [[mode, `unknown: ${mode || "none"}`]];
+  return [...old, ...WEBHOOK_MODES].map(([value, label]) => `<option value="${escAttr(value)}" ${value === mode ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+
 async function loadPodWebhooksPane(podId, root) {
   const pane = root.querySelector('[data-pane="webhooks"]');
   if (!pane) return;
@@ -22516,40 +22530,155 @@ async function loadPodWebhooksPane(podId, root) {
     pane.innerHTML = '<div class="muted small">Incoming webhooks are disabled for encrypted Pods.</div>';
     return;
   }
+  pane.dataset.podId = podId;
+  const nth = (pane._asked = (pane._asked || 0) + 1);
+  let whs;
   try {
-    const whs = await api(`/api/pods/${podId}/webhooks`);
+    whs = (await api(`/api/pods/${podId}/webhooks`)) || [];
+  } catch (e) {
+    if (nth !== pane._asked) return;
+    const list = pane.querySelector("[data-webhook-list]");
+    if (list) toast(e.message, "error"); // what is being written stays
+    else pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+    return;
+  }
+  if (nth !== pane._asked) return; // a newer list is under way
+  if (!pane.querySelector("[data-webhook-list]")) {
     pane.innerHTML = `
       <form data-form="webhook" data-pod-id="${escAttr(podId)}" style="margin-bottom:16px">
         <div class="field-row">
           ${field("Target bot", `<select name="target_bot_id">${botOptions(podId)}</select>`)}
-          ${field("Secret mode", `<select name="secret_mode"><option value="bearer">Bearer token</option><option value="hmac_sha256">HMAC-SHA256</option></select>`)}
+          ${field("Secret mode", `<select name="secret_mode">${webhookModeOptions("bearer")}</select>`)}
         </div>
         <div class="field-row">
           ${field("Slug", `<input type="text" name="slug" placeholder="github">`)}
-          ${field("Secret value", `<input type="text" name="secret_value" placeholder="required: the sender needs it too">`)}
+          ${field("Secret value", `<input type="text" name="secret_value" placeholder="required: the sender needs it too">`, "At least 16 characters, for example what <code>openssl rand -hex 32</code> prints")}
         </div>
         ${field("Prompt template", `<textarea name="prompt_template" rows="2" placeholder="Webhook payload:\n{{body}}"></textarea>`)}
         <button type="submit" class="btn primary small">Create webhook</button>
       </form>
-      <div class="list">
-        ${(whs || [])
-          .map(
-            (wh) => `
-          <div class="list-item">
+      <div data-webhook-edit></div>
+      <div class="list" data-webhook-list></div>`;
+  }
+  pane._webhooks = whs;
+  const mayEdit = isPodEditorOrOwner(state.pods.find((x) => x.id === podId));
+  const create = pane.querySelector('form[data-form="webhook"]');
+  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) closeWebhookEdit(pane);
+  create.hidden = !mayEdit || Boolean(pane.querySelector('form[data-form="webhook-edit"]'));
+  const html =
+    (mayEdit ? "" : `<div class="muted small">Only an owner or an editor of this Pod can change its webhooks.</div>`) +
+    (whs
+      .map(
+        (wh) => `
+          <div class="list-item webhook-item">
             <div class="grow">
               <div class="title">${esc(wh.slug)}</div>
               <div class="sub">→ ${esc(botNameById(wh.target_bot_id))} · ${esc(wh.secret_mode)} · ${wh.enabled ? "enabled" : "disabled"}</div>
               <div class="sub mono">${esc(webhookURL(wh.slug))}</div>
             </div>
-            <button class="btn small ghost" data-action="copy-webhook" data-url="${escAttr(webhookURL(wh.slug))}">Copy URL</button>
-            <button class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>
+            ${mayEdit ? `<button type="button" class="btn small" data-action="edit-webhook" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook ${escAttr(wh.slug)}">Edit</button>` : ""}
+            <button type="button" class="btn small ghost" data-action="copy-webhook" data-url="${escAttr(webhookURL(wh.slug))}">Copy URL</button>
+            ${mayEdit ? `<button type="button" class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>` : ""}
           </div>`
-          )
-          .join("") || `<div class="muted small">No webhooks yet.</div>`}
-      </div>`;
-  } catch (e) {
-    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+      )
+      .join("") || `<div class="muted small">No webhooks yet.</div>`);
+  const list = pane.querySelector("[data-webhook-list]");
+  if (pane._listHTML !== html) {
+    const had = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+    list.innerHTML = pane._listHTML = html;
+    const again = had && had.webhookId && list.querySelector(`[data-action="${had.action}"][data-webhook-id="${CSS.escape(had.webhookId)}"]`);
+    if (again) again.focus({ preventScroll: true });
   }
+  followWebhookEdit(pane);
+}
+
+function webhookEditHTML(wh) {
+  return `
+    <form data-form="webhook-edit" class="webhook-edit" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook">
+      <div class="field-row">
+        ${field("Slug", `<input type="text" id="webhook-edit-slug" name="slug" value="${escAttr(wh.slug)}">`, "The last part of its address: a sender needs the new one")}
+        ${field("Secret mode", `<select id="webhook-edit-mode" name="secret_mode">${webhookModeOptions(wh.secret_mode)}</select>`)}
+      </div>
+      ${field("New secret", `<input type="password" id="webhook-edit-secret" name="secret_value" autocomplete="new-password" placeholder="blank keeps the saved one">`, "At least 16 characters. The saved secret is not shown. An old webhook can be without one: it refuses every delivery until you enter one here")}
+      ${field("Prompt template", `<textarea id="webhook-edit-prompt" name="prompt_template" rows="3" placeholder="Webhook payload:\n{{body}}">${"\n" + esc(wh.prompt_template)}</textarea>`)}
+      <div class="field"><label class="check-row"><input type="checkbox" name="enabled" ${wh.enabled ? "checked" : ""}><span>Enabled</span></label></div>
+      <div class="field"><div class="hint" data-webhook-status role="status"></div></div>
+      <button type="submit" class="btn primary small">Save webhook</button>
+      <button type="button" class="btn small ghost" data-action="cancel-webhook-edit">Cancel</button>
+    </form>`;
+}
+
+// The form to edit a webhook stands in for the one to create one, in the Webhooks tab of the
+// Pod's dialog, whose other tabs keep what was changed in them.
+function editWebhook(id, pane = $('#modal-root [data-pane="webhooks"]')) {
+  const wh = pane && (pane._webhooks || []).find((x) => x.id === id);
+  if (!wh) return;
+  const slot = pane.querySelector("[data-webhook-edit]");
+  slot.innerHTML = webhookEditHTML(wh);
+  pane.querySelector('form[data-form="webhook"]').hidden = true;
+  const form = slot.querySelector("form");
+  noteShown(form);
+  form.scrollIntoView({ block: "nearest" });
+  form.querySelector('[name="slug"]').focus({ preventScroll: true });
+}
+
+function closeWebhookEdit(pane = $('#modal-root [data-pane="webhooks"]')) {
+  if (!pane) return;
+  const id = (pane.querySelector('form[data-form="webhook-edit"]') || { dataset: {} }).dataset.webhookId;
+  pane.querySelector("[data-webhook-edit]").innerHTML = "";
+  pane.querySelector('form[data-form="webhook"]').hidden = false;
+  const btn = [...pane.querySelectorAll('[data-action="edit-webhook"]')].find((el) => el.dataset.webhookId === id);
+  if (btn) btn.focus({ preventScroll: true });
+}
+
+// followWebhookEdit shows in the open form what others saved, but for what was changed here.
+function followWebhookEdit(pane) {
+  const form = pane.querySelector('form[data-form="webhook-edit"]');
+  if (!form || form._saving) return;
+  const wh = pane._webhooks.find((x) => x.id === form.dataset.webhookId);
+  if (!wh) {
+    closeWebhookEdit(pane);
+    toast("This webhook was deleted", "warn");
+    return;
+  }
+  const fresh = document.createElement("template");
+  fresh.innerHTML = webhookEditHTML(wh);
+  followRecord(form, fresh.content, { active: document.activeElement });
+}
+
+async function saveWebhook(form) {
+  if (form._saving) return;
+  const pane = form.closest('[data-pane="webhooks"]');
+  const say = (text, isError) => {
+    const el = form.querySelector("[data-webhook-status]");
+    el.textContent = text;
+    el.style.color = isError ? "var(--danger, #e5484d)" : "";
+  };
+  // Only what was changed here: another field can have waited for the caret to leave it.
+  const body = Object.fromEntries(touched(form).map((el) => [el.name, el.type === "checkbox" ? el.checked : el.name === "prompt_template" ? el.value : el.value.trim()]));
+  if (body.secret_value === "") { // an empty field is not touched
+    return say("Not saved: the new secret is only spaces. Enter one of at least 16 characters, or empty the field to keep the saved one", true);
+  }
+  if (body.slug === "") return say("Slug is required", true);
+  if (!Object.keys(body).length) return say("Nothing was changed");
+  const btn = form.querySelector('[type="submit"]');
+  form._saving = btn.disabled = true;
+  say("Saving…");
+  try {
+    await api(`/api/webhooks/${form.dataset.webhookId}`, { method: "PUT", body });
+    toast("Webhook saved", "ok");
+    if (form.isConnected) closeWebhookEdit(pane);
+  } catch (e) {
+    say(`Not saved: ${e.message}`, true);
+  } finally {
+    form._saving = btn.disabled = false;
+  }
+  if (pane.isConnected) void loadPodWebhooksPane(pane.dataset.podId, $("#modal-root"));
+}
+
+function handleWebhooksChanged(ev) {
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if (pane && ev.pod_id && pane.dataset.podId === ev.pod_id) void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
 }
 
 function renderSkillChecks(skills) {
@@ -23263,7 +23392,7 @@ function openBotModal(existing, podId, opts = {}) {
           <div class="hint">When a task runs on a different model endpoint from this bot, parent snapshots, read_parent_history, list_tasks, and sibling read_task are withheld by default (MEMORY.md and workspace files stay available). Enable to send parent history across endpoints.</div>
         </div>
         <div class="field-row">
-          ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${isNew ? 0.7 : b.temperature > 0 ? escAttr(String(b.temperature)) : ""}" placeholder="the model's default">`, "Leave blank for the default of the model's server")}
+          ${field("Temperature", `<input type="number" name="temperature" min="0" max="2" step="0.1" value="${isNew ? 0.7 : b.temperature > 0 ? escAttr(String(b.temperature)) : ""}" placeholder="the model's default">`, "From 0 to 2. Blank or 0 means the model's default")}
           ${field("Context window", `<input type="number" name="context_window" min="0" value="${b.context_window > 0 ? escAttr(String(b.context_window)) : ""}" placeholder="inherit from model (default 262144)">`, "Leave blank or 0 to inherit the resolved model's context window")}
         </div>
       </div>
@@ -24713,7 +24842,7 @@ function applyUnlockedPodState(podId, res) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) {
     pod.locked = false;
-    if (res && res.vm_status) pod.vm_status = res.vm_status;
+    if (res && res.vm_status) takeVMStatus(pod, res.vm_status);
     else if (pod.vm_status) {
       pod.vm_status.locked = false;
       if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
@@ -24724,13 +24853,15 @@ function applyUnlockedPodState(podId, res) {
   persistClosedPods();
 
   // Re-fetch the unlocked Pod's decrypted env_json, bot env_json, and latest_reply_seq.
-  void api(`/api/pods/${encodeURIComponent(podId)}`)
-    .then((fresh) => {
+  void withEvents(() => api(`/api/pods/${encodeURIComponent(podId)}`))
+    .then(({ answer: fresh, events }) => {
       const pNow = state.pods.find((p) => p.id === podId);
       if (!pNow || !fresh || isPodLocked(pNow)) return;
-      pNow.env = fresh.env || {};
+      const event = events.get(podId);
+      if (!event || event.locked) pNow.env = fresh.env || {}; // else the event has it
       if (Array.isArray(fresh.bots)) {
         pNow.bots = fresh.bots;
+        takeListedBots(pNow, events);
         for (const b of pNow.bots) {
           applyBotState(b.id, b.state, b.current_activity, b.state_seq);
           for (const t of nestedTasks(b)) applyBotState(t.id, t.state, t.current_activity, t.state_seq);
@@ -24841,7 +24972,7 @@ async function lockPod(podId) {
   try {
     const st = await api(`/api/pods/${encodeURIComponent(podId)}/lock`, { method: "POST" });
     pod.locked = true;
-    if (st) pod.vm_status = st;
+    if (st) takeVMStatus(pod, st);
     purgeLockedPodClientState(podId);
     const ws = state.workspaceByPod.get(podId);
     if (ws) {
@@ -26098,11 +26229,17 @@ async function refreshPods() {
     const { answer: data, events } = await withEvents(() => api("/api/pods"));
     if (nth < state.podListShown) return; // an older list, with Pods that are gone
     state.podListShown = nth;
+    const had = new Map(state.pods.map((p) => [p.id, p]));
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     for (const p of state.pods) {
+      const old = had.get(p.id);
+      if (old && p.vm_status && p.vm_status.state === "unknown") {
+        for (const name of ["quota_cpu_cap", "quota_memory_cap_mb"]) p[name] = old[name];
+      }
+      takeVMStatus(p, p.vm_status, old && old.vm_status);
       if (isPodLocked(p)) continue;
       if (events.has(p.id)) takeRecord(p, events.get(p.id), POD_FIELDS);
-      for (const b of p.bots || []) if (events.has(b.id)) takeRecord(b, events.get(b.id), BOT_FIELDS);
+      takeListedBots(p, events);
     }
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
@@ -26283,12 +26420,13 @@ async function loadThread(botId, opts = {}) {
   try {
     const beforeSeq = opts.older ? thread.beforeSeq : 0;
     if (!opts.older) askApprovals(thread);
+    const pauses = thread.budgetPauseEvents;
     const res = await api(`/api/bots/${botId}/messages?before_seq=${encodeURIComponent(beforeSeq)}&limit=100`);
     const msgs = res.messages || [];
     const cps = res.checkpoints || [];
     thread.pausedEvents = res.paused_events || [];
     if (!opts.older) {
-      thread.budgetPause = res.budget_pause || null;
+      if (thread.budgetPauseEvents === pauses) thread.budgetPause = res.budget_pause || null; // else an event is newer
       takeLoadedApprovals(thread, res.pending_approvals);
     }
     if (opts.older) {
@@ -26951,7 +27089,7 @@ async function resetVM(podId) {
     const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
     const pod = state.pods.find((x) => x.id === podId);
     if (pod && st) {
-      pod.vm_status = st;
+      takeVMStatus(pod, st);
       renderSidebar();
     }
     if (podTop.podId === podId && st) {
@@ -27180,7 +27318,7 @@ async function purgePodHistoryClientState(id, opts = {}) {
 
   // Pod-level server-truth: fresh vm_status, and each parent bot starts over
   // with zero child tasks and a clean checkpoint/sequence.
-  if (vmStatus) pod.vm_status = vmStatus;
+  if (vmStatus) takeVMStatus(pod, vmStatus);
   for (const b of pod.bots || []) {
     b.tasks = [];
     b.state = "sleeping";
@@ -27942,7 +28080,10 @@ async function runBotAutosave(st) {
     return;
   }
   const body = changedSettings(now, st.saved);
+  const zero = now.temperature === 0 && Number((st.form.querySelector('[name="temperature"]') || {}).value || NaN) === 0;
+  const saved = zero ? "Saved. Temperature 0 means the model's default" : "Saved";
   if (!Object.keys(body).length) {
+    if (zero && botAutosave === st) setBotAutosaveStatus(saved);
     noteShown(st.form);
     return;
   }
@@ -28000,7 +28141,7 @@ async function runBotAutosave(st) {
     // Clear any prior inline policy refusal banner once a save of the models succeeds.
     const policyErrEl = Object.keys(BOT_MODEL_FIELDS).some((key) => key in body) && st.form && st.form.querySelector ? st.form.querySelector("#bot-task-policy-error") : null;
     if (policyErrEl) { policyErrEl.hidden = true; policyErrEl.textContent = ""; }
-    if (botAutosave === st) setBotAutosaveStatus("Saved");
+    if (botAutosave === st) setBotAutosaveStatus(saved);
   } catch (e) {
     let errText = e.message || String(e);
     if (e && (e.status === 403 || e.status === 409 || e.status === 423) && Object.keys(BOT_MODEL_FIELDS).some((key) => key in body)) {
@@ -28106,6 +28247,7 @@ async function createWebhook(form) {
   try {
     const wh = await api(`/api/pods/${podId}/webhooks`, { method: "POST", body });
     toast(`Webhook created: ${webhookURL(wh.slug)}`, "ok");
+    form.reset();
     loadPodWebhooksPane(podId, $("#modal-root"));
   } catch (e) {
     toast(e.message, "error");
@@ -32643,6 +32785,7 @@ async function handleFormSubmit(form) {
   if (kind === "task-reopen-confirm") return submitReopenTaskConfirm(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
+  if (kind === "webhook-edit") return saveWebhook(form);
   if (kind === "install-skill") return installSkill(form);
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
@@ -38535,6 +38678,7 @@ function isPodPreviewMobileDevice(preset) {
 }
 
 function isPodPreviewPodSleeping(pod) {
+  if (pod && pod.vm_status && pod.vm_status.stale) return false; // it was, and nobody knows now
   const st =
     pod && pod.vm_status && typeof pod.vm_status.state === "string"
       ? pod.vm_status.state.trim().toLowerCase()
@@ -41618,7 +41762,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "account_quota_updated", "llm_budget_notice"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_budget_pause", "bot_created", "bot_updated", "bot_deleted", "pod_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered", "pod_import", "pod_history_reset", "account_llm_updated", "account_quota_updated", "llm_budget_notice", "webhooks_changed"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -41631,6 +41775,7 @@ function handleSSEEvent(data) {
     return;
   }
   if (ev && ["bot_created", "bot_updated", "pod_updated"].includes(ev.type)) noteEvent(ev.payload);
+  if (ev && ev.type === "bot_deleted") noteGone(ev.bot_id || (ev.payload && ev.payload.id));
   switch (ev && ev.type) {
     case "connected":
       handleSSEConnected(ev);
@@ -41711,6 +41856,9 @@ function handleSSEEvent(data) {
     case "llm_budget_notice":
       handleLLMBudgetNoticeEvent(ev);
       break;
+    case "webhooks_changed":
+      handleWebhooksChanged(ev);
+      break;
   }
 }
 
@@ -41719,6 +41867,7 @@ function handleBotBudgetPauseEvent(ev) {
   if (!botId) return;
   const p = (ev && ev.payload) || {};
   const thread = getThread(botId);
+  thread.budgetPauseEvents = (thread.budgetPauseEvents || 0) + 1;
   if (p.paused) {
     let label = "shared model";
     if (p.llm_model_id && accountLLMCache) {
@@ -42169,6 +42318,37 @@ function handleBotCreated(ev) {
   refreshOpenPodBotsPane();
 }
 
+// takeTaskRecord puts what the server sent of a task into bot.
+function takeTaskRecord(bot, sent) {
+  // Task mutation: only task-identity/lifecycle/live fields change; never
+  // overwrite the parent bot's nested roster or the task's frozen context.
+  for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "holds_parent_context", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    if (sent[key] !== undefined) bot[key] = sent[key];
+  }
+  // task_title / task_description (+ *_manual) are omitted when empty, so a
+  // full task record without them means they were cleared.
+  Object.assign(bot, taskMetadataFromRecord(sent));
+}
+
+// takeListedBots makes the bots of pod, which were fetched with withEvents, as they are by
+// now: changed, created or deleted while the answer was under way.
+function takeListedBots(pod, events) {
+  const now = (bots) => (bots || []).filter((b) => !events.gone.has(b.id));
+  pod.bots = now(pod.bots);
+  const listed = new Set();
+  for (const b of pod.bots) {
+    listed.add(b.id);
+    if (events.has(b.id)) takeRecord(b, events.get(b.id), BOT_FIELDS);
+    if (!b.tasks) continue;
+    b.tasks = now(b.tasks);
+    for (const t of b.tasks) {
+      listed.add(t.id);
+      if (events.has(t.id)) takeTaskRecord(t, events.get(t.id));
+    }
+  }
+  for (const [id, record] of events) if (record.pod_id === pod.id && !listed.has(id)) upsertBotOrTaskInPods(record);
+}
+
 function handleBotUpdated(ev) {
   const botId = ev.bot_id || (ev.payload && ev.payload.id);
   const payload = ev.payload || {};
@@ -42176,14 +42356,7 @@ function handleBotUpdated(ev) {
   const bot = findBot(botId);
   if (!bot) return;
   if (isTaskBot(bot)) {
-    // Task mutation: only task-identity/lifecycle/live fields change; never
-    // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "holds_parent_context", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
-      if (payload[key] !== undefined) bot[key] = payload[key];
-    }
-    // task_title / task_description (+ *_manual) are omitted when empty, so a
-    // full task payload without them means they were cleared.
-    Object.assign(bot, taskMetadataFromRecord(payload));
+    takeTaskRecord(bot, payload);
     const parent = findParentBot(bot.id);
     if (parent && Array.isArray(parent.tasks)) parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
   } else {
@@ -42269,7 +42442,7 @@ function handlePodVMStatus(ev) {
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
-    pod.vm_status = p;
+    takeVMStatus(pod, p);
     syncPodSettingsHints();
     // The Pod's image went from awaiting approval to approved (or reset): a
     // reopen parked on it retries. Only on that transition, never on any
@@ -42333,6 +42506,34 @@ function handlePodVMStatus(ev) {
     const nowTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux);
   }
+}
+
+// takeVMStatus makes vm the status of pod. If the sandbox did not answer the server, the page
+// keeps the last known one (was), but for what the server knows by itself, and asks again.
+function takeVMStatus(pod, vm, was = pod.vm_status) {
+  pod.vm_status = vm;
+  if (!vm || vm.state !== "unknown") return;
+  if (was && was.state !== "unknown" && was.state !== "locked") {
+    const { encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined } = vm;
+    pod.vm_status = { ...was, encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined, stale: true };
+  }
+  askForVMStatusLater();
+}
+
+const vmStatusUnknown = (pod) => Boolean(pod && pod.vm_status && (pod.vm_status.stale || pod.vm_status.state === "unknown"));
+
+let vmStatusTimer = 0;
+function askForVMStatusLater() {
+  if (vmStatusTimer) return;
+  vmStatusTimer = setTimeout(async () => {
+    const list = state.pods.some(vmStatusUnknown) ? await api("/api/pods").catch(() => []) : [];
+    vmStatusTimer = 0;
+    for (const { id, vm_status: vm } of Array.isArray(list) ? list : []) {
+      // An event can have told it meanwhile.
+      if (vm && vm.state !== "unknown" && vmStatusUnknown(state.pods.find((p) => p.id === id))) handlePodVMStatus({ pod_id: id, payload: vm });
+    }
+    if (state.pods.some(vmStatusUnknown)) askForVMStatusLater();
+  }, 10000);
 }
 
 function handleCheckpointCreated(ev) {
@@ -43772,6 +43973,12 @@ document.addEventListener("click", (e) => {
     }
     case "copy-webhook":
       copyToClipboard(el.dataset.url);
+      break;
+    case "edit-webhook":
+      editWebhook(el.dataset.webhookId);
+      break;
+    case "cancel-webhook-edit":
+      closeWebhookEdit();
       break;
     case "delete-webhook":
       deleteWebhook(el.dataset.webhookId);

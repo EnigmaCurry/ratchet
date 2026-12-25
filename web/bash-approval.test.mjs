@@ -152,14 +152,15 @@ function chat(api, thread = { messages: [], checkpoints: [], loaded: false, load
     getThread: () => thread, document: { hidden: false },
   };
   const page = new Proxy(env, { has: (_t, k) => typeof k === "string" && !(k in globalThis && !(k in env)), get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : () => null) });
-  const src = ["loadThread", "handleMessageCreated", "dropPendingBashApproval"].map((name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(appJS)[0]).join("\n");
-  const fns = new Function("page", `with (page) { ${src}\nreturn { loadThread, handleMessageCreated, dropPendingBashApproval }; }`)(page);
+  const src = ["loadThread", "handleMessageCreated", "dropPendingBashApproval", "handleBotBudgetPauseEvent"].map((name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(appJS)[0]).join("\n");
+  const fns = new Function("page", `with (page) { ${src}\nreturn { loadThread, handleMessageCreated, dropPendingBashApproval, handleBotBudgetPauseEvent }; }`)(page);
   const event = (seq, event_type, content) => ({ seq, event_type, role: "system", content: JSON.stringify(content) });
   const p = {
     thread,
     prompt: (id, seq) => event(seq, "bash_approval_prompt", { id, command: "make" }),
     decision: (id, seq) => event(seq, "bash_approval_decision", { approval_id: id, verdict: "approved", who: "alice" }),
     event: (payload) => fns.handleMessageCreated({ bot_id: "b1", payload }),
+    pause: (paused) => fns.handleBotBudgetPauseEvent({ bot_id: "b1", payload: { paused, llm_model_id: "m" } }),
     drop: (id) => fns.dropPendingBashApproval("b1", id),
     load: (opts) => fns.loadThread("b1", opts),
     waiting: () => [...computeBashApprovalState(thread).activeIds].sort(),
@@ -201,6 +202,26 @@ test("an approval that arrives while the chat loads stays, a decided one does no
   answer = {};
   await p.load({ older: true });
   assert.deepEqual(p.waiting(), ["c"]);
+});
+
+test("a budget pause that begins or ends while the chat loads is as the event says (#257)", async () => {
+  let during = () => {};
+  let answer = {};
+  const p = chat(async () => { const old = structuredClone(answer); await during(); return old; });
+  during = () => p.pause(true);
+  await p.load();
+  assert.equal(p.thread.budgetPause.llm_model_id, "m");
+  answer = { budget_pause: { llm_model_id: "old" } };
+  during = () => p.pause(false);
+  await p.load();
+  assert.equal(p.thread.budgetPause, null);
+  // An answer that was asked for after the event counts.
+  during = () => {};
+  await p.load();
+  assert.equal(p.thread.budgetPause.llm_model_id, "old");
+  answer = {};
+  await p.load();
+  assert.equal(p.thread.budgetPause, null);
 });
 
 test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and enforces owner-only controls", () => {
