@@ -511,6 +511,8 @@ const sb = {
   deselectChildTaskIfParentArchived: () => {},
   refreshOpenPodBotsPane: () => {},
   toast: () => {},
+  esc: (v) => String(v),
+  syncBashWritesNote: () => {},
   api: async (url, opts) => {
     if (url.includes("/builtin-system-prompt")) {
       promptFetches.push(url);

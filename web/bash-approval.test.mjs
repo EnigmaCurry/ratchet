@@ -24,6 +24,7 @@ import {
   renderPodBashApprovalSectionHTML,
   bashWritesNoteHTML,
   envTextareaHTML,
+  syncBashWritesNote,
   renderBashApprovalDecisionRowHTML,
   renderBashApprovalRuleNoteHTML,
   renderBashApprovalRuleRowHTML,
@@ -255,6 +256,63 @@ test("the note that every write asks is the server's text, below the Env of a Po
     assert.ok(app.includes(`envTextareaHTML(${record}, { id: "${id}", rows: `));
     assert.equal(app.split(`"${id}"`).length, 2, "the id is there once");
   }
+});
+
+// envField is an Env textarea with the note below it, as far as syncBashWritesNote looks.
+function envField() {
+  const attrs = {};
+  const el = {
+    id: "bot-env", nextElementSibling: null, attrs,
+    setAttribute(k, v) { attrs[k] = v; }, removeAttribute(k) { delete attrs[k]; },
+    insertAdjacentHTML(where, html) {
+      assert.equal(where, "afterend");
+      const next = el.nextElementSibling;
+      el.nextElementSibling = { id: / id="([^"]+)"/.exec(html)[1], html, remove() { el.nextElementSibling = next; } };
+    },
+  };
+  return el;
+}
+
+test("the note is redrawn from what the server answers", () => {
+  const el = envField();
+  const hint = { id: "", remove() { assert.fail("the hint is not the note"); } };
+  el.nextElementSibling = hint;
+  syncBashWritesNote(el, { bash_writes_note: "asks <b>1" });
+  assert.match(el.nextElementSibling.html, /asks &lt;b&gt;1/);
+  assert.equal(el.attrs["aria-describedby"], "bot-env-note");
+  syncBashWritesNote(el, { bash_writes_note: "asks 2" });
+  assert.match(el.nextElementSibling.html, /asks 2/);
+  syncBashWritesNote(el, {});
+  assert.equal(el.nextElementSibling, hint);
+  assert.deepEqual(el.attrs, {});
+  syncBashWritesNote(null, {}); // a locked Pod shows no Env
+});
+
+test("an autosave of a bot redraws the note, and forgets one that the server leaves out", async () => {
+  const el = envField();
+  const bot = { id: "b1", env: {} };
+  const answers = [{ id: "b1", bash_writes_note: "asks" }, { id: "b1" }];
+  let n = 0;
+  const page = {
+    collectBotBody: () => ({ name: "b", n: ++n }), setBotAutosaveStatus() {}, toast: (m) => assert.fail(m), clearTimeout() {}, botAutosave: null, esc: (s) => s,
+    api: async () => answers.shift(), findBot: () => bot, syncBashWritesNote,
+  };
+  vm.runInNewContext(`${/^async function runBotAutosave\([\s\S]*?^}/m.exec(appJS)[0]}\nglobalThis.run = runBotAutosave;`, page);
+  const st = { botId: "b1", form: { dataset: {}, querySelector: (sel) => (sel === "#bot-env" ? el : null) }, lastJSON: "" };
+  await page.run(st);
+  assert.match(el.nextElementSibling.html, /asks/);
+  assert.equal(bot.bash_writes_note, "asks");
+  await page.run(st);
+  assert.equal(el.nextElementSibling, null);
+  assert.equal(bot.bash_writes_note, "");
+});
+
+test("tabs reach over exactly the sides of a dialog, also on a narrow screen", () => {
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const bodies = [...css.matchAll(/^\s*\.modal-body \{[^}]*\}/gm)].map((m) => m[0]);
+  assert.equal(bodies.length, 2);
+  for (const rule of bodies) assert.match(rule, /--modal-pad: \d+px;[^}]*padding: \d+px var\(--modal-pad\);/);
+  assert.match(css, /^\.tabs \{[^}]*margin: 0 calc\(-1 \* var\(--modal-pad, 18px\)\) 16px;/m);
 });
 
 test("the note describes the Env textarea, breaks a long name, and the label belongs to the field", () => {

@@ -29,6 +29,7 @@ import {
   approvedResultBadge,
   renderPodBashApprovalSectionHTML,
   envTextareaHTML,
+  syncBashWritesNote,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
@@ -27798,7 +27799,11 @@ async function runBotAutosave(st) {
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
-    if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
+    if (updated && typeof updated === "object") {
+      // The server leaves the note out when there is none: the old one must go then.
+      if (bot) Object.assign(bot, { bash_writes_note: "" }, updated);
+      syncBashWritesNote(st.form && st.form.querySelector ? st.form.querySelector("#bot-env") : null, updated, esc);
+    }
     const builtinEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-builtin-system-prompt") : null;
     const podId = (st.form && st.form.dataset && st.form.dataset.podId) || (bot && bot.pod_id) || "";
     if (builtinEl && builtinEl.isConnected && podId && autoTasksChanged) {
