@@ -86,8 +86,19 @@ func cleanOrphans(ctx context.Context, dbPath string, apply, yes bool, stdin io.
 			fmt.Fprintf(out, "\nNothing was changed. --apply would refuse: %v\n", err)
 			return nil
 		}
+		for _, o := range found {
+			if o.EmptyKey != "" {
+				fmt.Fprintln(out, "\nNothing was changed. --apply would refuse while there are rows with an empty key.")
+				return nil
+			}
+		}
 		fmt.Fprintln(out, "\nNothing was changed. To delete the left-over rows, stop the Ratchet server and run\n`ratchet db clean-orphans --apply`.")
 		return nil
+	}
+	for _, o := range found {
+		if o.EmptyKey != "" {
+			return errors.New("--apply refuses while there are rows with an empty key (see above), as it could not check its result. Nothing was changed")
+		}
 	}
 	if !yes && !terminal {
 		return errors.New("--apply asks for a confirmation, but the input is no terminal; add --yes to delete without one. Nothing was changed")
@@ -142,12 +153,15 @@ Before you go on:
 // printOrphans prints what FindOrphanRows returned, and reports whether any row of it is
 // left over.
 func printOrphans(out io.Writer, found []store.OrphanRows, skipped []string) bool {
-	var left, inUse []store.OrphanRows
+	var left, inUse, empty []store.OrphanRows
 	for _, o := range found {
-		if o.Sender {
-			inUse = append(inUse, o)
-		} else {
+		switch {
+		case o.LeftOver():
 			left = append(left, o)
+		case o.Sender:
+			inUse = append(inUse, o)
+		default:
+			empty = append(empty, o)
 		}
 	}
 	if len(left) > 0 {
@@ -157,6 +171,9 @@ func printOrphans(out io.Writer, found []store.OrphanRows, skipped []string) boo
 	if len(inUse) > 0 {
 		fmt.Fprintln(out, "In use, never deleted here (rows of Pods that exist, sent from a deleted one):")
 		printCounts(out, inUse)
+	}
+	for _, o := range empty {
+		fmt.Fprintf(out, "%s: not removed by this command\n", emptyKey(o))
 	}
 	if len(skipped) > 0 {
 		fmt.Fprintf(out, "Not checked in full, as they have a foreign key of a kind that this command does not know: %s\n", strings.Join(skipped, ", "))

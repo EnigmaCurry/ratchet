@@ -297,7 +297,7 @@ func TestDeleteOrphanRowsRollsBack(t *testing.T) {
 		"keeps a row":          {`BEFORE DELETE ON bots WHEN old.id = 'gone-bot' BEGIN SELECT RAISE(IGNORE); END`, "of bots: 0 rows instead of 1"},
 		"deletes a live row":   {`AFTER DELETE ON bots BEGIN DELETE FROM webhooks WHERE pod_id = 'kept'; END`, "webhooks would have"},
 		"makes a new orphan":   {`AFTER DELETE ON bots BEGIN UPDATE task_chains SET pod_id = 'none' WHERE pod_id = 'kept'; END`, "others would be left over"},
-		"breaks a foreign key": {`AFTER DELETE ON bots BEGIN DELETE FROM odd_parent; END`, "1 foreign keys would be broken"},
+		"breaks a foreign key": {`AFTER DELETE ON bots BEGIN DELETE FROM odd_parent; END`, "foreign keys would be broken after it: odd.a (rows: 1); nothing"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, db, _ := orphanFixture(t)
@@ -357,6 +357,51 @@ func TestDeleteOrphanRowsNullAndEmpty(t *testing.T) {
 	}
 	if len(findOrphans(t, s)) == 0 {
 		t.Error("the rows are gone")
+	}
+}
+
+// A "" in a foreign key is counted apart, never deleted, and named when it is in the way.
+func TestOrphanRowsEmptyKey(t *testing.T) {
+	s, db, _ := orphanFixture(t)
+	path := filepath.Join(t.TempDir(), "copy.db")
+	mustExec(t, db, `UPDATE messages SET pod_id = '' WHERE bot_id IN ('kept-bot', 'kept-task', 'gone-bot')`)
+	mustExec(t, db, `UPDATE messages SET sender_pod_id = '' WHERE bot_id = 'kept-bot'`) // no parent, as with NULL
+	mustExec(t, db, `UPDATE webhooks SET target_bot_id = '' WHERE target_bot_id = 'kept-bot'`)
+	mustExec(t, db, `UPDATE task_chains SET pod_id = '' WHERE task_id = 'kept-bot'`) // not declared: allowed
+	empty := []OrphanRows{
+		{Table: "messages", Rows: 2, Parent: "pods", Parents: 1, EmptyKey: "pod_id"},
+		{Table: "webhooks", Rows: 1, Parent: "bots", Parents: 1, EmptyKey: "target_bot_id"},
+	}
+	others := func(s *SQLiteStore) (out []OrphanRows) {
+		for _, o := range findOrphans(t, s) {
+			if !o.LeftOver() {
+				out = append(out, o)
+			}
+		}
+		return out
+	}
+	mustExec(t, db, `DELETE FROM pods WHERE id = 'gone'`)
+	// The message of the deleted bot is left over, whatever its Pod.
+	if got := others(s); !reflect.DeepEqual(got, empty) {
+		t.Errorf("found %+v, want %+v", got, empty)
+	}
+	mustExec(t, s.db, `VACUUM INTO ?`, path)
+	x := openExclusive(t, path)
+	before := dump(t, x.db)
+	deleted, err := x.DeleteOrphanRows(context.Background())
+	if want := "broken after it: messages.pod_id (rows: 2), webhooks.target_bot_id (rows: 1); nothing was changed"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("deleted %+v, %v; want %q", deleted, err, want)
+	}
+	if !reflect.DeepEqual(dump(t, x.db), before) {
+		t.Error("the database has changed")
+	}
+	mustExec(t, x.db, `UPDATE messages SET pod_id = 'kept' WHERE bot_id LIKE 'kept-%'`)
+	mustExec(t, x.db, `UPDATE webhooks SET target_bot_id = 'kept-bot' WHERE target_bot_id = ''`)
+	if _, err := x.DeleteOrphanRows(context.Background()); err != nil {
+		t.Error(err)
+	}
+	if got := findOrphans(t, x); len(got) != 0 {
+		t.Errorf("afterwards %+v", got)
 	}
 }
 

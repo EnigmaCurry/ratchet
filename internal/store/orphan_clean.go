@@ -131,10 +131,11 @@ type orphanGroup struct {
 	n      int
 }
 
-// DeleteOrphanRows deletes the rows that FindOrphanRows counts, but for those with
-// Sender, and returns them so counted. It needs a store of OpenExclusive. All is one
+// DeleteOrphanRows deletes the rows that FindOrphanRows counts as LeftOver, and
+// returns them so counted. It needs a store of OpenExclusive. All is one
 // transaction, which is rolled back unless every table then has exactly that many rows
-// fewer, no such row is left, and no foreign key is broken that is not one of Sender.
+// fewer, no such row is left, and no foreign key is broken that is not one of Sender. So
+// it fails as long as there are rows with an EmptyKey.
 // The triggers do what they do at every delete: they take messages out of the search
 // index, and note in matrix_cleanup the rooms that the bridge has to leave.
 func (s *SQLiteStore) DeleteOrphanRows(ctx context.Context) ([]OrphanRows, error) {
@@ -166,12 +167,12 @@ func (s *SQLiteStore) DeleteOrphanRows(ctx context.Context) ([]OrphanRows, error
 	if err != nil {
 		return nil, err
 	}
-	var left, inUse []OrphanRows
+	var left, others []OrphanRows
 	for _, o := range found {
-		if o.Sender {
-			inUse = append(inUse, o)
-		} else {
+		if o.LeftOver() {
 			left = append(left, o)
+		} else {
+			others = append(others, o)
 		}
 	}
 	if len(left) == 0 {
@@ -217,15 +218,18 @@ func (s *SQLiteStore) DeleteOrphanRows(ctx context.Context) ([]OrphanRows, error
 	}
 	if still, _, err := findOrphanRows(ctx, tx, nil); err != nil {
 		return nil, err
-	} else if len(still)+len(inUse) > 0 && !reflect.DeepEqual(still, inUse) {
+	} else if len(still)+len(others) > 0 && !reflect.DeepEqual(still, others) {
 		return nil, fmt.Errorf("store: delete orphan rows: others would be left over after it; nothing was changed")
 	}
-	var broken int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_check v
-		WHERE (SELECT f.on_delete FROM pragma_foreign_key_list(v."table") f WHERE f.id = v.fkid) <> 'SET NULL'`).Scan(&broken); err != nil {
-		return nil, fmt.Errorf("store: delete orphan rows: check the foreign keys: %w", err)
-	} else if broken > 0 {
-		return nil, fmt.Errorf("store: delete orphan rows: %d foreign keys would be broken after it; nothing was changed", broken)
+	var broken []string
+	if err := eachRow(ctx, tx, `SELECT v."table" || '.' || f."from", count(*) FROM pragma_foreign_key_check v
+		JOIN pragma_foreign_key_list(v."table") f ON f.id = v.fkid AND f.seq = 0
+		WHERE f.on_delete <> 'SET NULL' GROUP BY 1 ORDER BY 1`, 1, func(v []string, n int) {
+		broken = append(broken, fmt.Sprintf("%s (rows: %d)", v[0], n))
+	}); err != nil {
+		return nil, err
+	} else if len(broken) > 0 {
+		return nil, fmt.Errorf("store: delete orphan rows: foreign keys would be broken after it: %s; nothing was changed", strings.Join(broken, ", "))
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("store: delete orphan rows: %w", err)

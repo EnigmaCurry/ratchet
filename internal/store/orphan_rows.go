@@ -8,21 +8,29 @@ import (
 	"strings"
 )
 
-// OrphanRows counts the rows of one table that belong to something deleted, or, with
-// Sender set, those that belong to something that exists but still name a deleted Pod
-// as where they came from. It holds nothing of what is in the rows.
+// OrphanRows counts the rows of one table that belong to something deleted (LeftOver).
+// With Sender set it counts those that belong to something that exists but still name a
+// deleted Pod as where they came from, and with EmptyKey set those with "" in that column,
+// a foreign key: SQLite calls that broken, but nothing says that a parent was deleted.
+// It holds nothing of what is in the rows.
 type OrphanRows struct {
 	Table   string
 	Rows    int
 	Parent  string // the table that the missing rows were in, such as "pods"
 	Parents int    // how many different ones are missing
 	Sender  bool
+
+	EmptyKey string
 }
+
+// LeftOver reports whether the rows are of something deleted, so that nothing uses them.
+func (o OrphanRows) LeftOver() bool { return !o.Sender && o.EmptyKey == "" }
 
 // rowLink is a column that names a row in another table by the column key there.
 type rowLink struct {
 	table, column, parent, key string
 	setNull                    bool // only a reference: the row does not belong to the parent
+	declared                   bool // as a foreign key
 }
 
 // undeclaredLinks are the parents that the schema does not declare as foreign keys.
@@ -62,7 +70,7 @@ func (s *SQLiteStore) FindOrphanRows(ctx context.Context) (found []OrphanRows, s
 
 // findOrphanRows is FindOrphanRows in tx. It calls orphans, if not nil, for the n rows of
 // table that have these values in the columns of links and are counted as left over (not
-// for those with Sender). A value of "" stands for NULL too.
+// for others than LeftOver). A value of "" stands for NULL too.
 func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, links []rowLink, values []string, n int)) (found []OrphanRows, skipped []string, err error) {
 	links, skipped, err := rowLinks(ctx, tx)
 	if err != nil {
@@ -109,8 +117,9 @@ func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, 
 	var out []OrphanRows
 	for table, ls := range links {
 		type kind struct {
-			parent string
-			sender bool
+			parent   string
+			sender   bool
+			emptyKey string
 		}
 		counts, ids := map[kind]int{}, map[kind]map[string]bool{}
 		add := func(k kind, id string, n int) {
@@ -121,17 +130,26 @@ func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, 
 			ids[k][id] = true
 		}
 		columns := linkColumns(ls)[1:]
-		err := eachRow(ctx, tx, `SELECT `+columns+`, count(*) FROM `+quoteName(table)+` GROUP BY `+columns, len(ls), func(v []string, n int) {
+		empty := "" // whether each is "", not NULL
+		for _, l := range ls {
+			empty += `, ` + quoteName(l.column) + ` = ''`
+		}
+		err := eachRow(ctx, tx, `SELECT `+columns+empty+`, count(*) FROM `+quoteName(table)+` GROUP BY `+columns, 2*len(ls), func(v []string, n int) {
+			v, isEmpty := v[:len(ls)], v[len(ls):]
 			if m := missing(ls, v, 0); m != nil {
-				add(kind{m.table, false}, m.id, n)
+				add(kind{parent: m.table}, m.id, n)
 				if orphans != nil {
 					orphans(table, ls, v, n)
 				}
 				return
 			}
 			for i, l := range ls {
-				if _, ok := parents[parentKey{l.parent, l.key}][v[i]]; l.setNull && v[i] != "" && !ok {
-					add(kind{l.parent, true}, v[i], n)
+				if _, ok := parents[parentKey{l.parent, l.key}][v[i]]; ok {
+					continue
+				} else if l.setNull && v[i] != "" {
+					add(kind{parent: l.parent, sender: true}, v[i], n)
+				} else if l.declared && !l.setNull && isEmpty[i] == "1" {
+					add(kind{parent: l.parent, emptyKey: l.column}, "", n)
 				}
 			}
 		})
@@ -139,7 +157,7 @@ func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, 
 			return nil, nil, err
 		}
 		for k, n := range counts {
-			out = append(out, OrphanRows{Table: table, Rows: n, Parent: k.parent, Parents: len(ids[k]), Sender: k.sender})
+			out = append(out, OrphanRows{Table: table, Rows: n, Parent: k.parent, Parents: len(ids[k]), Sender: k.sender, EmptyKey: k.emptyKey})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -149,6 +167,9 @@ func findOrphanRows(ctx context.Context, tx *sql.Tx, orphans func(table string, 
 		}
 		if a.Sender != b.Sender {
 			return b.Sender
+		}
+		if a.EmptyKey != b.EmptyKey {
+			return a.EmptyKey < b.EmptyKey
 		}
 		if x, y := parentOrder[a.Parent], parentOrder[b.Parent]; x != y {
 			return x < y
@@ -176,7 +197,7 @@ func rowLinks(ctx context.Context, tx *sql.Tx) (links map[string][]rowLink, skip
 		LEFT JOIN pragma_table_info(p.name) k ON k."name" = f."to" COLLATE NOCASE OR f."to" IS NULL AND k.pk = 1
 		WHERE m.type = 'table' ORDER BY m.name`, 5, func(v []string, usable int) {
 		if usable == 1 {
-			links[v[0]] = append(links[v[0]], rowLink{table: v[0], column: v[1], parent: v[2], key: v[3], setNull: v[4] == "SET NULL"})
+			links[v[0]] = append(links[v[0]], rowLink{table: v[0], column: v[1], parent: v[2], key: v[3], setNull: v[4] == "SET NULL", declared: true})
 		} else if n := len(skipped); n == 0 || skipped[n-1] != v[0] {
 			skipped = append(skipped, v[0])
 		}

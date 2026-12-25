@@ -777,6 +777,9 @@ ratchet db clean-orphans --apply   # asks before it deletes
   file open. No server can start on the database until it is done.
 - It refuses a database whose schema is not that of the version you run: start and stop
   the server of that version once, or run the command of the server's version.
+- It never removes a row with an empty key (such as `messages.pod_id`), as nothing says that
+  its Pod was deleted. It and `ratchet doctor` count these in a line of their own. Ratchet
+  has no command for them, and `--apply` refuses while there are any.
 - Without a terminal to ask on, it deletes only with `--yes`.
 - **Matrix:** the rooms of the deleted Pods and bots stay on the homeserver, with what was
   written there. When Ratchet next runs with the Matrix bridge on, its bots leave these

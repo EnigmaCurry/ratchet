@@ -194,6 +194,19 @@ func TestCleanOrphansRefuses(t *testing.T) {
 		}
 	}
 	execDB(t, cfg.DBPath, `ALTER TABLE messages RENAME COLUMN origins TO origin`)
+	execDB(t, cfg.DBPath, `UPDATE messages SET pod_id = '' WHERE seq = (SELECT max(seq) FROM messages WHERE bot_id = 'p1-bot')`)
+	const empty = "1 row with an empty key in messages.pod_id: not removed by "
+	if got := clean(false, false, nil); !strings.Contains(got, "total                  9 rows") || !strings.Contains(got, "\n"+empty+"this command\n") || !strings.Contains(got, "--apply would refuse while") {
+		t.Errorf("empty key: %s", got)
+	}
+	if got := clean(true, true, nil); !strings.Contains(got, empty) || !strings.Contains(got, "error: --apply refuses while") || strings.Contains(got, "Stop the") {
+		t.Errorf("empty key, --apply: %s", got)
+	}
+	doctor := orphanRowsDoctorChecks(context.Background(), cfg)
+	if n := len(doctor); n != 3 || doctor[0].Status != "WARN" || doctor[2].Status != "INFO" || !strings.HasPrefix(doctor[2].Detail, empty+"`ratchet db clean-orphans`") {
+		t.Errorf("empty key, doctor: %+v", doctor)
+	}
+	execDB(t, cfg.DBPath, `UPDATE messages SET pod_id = 'p1' WHERE pod_id = ''`)
 	var out writerFunc = func(text string) {
 		if strings.Contains(text, "Left over") { // counted, and not locked yet
 			execDB(t, cfg.DBPath, `INSERT INTO messages (bot_id, pod_id, role, content, created_at) VALUES ('id-plain-bot', 'id-plain', 'user', 'late', 1)`)
