@@ -744,10 +744,15 @@ stateDiagram-v2
     transaction (`Store.CompleteTask`). A cut finds the task open and the parent not
     told, or both done; an archive just after it drops the parent's event with a note
     in the parent's log. The task's running jobs go to the parent before that, and
-    back if it fails. Stop ends the wait for a busy database, and the task stays open:
-    what a request reads before it is let through (session, user, bot, Pod, membership)
-    has read-only connections of its own, while every write waits for the one other.
-    Stop itself is answered when it has stored the bot's state, after that wait.
+    back if it fails. Stop ends the wait for a busy database, and the task stays open,
+    also if other writes of the server wait. For this, what the Stop request reads
+    before it is let through (session, user, bot, Pod, membership) has a read-only
+    connection of its own (`ForStop`). So Stop also goes through for someone whose
+    access is being taken away by a write that still waits, which does no harm. All
+    other requests share one connection: one that comes while that write waits queues
+    behind it, and is judged by what it has changed. Stop is answered when it has stored the bot's
+    state, and the jobs go back to the task: both after the wait. It does not count as a
+    use of its session.
     A user who closes a task with a report to its parent takes the same transaction.
     A message that reaches the task during its last step is still answered, also if
     an archive that then fails had cut that step.

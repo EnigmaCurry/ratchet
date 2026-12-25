@@ -22,7 +22,7 @@ var busyPragma = fmt.Sprintf("_pragma=busy_timeout(%d)", model.StoreBusyTimeout.
 var slowWrite = 5 * time.Second
 
 // openLogged is sql.Open of the database dsn, with a line in the log for each write that
-// takes longer than slowWrite: the server answers little that needs the database then,
+// takes longer than slowWrite: the server answers nothing that needs the database then,
 // and nothing else would say why.
 func openLogged(dsn string) (*sql.DB, error) {
 	c, err := sqlite.NewConnector(dsn)

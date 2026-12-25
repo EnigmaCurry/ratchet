@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -198,6 +199,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.preview.ServeHTTP(w, r, target, ok)
 			return
 		}
+	}
+	if stop, _ := path.Match("/api/bots/*/stop", r.URL.EscapedPath()); stop && r.Method == http.MethodPost {
+		r = r.WithContext(store.ForStop(r.Context()))
 	}
 	s.withSecurityHeaders(s.mux).ServeHTTP(w, r)
 }

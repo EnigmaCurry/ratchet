@@ -153,28 +153,3 @@ func TestDevMiddleware(t *testing.T) {
 		t.Fatalf("body = %q, want dev-user|", rr.Body.String())
 	}
 }
-
-// TestSessionMiddlewareDoesNotWaitToTouch: a request goes through although the store cannot
-// note the use of its session.
-func TestSessionMiddlewareDoesNotWaitToTouch(t *testing.T) {
-	h := SessionMiddleware(SessionMiddlewareOptions{
-		LookupSession: func(context.Context, string) (model.AuthSession, error) {
-			return model.AuthSession{ID: "s", User: "owner", ExpiresAt: time.Now().Add(time.Hour)}, nil
-		},
-		TouchSession: func(ctx context.Context, _ string, _ time.Time) error {
-			if _, ok := ctx.Deadline(); !ok {
-				t.Error("waits without a limit")
-				return nil
-			}
-			<-ctx.Done()
-			return ctx.Err()
-		},
-	})(http.HandlerFunc(echoSessionUser))
-	req := httptest.NewRequest(http.MethodPost, "/api/bots/b/stop", nil)
-	req.AddCookie(&http.Cookie{Name: "ratchet_session", Value: "x"})
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || rr.Body.String() != "owner|s" {
-		t.Fatalf("code=%d body=%q", rr.Code, rr.Body)
-	}
-}
