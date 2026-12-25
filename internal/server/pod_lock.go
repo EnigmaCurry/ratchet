@@ -37,10 +37,11 @@ func (s *Server) finishPodLock(podID string) error {
 	failed = append(failed, err)
 	tasks, err := s.deps.Store.ListTasksByPod(ctx, pod.ID)
 	failed = append(failed, err)
-	if s.deps.Actor != nil {
-		for _, b := range append(bots, tasks...) {
+	for _, b := range append(bots, tasks...) {
+		if s.deps.Actor != nil {
 			s.deps.Actor.StopBot(b.ID)
 		}
+		s.purgeBotTTSSummaries(b.ID)
 	}
 	if a, ok := s.deps.Actor.(bashApprovalActor); ok {
 		a.CancelApprovedBashApprovalsForPod(ctx, pod.ID, "system:pod_auto_locked")

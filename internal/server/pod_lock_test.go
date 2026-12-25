@@ -235,3 +235,35 @@ func TestLockByOwner(t *testing.T) {
 		t.Error("not unlocked after the lock")
 	}
 }
+
+// A lock, whatever its cause, also drops the spoken summaries of the Pod's messages.
+func TestLockDropsSpokenSummaries(t *testing.T) {
+	for _, by := range []string{"its owner", "the auto-locker"} {
+		h := newLockHarness(t)
+		task, err := h.st.CreateTask(t.Context(), model.Bot{ID: "t", PodID: "p", ParentBotID: "b", Name: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.CreatePod(t.Context(), model.Pod{ID: "q", Slug: "q"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.CreateBot(t.Context(), model.Bot{ID: "other", PodID: "q", Name: "other"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"b", task.ID, "other"} {
+			h.srv.CacheTTSSummary(id, "secret")
+		}
+		if by == "its owner" {
+			h.do(http.MethodPost, "/lock", "")
+		} else {
+			h.expire()
+			h.vt.StartAutoLocker(t.Context(), time.Hour)
+			for end := time.Now().Add(10 * time.Second); h.due() && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if h.srv.CachedTTSSummary("b") != "" || h.srv.CachedTTSSummary(task.ID) != "" || h.srv.CachedTTSSummary("other") == "" {
+			t.Errorf("by %s: a summary is left, or one of another Pod is gone", by)
+		}
+	}
+}

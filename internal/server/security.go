@@ -1164,7 +1164,6 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 	// The rest is finishPodLock's, also for what was approved since. What of it fails is
 	// tried again by the auto-locker, which logs it.
 	_ = s.deps.Vault.LockPodAndFinish(pod.ID)
-	s.purgePodTTSSummaries(r.Context(), pod.ID)
 	st := s.podVMStatus(r.Context(), pod)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
