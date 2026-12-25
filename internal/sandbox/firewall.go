@@ -547,7 +547,8 @@ var firewallReapplyTimeout = 30 * time.Second
 // PodFirewallTakenBack makes the policy that is stored again, that of pod, the one read last,
 // and applies it to a running Pod, whose container can have the one that failed. It leaves a
 // container alone that has the restored policy, and a Pod for which another one was stored
-// since: that is its request's to apply. needsReset is as in ApplyPodFirewall. If the store
+// since: that is its request's to apply. needsReset is as in ApplyPodFirewall, and true also if
+// the container can have other rules and the engine does not let it look. If the store
 // cannot be read by now, only the policy that failed is replaced as the one read last, since
 // another one is newer, and nothing is applied.
 func (m *SandboxManager) PodFirewallTakenBack(ctx context.Context, pod model.Pod, failed *model.PodEgressPolicy) (needsReset bool, err error) {
@@ -573,8 +574,36 @@ func (m *SandboxManager) PodFirewallTakenBack(ctx context.Context, pod model.Pod
 	if err != nil {
 		return false, err
 	}
-	_, needsReset, err = m.applyFirewallLocked(ctx, ps, pod, policy, true)
-	return needsReset, err
+	for range firewallLooks {
+		_, needsReset, err = m.applyFirewallLocked(ctx, ps, pod, policy, true)
+		if look := (*firewallLookError)(nil); !errors.As(err, &look) || ps.keptFirewall(policy) {
+			return needsReset, err
+		}
+	}
+	log.Printf("ratchet [WARN] Pod %q: it is reset, because it can have another firewall policy than the stored one: %v", podKey(pod), err)
+	return true, nil
+}
+
+// firewallLooks is how often PodFirewallTakenBack looks at a Pod that can have other rules than
+// it should, before it wants a reset without having seen it.
+const firewallLooks = 3
+
+// firewallLookError is a look at what a Pod runs that the engine did not answer.
+type firewallLookError struct {
+	at  string
+	err error
+}
+
+func (e *firewallLookError) Error() string { return "inspect " + e.at + ": " + e.err.Error() }
+func (e *firewallLookError) Unwrap() error { return e.err }
+
+// keptFirewall reports whether the Pod had the rules of policy when its container was used or
+// changed last. An offline one has no sidecar.
+func (ps *podState) keptFirewall(policy model.PodEgressPolicy) bool {
+	if policy.Mode == model.EgressModeOffline {
+		return ps.fwContainerID == ""
+	}
+	return ps.fwPolicyJSON == egressPolicyCacheKey(policy)
 }
 
 // withStoredFirewallLocked returns pod with the firewall policy that is stored for it, for a
@@ -679,16 +708,16 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 		return false, false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return false, false, &firewallLookError{"container", err}
 	}
 	ps.containerID = insp.ID
 
-	// A reset ends what runs in the Pod, so it takes an answer that says it is needed: one
-	// that did not come is an error.
+	// A reset ends what runs in the Pod. A look that got no answer does not say that it is
+	// needed.
 	netName := PodNetworkName(pod)
 	netInsp, nerr := m.docker.InspectNetwork(ctx, netName)
 	if nerr != nil && !errors.Is(nerr, ErrNotFound) {
-		return false, false, fmt.Errorf("inspect network: %w", nerr)
+		return false, false, &firewallLookError{"network", nerr}
 	}
 	if policy.Mode == model.EgressModeOffline {
 		if onNetwork(insp, netName) && nerr == nil && netInsp.Internal {
@@ -706,7 +735,7 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 	fwName := PodFirewallContainerName(pod)
 	fwInsp, fwErr := m.docker.InspectContainer(ctx, fwName)
 	if fwErr != nil && !errors.Is(fwErr, ErrNotFound) {
-		return false, false, fmt.Errorf("inspect firewall container: %w", fwErr)
+		return false, false, &firewallLookError{"firewall container", fwErr}
 	}
 	if fwErr == nil {
 		// Never exec as root into another instance's sidecar (backlog #135).

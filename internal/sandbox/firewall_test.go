@@ -1289,8 +1289,9 @@ func TestTakenBackFirewallKeepsWithinLimits(t *testing.T) {
 	c.f.requestHook = func(string, string) int { <-hung; return 500 }
 	c.f.mu.Unlock()
 	began := time.Now()
-	if _, err := c.m.PodFirewallTakenBack(ctx, old, standard); !errors.Is(err, context.DeadlineExceeded) || time.Since(began) > queryTimeout/2 {
-		t.Errorf("a hung engine: %v after %v", err, time.Since(began))
+	// The container has the newer one, so it goes if it cannot be looked at.
+	if reset, err := c.m.PodFirewallTakenBack(ctx, old, standard); !reset || err != nil || time.Since(began) > queryTimeout/2 {
+		t.Errorf("a hung engine: reset %v, %v after %v", reset, err, time.Since(began))
 	}
 }
 
@@ -1459,6 +1460,48 @@ func TestUnansweredLookResetsNothing(t *testing.T) {
 	}
 }
 
+// TestUnseenFirewallIsNotLeft: a container that can have the policy that failed gets the
+// restored one although the engine does not answer a look at once, and a reset if it never does.
+func TestUnseenFirewallIsNotLeft(t *testing.T) {
+	ctx := context.Background()
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	strict, offline := &model.PodEgressPolicy{Mode: model.EgressModeStrict}, &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	for _, restored := range []*model.PodEgressPolicy{strict, offline} {
+		for _, name := range []func(model.Pod) string{PodContainerName, PodNetworkName, PodFirewallContainerName} {
+			for _, failures := range []int32{1, 2, 1000} {
+				c := newFirewallCase(t, strict)
+				look := "/" + name(c.stored)
+				if restored == offline && look == "/"+PodFirewallContainerName(c.stored) {
+					continue // not looked at
+				}
+				c.stored.EgressPolicy = standard
+				c.loadsButFails(true)
+				if _, _, err := c.m.ApplyPodFirewall(ctx, c.stored); err == nil {
+					t.Fatal("no error")
+				}
+				c.loadsButFails(false)
+				c.stored.EgressPolicy = restored
+				var asked atomic.Int32
+				c.f.mu.Lock()
+				c.f.requestHook = func(method, path string) int {
+					if method == http.MethodGet && (strings.HasSuffix(path, look) || strings.HasSuffix(path, look+"/json")) && asked.Add(1) <= failures {
+						return 500
+					}
+					return 0
+				}
+				c.f.mu.Unlock()
+				reset, err := c.m.PodFirewallTakenBack(ctx, c.stored, standard)
+				if err != nil || reset != (failures == 1000 || restored == offline) || failures == 1000 && asked.Load() != firewallLooks {
+					t.Errorf("%s, %d failures at %s: reset %v, %v, asked %d times", restored.Mode, failures, look, reset, err, asked.Load())
+				}
+				if _, has, _ := c.has(restored); !reset && !has {
+					t.Errorf("%s, %d failures at %s: the container has another policy", restored.Mode, failures, look)
+				}
+			}
+		}
+	}
+}
+
 // TestOtherSidecarHasNoRules: the rules are loaded again into a sidecar that was started again
 // or replaced outside Ratchet, both when a policy is taken back and at the next use.
 func TestOtherSidecarHasNoRules(t *testing.T) {
@@ -1594,12 +1637,13 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 		{Mode: model.EgressModeStrict, AllowRules: []model.EgressRule{{CIDR: "192.0.2.1/32"}}},
 		{Mode: model.EgressModeOffline},
 	}
-	checked, lates := 0, 0
+	checked, lates, refused := 0, 0, 0
 	for seed := range int64(60) {
 		rnd := rand.New(rand.NewSource(seed))
 		c := newFirewallCase(t, policies[0])
 		var late []func()
 		var trace []string
+		restarted := false
 		step := func(format string, args ...any) { trace = append(trace, fmt.Sprintf(format, args...)) }
 		holds := func() {
 			t.Helper()
@@ -1610,6 +1654,7 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 				step("a late load")
 			}
 			checked++
+			restarted = false
 			if id, has, _ := c.has(c.stored.EgressPolicy); id != "" && !has {
 				t.Fatalf("seed %d %q: the container has not %s", seed, trace, c.stored.EgressPolicy.Mode)
 			}
@@ -1624,6 +1669,7 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 				name := PodFirewallContainerName(c.stored)
 				if err := c.m.docker.StartContainer(ctx, name); err == nil {
 					step("restarted")
+					restarted = true
 				}
 			default:
 				before := c.stored.EgressPolicy
@@ -1662,10 +1708,26 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 						step("not applied again")
 						continue // that failed too
 					}
-					if reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, next); err != nil {
-						t.Fatalf("seed %d %q: %v", seed, trace, err)
+					from, n := int32(rnd.Intn(8)), int32(rnd.Intn(5)) // requests that fail
+					var asked atomic.Int32
+					c.f.mu.Lock()
+					c.f.requestHook = func(method, _ string) int {
+						if i := asked.Add(1); method == http.MethodGet && i > from && i <= from+n {
+							return 500
+						}
+						return 0
 					}
-					step("taken back, reset %v", reset)
+					c.f.mu.Unlock()
+					reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, next)
+					c.f.mu.Lock()
+					c.f.requestHook = nil
+					c.f.mu.Unlock()
+					step("taken back, requests %d to %d fail: reset %v, %v", from+1, from+n, reset, err)
+					if err != nil {
+						if refused++; restarted {
+							continue // which was not seen, so the next use loads the rules
+						}
+					}
 				}
 				if reset {
 					if err := c.m.ResetPodVM(ctx, c.stored); err != nil {
@@ -1676,8 +1738,8 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 			}
 		}
 	}
-	if checked < 500 || lates < 50 {
-		t.Errorf("%d checked, %d late loads", checked, lates)
+	if checked < 500 || lates < 50 || refused == 0 {
+		t.Errorf("%d checked, %d late loads, %d policies not taken back", checked, lates, refused)
 	}
 }
 
