@@ -345,7 +345,10 @@ func NewDockerClient(host string) (*DockerClient, error) {
 		tr.DialContext = c.dialer
 	}
 	c.transport = tr
-	c.httpc = &http.Client{Transport: tr}
+	// The engine redirects nothing, and a request to create a container has the Pod's env.
+	c.httpc = &http.Client{Transport: tr, CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+		return fmt.Errorf("docker: the engine redirects to %s://%s: nothing is sent there", req.URL.Scheme, req.URL.Host)
+	}}
 	return c, nil
 }
 
