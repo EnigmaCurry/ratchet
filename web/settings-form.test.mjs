@@ -1,0 +1,226 @@
+// Dialogs that stay open while others save the same record: web/settings-form.js, and the
+// parts of app.js that use it. Run by `go test ./internal/ui`.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import * as settingsForm from "./settings-form.js";
+import { syncBashWritesNote } from "./bash-approval.js";
+
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged } = settingsForm;
+const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
+const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
+const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
+
+// A form, as far as the dialogs look at it.
+const text = (name, value, tagName = "INPUT") => ({ name, type: tagName === "INPUT" ? "text" : "textarea", tagName, value, defaultValue: value, events: [], dispatchEvent(e) { this.events.push(e.type); }, closest: () => null });
+const box = (name, checked, value = "on") => ({ ...text(name, value), type: "checkbox", checked, defaultChecked: checked });
+const select = (name, value) => ({ ...text(name, value, "SELECT"), type: "select-one", innerHTML: `options for ${value}`, defaultValue: undefined });
+const formOf = (...els) => ({
+  isConnected: true, dataset: { botId: "b1", podId: "p1" }, els, addEventListener() {},
+  querySelectorAll: (sel) => (sel === 'input[name="skill"]' ? els.filter((el) => el.name === "skill") : sel === "input, select, textarea" ? els : []),
+  querySelector: (sel) => els.find((el) => sel === `[name="${el.name}"]` || (el.id && sel === `#${el.id}`)) || null,
+  get(name) { return els.find((el) => el.name === name); },
+});
+
+test("a record is taken whole, but for its live state", () => {
+  const bot = { id: "b1", state: "thinking", tasks: [1], latest_reply_seq: 4, avatar_config: "{}", bash_writes_note: "asks", env: { A: "1" }, system_prompt: "old" };
+  takeRecord(bot, { id: "b1", created_at: "x", state: "sleeping", tasks: [], env: {}, system_prompt: "new", not_known_yet: 1 }, BOT_FIELDS);
+  assert.deepEqual(bot, { id: "b1", created_at: "x", state: "thinking", tasks: [1], latest_reply_seq: 4, env: {}, system_prompt: "new", not_known_yet: 1 });
+});
+
+test("a part of a record changes only what it has", () => {
+  const pod = { id: "p1", egress_policy: { mode: "strict" }, env: { A: "1" }, bots: [1] };
+  takeRecord(pod, { id: "p1", display_name: "New", bots: [], env: undefined }, POD_FIELDS);
+  assert.deepEqual(pod, { id: "p1", display_name: "New", egress_policy: { mode: "strict" }, env: { A: "1" }, bots: [1] });
+});
+
+test("live state is no change of the settings", () => {
+  const bot = { name: "a", state: "sleeping", latest_reply_seq: 1 };
+  assert.equal(settingsJSON(bot, BOT_FIELDS), settingsJSON({ latest_reply_seq: 9, state: "thinking", name: "a" }, BOT_FIELDS));
+  assert.notEqual(settingsJSON(bot, BOT_FIELDS), settingsJSON({ ...bot, env: { A: "1" } }, BOT_FIELDS));
+  assert.deepEqual(changedSettings({ a: [1], b: { x: 1 }, c: 2 }, { a: [1], b: { x: 2 }, c: 2 }), { b: { x: 1 } });
+});
+
+test("untouched fields follow the record, a touched one and the one with the caret do not", () => {
+  const form = formOf(text("name", "a"), text("description", "old"), text("env", "", "TEXTAREA"), box("speech", false), select("model", "m1"));
+  noteShown(form);
+  form.get("description").value = "mine";
+  const now = () => formOf(text("name", "b"), text("description", "theirs"), text("env", "A=1", "TEXTAREA"), box("speech", true), select("model", "m2"));
+  assert.equal(followRecord(form, now(), { active: form.get("env") }), true, "something waits");
+  assert.deepEqual(form.els.map((el) => (el.type === "checkbox" ? el.checked : el.value)), ["b", "mine", "", true, "m2"]);
+  assert.equal(form.get("model").innerHTML, "options for m2");
+  assert.deepEqual(form.get("speech").events, ["change"]);
+  assert.deepEqual(touched(form), [form.get("description")]);
+  // The caret leaves the field.
+  followRecord(form, now());
+  assert.equal(form.get("env").value, "A=1");
+  assert.equal(form.get("description").value, "mine");
+});
+
+test("a list with the focus follows: it has no caret", () => {
+  const form = formOf(select("model", "m1"));
+  noteShown(form);
+  assert.equal(followRecord(form, formOf(select("model", "m2")), { active: form.get("model") }), false);
+  assert.equal(form.get("model").value, "m2");
+});
+
+test("each skill follows for itself", () => {
+  const form = formOf(box("skill", true, "a"), box("skill", true, "b"), box("skill", false, "c"));
+  noteShown(form);
+  form.els[1].checked = false;
+  followSkills(form, ["c"], ["a", "b"]);
+  assert.deepEqual(form.els.map((el) => el.checked), [false, false, true]);
+  assert.deepEqual(touched(form), [form.els[1]]);
+});
+
+test("a save leaves out what nobody changed", () => {
+  const form = formOf(text("name", "a"), box("on", true), text("auto_lock_hours", "12"), select("effort", "low"));
+  assert.deepEqual(leaveOutUnchanged({ name: "a", on: true, lock: 1, effort: "low", other: 1 }, form, { lock: "auto_lock_hours" }), { effort: "low", other: 1 }, "a list that was not noted counts as changed");
+  noteShown(form);
+  form.get("on").checked = false;
+  assert.deepEqual(leaveOutUnchanged({ name: "a", on: false, lock: 1, effort: "low" }, form, { lock: "auto_lock_hours" }), { on: false });
+});
+
+// tab is a browser tab with the dialog of bot b1 open. It shows what the tab knew of it.
+function tab(known) {
+  const kv = (t) => Object.fromEntries(t.split("\n").filter(Boolean).map((l) => l.split("=")));
+  const render = (b) => formOf(text("name", b.name), text("description", b.description), text("system_prompt", b.system_prompt, "TEXTAREA"), Object.assign(text("env", Object.entries(b.env).map((e) => e.join("=")).join("\n"), "TEXTAREA"), { id: "bot-env" }));
+  const p = {
+    ...settingsForm, syncBashWritesNote: (_el, b) => { p.note = b.bash_writes_note || ""; }, note: "", sent: [], bot: known, structuredClone, setTimeout: (f) => { p.later = f; return 1; }, clearTimeout() {}, Event,
+    document: { activeElement: null, querySelector: () => null, createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
+    findBot: () => p.bot, findPodForBot: () => ({ id: "p1" }), isPodLocked: () => false, openBotModal: render, esc: String, kvToObj: kv, toast: (m) => { p.toasted = m; },
+    collectBotBody: (f) => ({ name: f.get("name").value, description: f.get("description").value, system_prompt: f.get("system_prompt").value, env: kv(f.get("env").value) }),
+    api: async (_url, { body }) => {
+      p.sent.push(JSON.parse(JSON.stringify(body)));
+      if (p.fail) throw p.fail;
+      return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}), ...body };
+    },
+  };
+  vm.runInNewContext(`${section("const BOT_AUTOSAVE_TYPING_MS", "// Called before the modal's contents")}\n${fn("sameEnv")}
+Object.assign(globalThis, { wire: wireBotAutosave, save: () => runBotAutosave(botAutosave), follow: followOpenBotDialog, settle: settleBotForm });`, p);
+  p.form = render(known);
+  p.wire(p.form, known);
+  return p;
+}
+const EMPTY = { id: "b1", pod_id: "p1", name: "b", description: "", system_prompt: "", env: {} };
+
+test("a tab that knows an old bot changes only what was changed in it (#246)", async () => {
+  const p = tab({ ...EMPTY });
+  p.server = { env: { TOKEN: "x" }, system_prompt: "Be kind.", bash_writes_note: "asks" }; // saved by another tab
+  p.form.get("description").value = "hello";
+  await p.save();
+  assert.deepEqual(p.sent, [{ description: "hello" }]);
+  // The answer has the rest, which the dialog now shows.
+  assert.equal(p.form.get("env").value, "TOKEN=x");
+  assert.equal(p.form.get("system_prompt").value, "Be kind.");
+  assert.equal(p.note, "asks");
+  await p.save();
+  assert.equal(p.sent.length, 1, "what followed is not sent");
+  p.server = { bash_writes_note: undefined };
+  delete p.bot.bash_writes_note;
+  p.form.get("env").value = "";
+  await p.save();
+  assert.deepEqual(p.sent[1], { env: {} }, "emptied here on purpose");
+  assert.equal(p.note, "");
+});
+
+test("an update from elsewhere waits for the field with the caret, and is not undone by it", async () => {
+  const p = tab({ ...EMPTY, description: "old" });
+  p.document.activeElement = p.form.get("description");
+  takeRecord(p.bot, { ...EMPTY, created_at: "x", description: "theirs", system_prompt: "theirs" }, BOT_FIELDS);
+  p.follow();
+  assert.equal(p.form.get("description").value, "old");
+  assert.equal(p.form.get("system_prompt").value, "theirs");
+  await p.save();
+  assert.deepEqual(p.sent, [], "a field that only waits is not sent");
+  p.document.activeElement = null;
+  p.follow();
+  assert.equal(p.form.get("description").value, "theirs");
+});
+
+test("a field that was typed in stays, is sent, and wins", async () => {
+  const p = tab({ ...EMPTY });
+  p.form.get("description").value = "mine";
+  takeRecord(p.bot, { ...EMPTY, created_at: "x", name: "renamed", description: "theirs" }, BOT_FIELDS);
+  p.follow();
+  assert.equal(p.form.get("description").value, "mine");
+  await p.save();
+  assert.deepEqual(p.sent, [{ description: "mine" }]);
+});
+
+test("a save that failed is sent again with the next one", async () => {
+  const p = tab({ ...EMPTY });
+  p.form.get("description").value = "mine";
+  p.fail = new Error("offline");
+  await p.save();
+  assert.equal(p.toasted, "offline");
+  p.fail = null;
+  p.form.get("name").value = "c";
+  await p.save();
+  assert.deepEqual(p.sent[1], { name: "c", description: "mine" });
+});
+
+test("what the dialog loads into a field is not sent, what the user changed meanwhile is", async () => {
+  const p = tab({ ...EMPTY });
+  p.form.get("description").value = "mine";
+  p.settle(p.form, () => { p.form.get("system_prompt").value = "filled in"; });
+  await p.save();
+  assert.deepEqual(p.sent, [{ description: "mine" }]);
+});
+
+// opener is a page whose dialogs open on what api answers.
+function opener(api) {
+  const p = { toasts: [], opened: [], state: {}, root: { firstElementChild: null }, $: () => p.root, api, toast: (m) => p.toasts.push(m), takeRecord, BOT_FIELDS, POD_FIELDS, bot: { id: "b1", env: {} }, findBot: () => p.bot, openBotModal: (b) => p.opened.push(structuredClone(b)) };
+  vm.runInNewContext(`${fn("latestThen")}\n${fn("openBotSettings")}\nglobalThis.open = () => openBotSettings(bot, "p1");`, p);
+  return p;
+}
+
+test("a dialog opens on what the server has", async () => {
+  const p = opener(async (url) => {
+    assert.equal(url, "/api/bots/b1");
+    return { id: "b1", created_at: "x", env: { A: "1" }, system_prompt: "new" };
+  });
+  await p.open();
+  assert.deepEqual(p.opened, [{ id: "b1", created_at: "x", env: { A: "1" }, system_prompt: "new" }]);
+});
+
+test("it does not open on old values, only a locked Pod's opens as it is", async () => {
+  const p = opener(async () => { throw Object.assign(new Error("offline"), { status: 0 }); });
+  await p.open();
+  assert.equal(p.opened.length, 0);
+  assert.match(p.toasts[0], /could not be loaded: offline/);
+  const locked = opener(async () => { throw Object.assign(new Error("locked"), { status: 423 }); });
+  await locked.open();
+  assert.equal(locked.opened.length, 1);
+});
+
+test("it does not open over a dialog that was opened meanwhile, and once for two clicks", async () => {
+  const p = opener(async () => { p.root.firstElementChild = {}; return p.bot; });
+  await p.open();
+  assert.equal(p.opened.length, 0);
+  const twice = opener(async () => twice.bot);
+  await Promise.all([twice.open(), twice.open()]);
+  assert.equal(twice.opened.length, 1);
+});
+
+test("the settings of a bot or a Pod that exists are opened only that way", () => {
+  const calls = [...app.matchAll(/^.*\bopen(?:Bot|Pod)Modal\((?!null).*$/gm)].map((m) => m[0]).filter((line) => !/^function |htmlOnly: true/.test(line));
+  assert.equal(calls.length, 2, calls.join("\n"));
+  for (const line of calls) assert.match(line, /^  return latestThen\(/);
+});
+
+test("a click on a Pod's skill starts from the list of the server", async () => {
+  let stored = ["a"];
+  const sent = [];
+  const p = {
+    state: { pods: [{ id: "p1", disabled_skills: [] }] }, toast() {}, api: async (_url, opts) => {
+      if (!opts) return { disabled_skills: [...stored] };
+      sent.push(stored = [...opts.body.disabled_skills]);
+      return {};
+    },
+  };
+  vm.runInNewContext(`${fn("togglePodSkill")}\nglobalThis.toggle = togglePodSkill;`, p);
+  await Promise.all([p.toggle("p1", { value: "b", checked: false }), p.toggle("p1", { value: "c", checked: false })]);
+  assert.deepEqual(sent, [["a", "b"], ["a", "b", "c"]]);
+});

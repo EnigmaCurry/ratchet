@@ -288,25 +288,6 @@ test("the note is redrawn from what the server answers", () => {
   syncBashWritesNote(null, {}); // a locked Pod shows no Env
 });
 
-test("an autosave of a bot redraws the note, and forgets one that the server leaves out", async () => {
-  const el = envField();
-  const bot = { id: "b1", env: {} };
-  const answers = [{ id: "b1", bash_writes_note: "asks" }, { id: "b1" }];
-  let n = 0;
-  const page = {
-    collectBotBody: () => ({ name: "b", n: ++n }), setBotAutosaveStatus() {}, toast: (m) => assert.fail(m), clearTimeout() {}, botAutosave: null, esc: (s) => s,
-    api: async () => answers.shift(), findBot: () => bot, syncBashWritesNote,
-  };
-  vm.runInNewContext(`${/^async function runBotAutosave\([\s\S]*?^}/m.exec(appJS)[0]}\nglobalThis.run = runBotAutosave;`, page);
-  const st = { botId: "b1", form: { dataset: {}, querySelector: (sel) => (sel === "#bot-env" ? el : null) }, lastJSON: "" };
-  await page.run(st);
-  assert.match(el.nextElementSibling.html, /asks/);
-  assert.equal(bot.bash_writes_note, "asks");
-  await page.run(st);
-  assert.equal(el.nextElementSibling, null);
-  assert.equal(bot.bash_writes_note, "");
-});
-
 test("tabs reach over exactly the sides of a dialog, also on a narrow screen", () => {
   const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   const bodies = [...css.matchAll(/^\s*\.modal-body \{[^}]*\}/gm)].map((m) => m[0]);

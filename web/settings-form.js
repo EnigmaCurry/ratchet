@@ -1,0 +1,125 @@
+// A settings dialog that stays open while others change the same record.
+//
+// The page keeps a record (a bot, a Pod) and a dialog shows it. Two rules keep one tab from
+// undoing what another one saved: a save sends only what was changed in this dialog, and a
+// field that was not changed here follows the record. Covered by web/settings-form.test.mjs.
+
+// How a page takes a whole record from the server, a bot or a Pod. Every field is taken as
+// it comes, but for:
+//   live     never taken: other events, or other parts of the page, keep them
+//   kept     left out by the server when it does not know them, so the old value stays
+//   emptied  left out by the server when they are empty, so the old value goes
+// internal/ui/settings_form_test.go fails when a field that the server can leave out is in
+// none of them.
+export const BOT_FIELDS = {
+  live: ["state", "current_activity", "state_seq", "tasks"],
+  kept: ["latest_reply_seq"],
+  emptied: ["vision_model", "avatar_config", "bash_writes_note", "active_checkpoint_id"],
+};
+export const POD_FIELDS = {
+  live: ["bots", "vm_status", "locked", "privileged_active", "privileged_restart_required", "pending_approval_count", "pending_boot_approval_count", "boot_files_asked"],
+  kept: ["owner_user_id", "member_role", "services_summary", "sandbox_image_status", "quota_cpu_cap", "quota_memory_cap_mb"],
+  emptied: ["extra_packages", "egress_policy", "bash_approval_policy", "bash_writes_note"],
+};
+
+// takeRecord puts what the server sent into record. A part of a record, which has no
+// created_at, changes only the fields that it has.
+export function takeRecord(record, sent, fields) {
+  for (const [key, value] of Object.entries(sent)) {
+    if (value !== undefined && !fields.live.includes(key)) record[key] = value;
+  }
+  if ("created_at" in sent) for (const key of fields.emptied) if (!(key in sent)) delete record[key];
+  return record;
+}
+
+// settingsJSON is a record without what is no setting, to see whether one changed.
+export function settingsJSON(record, fields) {
+  const skip = [...fields.live, ...fields.kept, "active_schedule_count", "sort_order"];
+  return JSON.stringify(Object.entries(record || {}).filter(([key]) => !skip.includes(key)).sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
+// changedSettings is what of now is not as in saved.
+export function changedSettings(now, saved) {
+  return Object.fromEntries(Object.entries(now).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(saved[key])));
+}
+
+const isBox = (el) => el.type === "checkbox" || el.type === "radio";
+export const controlValue = (el) => (isBox(el) ? el.checked : el.value);
+const controls = (root) => [...root.querySelectorAll("input, select, textarea")].filter((el) => !["file", "button", "submit"].includes(el.type));
+const controlKey = (el) => (el.dataset && el.dataset.ratColor ? `color ${el.dataset.ratColor}` : el.name || el.id);
+
+// noteShown notes what the controls show as what the record says. touched are those that
+// show something else since: the user, or a button, changed them.
+export function noteShown(root) {
+  for (const el of controls(root)) el._shown = controlValue(el);
+}
+const isTouched = (el) => el._shown !== undefined && el._shown !== controlValue(el);
+export const touched = (root) => controls(root).filter(isTouched);
+export const untouched = (root) => controls(root).filter((el) => !isTouched(el));
+
+const hasCaret = (el) => el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !isBox(el) && el.type !== "color");
+
+function show(el, fresh) {
+  if (isBox(el)) {
+    el.checked = el.defaultChecked = fresh.checked;
+    return;
+  }
+  if (el.tagName === "SELECT") el.innerHTML = fresh.innerHTML;
+  else el.defaultValue = fresh.defaultValue;
+  el.value = fresh.value;
+}
+
+// followRecord gives each untouched control of form the value of its twin in fresh, the same
+// form made from the record as it is now. The control with the caret stays as it is, and the
+// result says whether one was left as it is. same(el, twin) says that two values mean the same.
+export function followRecord(form, fresh, { active = null, same = () => false } = {}) {
+  const twins = new Map(controls(fresh).map((el) => [controlKey(el), el]));
+  const own = touched(form).map((el) => [el, controlValue(el)]);
+  const clean = untouched(form);
+  let left = own.length > 0; // they follow once they are saved, or as they were again
+  const follow = [];
+  for (const el of clean) {
+    const twin = el.name === "skill" ? null : twins.get(controlKey(el));
+    if (!twin || controlValue(twin) === controlValue(el) || same(el, twin)) continue;
+    if (el === active && hasCaret(el)) left = true;
+    else follow.push([el, twin]);
+  }
+  for (const [el, twin] of follow) show(el, twin);
+  // The rest of the dialog goes by these events. Their handlers can set other fields.
+  for (const [el] of follow) el.dispatchEvent(new Event("change"));
+  for (const [el, twin] of follow) show(el, twin);
+  for (const [el, value] of own) if (isBox(el)) el.checked = value; else el.value = value;
+  for (const el of clean) el._shown = controlValue(el);
+  return left;
+}
+
+// followSkills sets the box of each skill that is disabled in only one of the two lists, if
+// the user has not touched it.
+export function followSkills(root, before, after) {
+  const was = new Set(before || []);
+  const is = new Set(after || []);
+  for (const el of root.querySelectorAll('input[name="skill"]')) {
+    if (was.has(el.value) === is.has(el.value) || isTouched(el)) continue;
+    el.checked = !is.has(el.value);
+    el._shown = el.checked;
+  }
+}
+
+// isChanged says whether the user changed a control of a form as it was made or last
+// followed the record.
+export function isChanged(el) {
+  if (el._shown !== undefined) return isTouched(el);
+  if (el.tagName === "SELECT") return true;
+  return isBox(el) ? el.checked !== el.defaultChecked : el.value !== el.defaultValue;
+}
+
+// leaveOutUnchanged takes from body the settings whose control nobody changed: the server
+// keeps those, which someone else can have changed meanwhile. names has the control of a
+// setting that is called otherwise.
+export function leaveOutUnchanged(body, form, names = {}) {
+  for (const key of Object.keys(body)) {
+    const el = form.querySelector(`[name="${names[key] || key}"]`);
+    if (el && !isChanged(el)) delete body[key];
+  }
+  return body;
+}

@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { bashApprovalPolicyToSave } from "./bash-approval.js";
+import { leaveOutUnchanged } from "./settings-form.js";
 import { sandboxImageRequestValue } from "./sandboximage.js";
 
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -34,7 +35,7 @@ function dialog(pod = POD) {
   const page = {
     sent: [], fail: null, form, policies, state: { pods: [structuredClone(pod)] },
     FormData: class { get(name) { return fields[name] ? fields[name].value ?? null : null; } },
-    $: () => null, isAdmin: () => true, isPodLocked: () => false, isPodOwner: () => true, sandboxImageRequestValue, bashApprovalPolicyToSave,
+    $: () => null, isAdmin: () => true, isPodLocked: () => false, isPodOwner: () => true, sandboxImageRequestValue, bashApprovalPolicyToSave, leaveOutUnchanged,
     kvToObj: (v) => Object.fromEntries(v.split("\n").filter(Boolean).map((l) => l.split("="))),
     collectPodFirewallDraftFromDOM: () => ({ mode: policies["#pod-firewall-mode-select"].value }), validatePodFirewallDraft: (policy) => ({ ok: true, policy }),
     canonicalizePodEgressPolicyForDiff: (p) => p,
@@ -47,11 +48,9 @@ function dialog(pod = POD) {
     },
   };
   vm.runInNewContext(`${section("function collectPod(form)", "function collectBot(form)")}\n${section("async function savePod(form)", "// Builds the full PUT/POST body")}\nglobalThis.save = () => savePod(form);`, page);
-  // The settings that were sent, but for those the server must always be told.
   page.saved = async () => {
     await page.save();
-    const { display_name, privileged, allow_privileged_messages, allowed_privileged_pods, disabled_skills, ...rest } = page.sent.at(-1);
-    return rest;
+    return page.sent.at(-1);
   };
   return page;
 }
@@ -59,8 +58,7 @@ function dialog(pod = POD) {
 test("a new name alone sends no limits and nothing else that was not changed", async () => {
   const d = dialog();
   d.form.fields.display_name.value = "New";
-  assert.deepEqual(await d.saved(), {});
-  assert.equal(d.sent[0].display_name, "New");
+  assert.deepEqual(await d.saved(), { display_name: "New" });
 });
 
 test("a changed limit is sent alone, and an empty one as no limit", async () => {
@@ -83,6 +81,9 @@ test("each other setting is sent when it was changed", async () => {
     ["auto_lock_hours", "1", { auto_lock_seconds: 3600 }],
     ["ssh_enabled", true, { ssh_enabled: true }],
     ["speech_enabled", true, { speech_enabled: true }],
+    ["privileged", true, { privileged: true }],
+    ["allow_privileged", true, { allow_privileged_messages: true }],
+    ["allowed_privileged_pods", "", { allowed_privileged_pods: [] }],
   ]) {
     const d = dialog();
     d.form.fields[name][typeof value === "boolean" ? "checked" : "value"] = value;
@@ -96,14 +97,14 @@ test("what another window saved since the dialog was opened stays", async () => 
   Object.assign(d.state.pods[0], newer, { egress_policy: { mode: "strict" }, bash_approval_policy: { mode: "all", timeout_hours: 1, rules: [] } });
   d.form.fields.cpu_limit.value = "3";
   await d.save();
-  assert.deepEqual(d.sent[0], { ...newer, cpu_limit: 3, disabled_skills: [] });
+  assert.deepEqual(d.sent[0], { cpu_limit: 3 });
   // A change here counts.
   const mine = dialog();
   Object.assign(mine.state.pods[0], newer);
   mine.form.fields.display_name.value = "Mine";
   mine.policies["#pod-firewall-mode-select"].value = "offline";
   await mine.save();
-  assert.deepEqual(mine.sent[0], { ...newer, display_name: "Mine", egress_policy: { mode: "offline" }, disabled_skills: [] });
+  assert.deepEqual(mine.sent[0], { display_name: "Mine", egress_policy: { mode: "offline" } });
 });
 
 test("a setting whose save failed is sent again, also when it is as it was", async () => {

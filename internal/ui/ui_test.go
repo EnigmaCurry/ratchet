@@ -2930,6 +2930,7 @@ const sandbox = {
 };
 
 vm.createContext(sandbox);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sandbox);
 vm.runInContext(process.env.SWITCH_TAB, sandbox);
 vm.runInContext(process.env.FW_SECTION, sandbox);
 vm.runInContext(process.env.COLLECT_POD, sandbox);
@@ -4194,7 +4195,9 @@ const sandbox = {
   },
 };
 
+sandbox.structuredClone = structuredClone;
 vm.createContext(sandbox);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sandbox);
 for (const envKey of [
   "MODAL_INFRA",
   "TASK_MODALS",
@@ -8584,7 +8587,9 @@ const sandbox = {
   deselectArchivedOrRemovedBot: () => {},
   deselectChildTaskIfParentArchived: () => {},
 };
+sandbox.followOpenBotDialog = () => {};
 vm.createContext(sandbox);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sandbox);
 for (const key of ["TASK_TITLE_SECTION", "CREATE_SECTION", "UPDATE_SECTION", "EDIT_SECTION", "SLASH_SECTION", "BOT_UPDATED_SECTION"]) {
   vm.runInContext(process.env[key], sandbox);
 }

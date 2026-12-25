@@ -1944,3 +1944,6 @@ Ratchet also ships a rootless-Podman deployment (`RATCHET_RUNTIME=podman` in
   The Pod settings dialog sends only the limits and other settings that were changed in it, so
   that it does not undo what another window saved since it was opened
   (`leaveOutUnchangedPodFields`).
+  All dialogs that change a saved bot, Pod, endpoint, model or image setting do so: the server
+  keeps what a request leaves out. A bot's or a Pod's dialog opens on the server's record, and
+  its untouched fields follow `bot_updated` and `pod_updated` (`web/settings-form.js`).

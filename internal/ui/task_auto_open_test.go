@@ -143,7 +143,9 @@ const sb = {
   deselectChildTaskIfParentArchived: () => {},
 };
 
+sb.followOpenBotDialog = () => {};
 vm.createContext(sb);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 
 const chatIds = () => Array.from(sb.collectChatTileLeaves(sb.state.tileRoot), (l) => l.botId);
@@ -526,7 +528,9 @@ const sb = {
     return {};
   },
 };
+sb.structuredClone = structuredClone;
 vm.createContext(sb);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 
 let cbState = true;
@@ -534,6 +538,7 @@ const form = {
   dataset: { podId: "p1", botId: "b1" },
   _vals: { name: "coder", display_name: "Coder", avatar_head: "ratchet", temperature: "0.7", context_window: "262144" },
   addEventListener: () => {},
+  querySelectorAll: () => [],
   querySelector: (sel) => {
     if (sel === 'input[name="auto_tasks"]') return { checked: cbState };
     if (sel === "#bot-builtin-system-prompt") return builtinEl;

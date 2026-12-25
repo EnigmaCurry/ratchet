@@ -32,6 +32,10 @@ import {
   syncBashWritesNote,
   renderRestoreWarningsHTML,
 } from "/bash-approval.js";
+import {
+  BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
+  leaveOutUnchanged,
+} from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
@@ -19198,11 +19202,91 @@ function syncPodSettingsHints() {
   syncLimitHints($("#modal-root"), state.pods, state.me);
 }
 
+// latestThen fetches a record from the server and then opens its dialog, so that it does not
+// show what this page happened to know. A record that is locked opens as it is known.
+async function latestThen(url, take, open) {
+  const root = $("#modal-root");
+  const before = root && root.firstElementChild;
+  const nth = (state.settingsAsked = (state.settingsAsked || 0) + 1);
+  try {
+    take(await api(url));
+  } catch (e) {
+    if (e.status !== 423) {
+      toast(`The settings could not be loaded: ${e.message}`, "error");
+      return;
+    }
+  }
+  // Another dialog was opened, or this one closed, in the meantime.
+  if (nth === state.settingsAsked && (root && root.firstElementChild) === before) open();
+}
+
+function openPodSettings(pod, opts = {}) {
+  const known = () => state.pods.find((x) => x.id === pod.id) || pod;
+  return latestThen(`/api/pods/${encodeURIComponent(pod.id)}`, (sent) => takeRecord(known(), sent, POD_FIELDS), () => openPodModal(known(), opts));
+}
+
+function openBotSettings(bot, podId, opts = {}) {
+  const known = () => findBot(bot.id) || bot;
+  return latestThen(`/api/bots/${encodeURIComponent(bot.id)}`, (sent) => takeRecord(known(), sent, BOT_FIELDS), () => openBotModal(known(), podId, opts));
+}
+
+// followOpenPodDialog shows in an open Pod dialog what the page knows of the Pod by now, but
+// for what the user changed there. A policy is one setting: it follows as a whole or not.
+function followOpenPodDialog() {
+  const root = $("#modal-root");
+  const form = root && root.querySelector ? root.querySelector('form[data-form="pod"]') : null;
+  const pod = form && form._podSeen && state.pods.find((x) => x.id === form.dataset.podId);
+  if (!pod || isPodLocked(pod) || isPodLocked(form._podSeen)) return;
+  if (!form._podWaits && settingsJSON(pod, POD_FIELDS) === settingsJSON(form._podSeen, POD_FIELDS)) return;
+  const fresh = document.createElement("template");
+  fresh.innerHTML = openPodModal(pod, { htmlOnly: true });
+  const active = document.activeElement;
+  let waits = false;
+  const section = (selector, key, isOwn, wire) => {
+    const old = form.querySelector(selector);
+    const now = fresh.content.querySelector(selector);
+    if (!old || !now || JSON.stringify(pod[key]) === JSON.stringify(form._podOpened[key]) || isOwn()) return;
+    if (old.contains(active)) {
+      waits = true;
+      return;
+    }
+    old.replaceWith(now);
+    form._podOpened[key] = pod[key];
+    wire(root, pod);
+    noteShown(now);
+  };
+  section(".pod-firewall-field", "egress_policy", () => {
+    if (!form.querySelector("#pod-firewall-mode-select")) return false;
+    const draft = canonicalizePodEgressPolicyForDiff(collectPodFirewallDraftFromDOM(form));
+    return form.dataset.fwApplyPending === "1" || JSON.stringify(draft) !== JSON.stringify(canonicalizePodEgressPolicyForDiff(form._podOpened.egress_policy));
+  }, wirePodFirewallControls);
+  section(".pod-ba-field", "bash_approval_policy", () => {
+    const mode = form.querySelector("#pod-ba-mode-select");
+    if (!mode) return false;
+    const draft = validateBashApprovalPolicyDraft(collectPodBashApprovalDraftFromDOM(form));
+    return Boolean(form._podBashSent) || mode.dataset.chosen === "1" || touched(form.querySelector(".pod-ba-field")).length > 0
+      || !draft.ok || Boolean(bashApprovalPolicyToSave(draft.policy, form._podOpened.bash_approval_policy, false));
+  }, wirePodBashApprovalControls);
+  const sameValue = (el, twin) => Boolean(el.closest(".pod-firewall-field, .pod-ba-field")) || sameEnv(el, twin) || el.value.trim() === twin.value.trim() && el.type !== "checkbox";
+  waits = followRecord(form, fresh.content, { active, same: sameValue }) || waits;
+  syncBashWritesNote(form.querySelector("#pod-env"), pod, esc);
+  followSkills(root, form._podSeen.disabled_skills, pod.disabled_skills);
+  form._podSeen = structuredClone({ ...pod, bots: [], vm_status: null });
+  form._podWaits = waits;
+}
+
+// sameEnv says whether two Env textareas hold the same variables.
+function sameEnv(el, twin) {
+  if (el.name !== "env") return false;
+  const sorted = (text) => JSON.stringify(Object.entries(kvToObj(text)).sort());
+  return sorted(el.value) === sorted(twin.value);
+}
+
 function openPodModal(existing, opts = {}) {
   const p = existing || {};
   const isNew = !existing;
   const activeTab = opts.initialTab || "general";
-  newPodRestore = {
+  if (!opts.htmlOnly) newPodRestore = {
     file: null,
     kind: "",
     parsedFido: null,
@@ -19435,6 +19519,7 @@ function openPodModal(existing, opts = {}) {
       </div>`
     }`;
 
+  if (opts.htmlOnly) return body; // for followOpenPodDialog
   openModal(isNew ? "New Pod" : `Pod · ${esc(p.display_name || p.slug)}`, body, {
     wide: !isNew,
     className: isNew ? "" : "pod-modal",
@@ -19478,6 +19563,11 @@ function openPodModal(existing, opts = {}) {
       const form = root.querySelector("form");
       if (form) {
         form._podOpened = { egress_policy: p.egress_policy, bash_approval_policy: p.bash_approval_policy };
+        if (!isNew) {
+          form._podSeen = structuredClone({ ...p, bots: [], vm_status: null });
+          noteShown(form);
+          form.addEventListener("focusout", () => setTimeout(followOpenPodDialog));
+        }
         form.addEventListener(
           "invalid",
           (ev) => {
@@ -21656,9 +21746,9 @@ function handlePodUpdated(ev) {
   const idx = state.pods.findIndex((p) => p.id === updated.id);
   if (idx >= 0) {
     const cur = state.pods[idx];
-    if (updated.bash_approval_policy !== undefined) cur.bash_approval_policy = updated.bash_approval_policy;
-    if (updated.egress_policy !== undefined) cur.egress_policy = updated.egress_policy;
-    if (updated.display_name !== undefined) cur.display_name = updated.display_name;
+    if (!isPodLocked(cur)) takeRecord(cur, updated, POD_FIELDS);
+    else if (updated.display_name !== undefined) cur.display_name = updated.display_name;
+    followOpenPodDialog();
     if (updated.pending_approval_count !== undefined) {
       cur.pending_approval_count = Math.max(0, Number(updated.pending_approval_count) || 0);
     }
@@ -22505,16 +22595,26 @@ async function togglePodSkill(podId, cb) {
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod) return;
   const name = cb.value;
-  const disabled = new Set(pod.disabled_skills || []);
-  if (cb.checked) disabled.delete(name);
-  else disabled.add(name);
+  const on = cb.checked;
+  // One at a time, and each on the list as the server has it: it is saved as a whole.
+  const before = state.podSkillSaves || Promise.resolve();
+  let done;
+  state.podSkillSaves = new Promise((resolve) => (done = resolve));
   try {
+    await before;
+    const latest = await api(`/api/pods/${encodeURIComponent(podId)}`);
+    const disabled = new Set(latest.disabled_skills || []);
+    if (on) disabled.delete(name);
+    else disabled.add(name);
     await api(`/api/pods/${podId}`, { method: "PUT", body: { disabled_skills: [...disabled] } });
     pod.disabled_skills = [...disabled];
-    toast(cb.checked ? `Enabled ${name}` : `Disabled ${name}`, "ok");
+    cb._shown = on;
+    toast(on ? `Enabled ${name}` : `Disabled ${name}`, "ok");
   } catch (e) {
     toast(e.message, "error");
-    cb.checked = !cb.checked;
+    cb.checked = !on;
+  } finally {
+    done();
   }
 }
 
@@ -23105,7 +23205,7 @@ function openBotModal(existing, podId, opts = {}) {
           <label>Voice style</label>
           <select name="tts_style" id="bot-tts-style-select">${renderVoiceStyleOptions(b.tts_style)}</select>
           <div class="hint" id="bot-tts-style-hint"></div>
-          <textarea name="tts_style_prompt" id="bot-tts-style-prompt" rows="3" style="margin-top:6px" spellcheck="true"></textarea>
+          <textarea name="tts_style_prompt" id="bot-tts-style-prompt" rows="3" style="margin-top:6px" spellcheck="true">${b.tts_style === "prompt" ? esc(b.tts_style_prompt || "") : ""}</textarea>
         </div>
         ${goldeneyePanel}
         ${ratchetPanel}
@@ -23203,6 +23303,7 @@ function openBotModal(existing, podId, opts = {}) {
     <div class="modal-foot-group">${botFooterLeft}</div>
     <div class="modal-foot-group right">${botFooterRight}</div>`;
 
+  if (opts.htmlOnly) return body; // for followOpenBotDialog
   openModal(isNew ? "New Bot" : `Bot · ${esc(b.display_name || b.name)}`, body, {
     footerHTML: botFooterHTML,
     footerClass: "modal-foot-split",
@@ -23282,7 +23383,7 @@ function openBotModal(existing, podId, opts = {}) {
         if (ratPanel) ratPanel.hidden = head !== "ratchet";
         if (phosphorPanel) phosphorPanel.hidden = !PHOSPHOR_THEME_KEYS[head];
         state.previewAvatarHead = head;
-        const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
+        const baseCfg = parseAvatarConfigObject(existing ? ((form && form._botRecord) || existing).avatar_config : "");
         if (head === "goldeneye" && form) {
           for (const k of GOLDENEYE_CONFIG_KEYS) delete baseCfg[k];
           Object.assign(baseCfg, buildGoldeneyeConfigFromForm(form, podId));
@@ -23304,7 +23405,7 @@ function openBotModal(existing, podId, opts = {}) {
         avatarSel.addEventListener("change", () => {
           const head = normalizeAvatarHead(avatarSel.value);
           if (phosphorSel && PHOSPHOR_THEME_KEYS[head]) {
-            phosphorSel.innerHTML = phosphorThemeOptions(head, existing ? existing.avatar_config : "");
+            phosphorSel.innerHTML = phosphorThemeOptions(head, existing ? ((form && form._botRecord) || existing).avatar_config : "");
           }
           syncModalAvatarPreview();
         });
@@ -23423,7 +23524,9 @@ function openBotModal(existing, podId, opts = {}) {
       // Refresh the Phonon voice catalog while preserving the currently
       // selected voice (including a custom voice name not in the catalog).
       const refreshVoiceStyles = wireBotVoiceStyle(root, b);
-      if (!isNew) wireBotAutosave(root.querySelector('form[data-form="bot"]'));
+      if (!isNew) wireBotAutosave(root.querySelector('form[data-form="bot"]'), b);
+      // What the dialog itself loads into its fields is no change by the user.
+      const loaded = (fn) => settleBotForm(isNew ? null : root.querySelector('form[data-form="bot"]'), fn);
       if (opts.tab) {
         const tabBtn = root.querySelector(`.tab[data-tab="${opts.tab}"]`);
         if (tabBtn) switchTab(tabBtn);
@@ -23463,45 +23566,36 @@ function openBotModal(existing, podId, opts = {}) {
       }
       if (typeof refreshAccountLLMCache === "function") void refreshAccountLLMCache().then((llmData) => {
         if (!llmData) return;
-        const chatSel = root.querySelector("#bot-llm-model-select");
-        const visSel = root.querySelector("#bot-vision-llm-model-select");
-        const taskSel = root.querySelector("#bot-task-llm-model-select");
-        if (chatSel && chatSel.isConnected) {
-          const cur = chatSel.value || chatSel.dataset.selectedId || "";
-          chatSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "chat");
-          chatSel.value = cur;
-        }
-        if (visSel && visSel.isConnected) {
-          const cur = visSel.value || visSel.dataset.selectedId || "";
-          visSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "vision");
-          visSel.value = cur;
-        }
-        if (taskSel && taskSel.isConnected) {
-          const cur = taskSel.value || taskSel.dataset.selectedId || "";
-          taskSel.innerHTML = renderBotModelSelectHTML(llmData, cur, "task");
-          taskSel.value = cur;
-        }
+        loaded(() => {
+          for (const [selector, kind] of [["#bot-llm-model-select", "chat"], ["#bot-vision-llm-model-select", "vision"], ["#bot-task-llm-model-select", "task"]]) {
+            const sel = root.querySelector(selector);
+            if (!sel || !sel.isConnected) continue;
+            const cur = sel.value;
+            sel.innerHTML = renderBotModelSelectHTML(llmData, cur, kind);
+            sel.value = cur;
+          }
+        });
         syncBotCrossWarn(llmData);
-        const f = root.querySelector('form[data-form="bot"]');
-        if (f && botAutosave && botAutosave.form === f && !botAutosave.timer && !botAutosave.saving) {
-          botAutosave.lastJSON = JSON.stringify(collectBotBody(f));
-        }
       });
       fetchTtsVoices().then(() => {
-        if (refreshVoiceStyles) refreshVoiceStyles();
-        const sel = root.querySelector("#bot-tts-voice-select");
-        if (!sel) return;
-        const current = sel.value || "default";
-        sel.innerHTML = renderVoiceOptions(current);
-        sel.value = current;
+        loaded(() => {
+          if (refreshVoiceStyles) refreshVoiceStyles();
+          const sel = root.querySelector("#bot-tts-voice-select");
+          if (!sel) return;
+          const current = sel.value || "default";
+          sel.innerHTML = renderVoiceOptions(current);
+          sel.value = current;
+        });
       });
       const listEl = root.querySelector("#bot-skill-list");
       try {
         const params = new URLSearchParams({ pod_id: podId });
         if (existing) params.set("bot_id", existing.id);
         const res = await api(`/api/skills?${params}`);
-        listEl.innerHTML = renderSkillChecks(res.skills || []);
-        listEl.closest("[data-skill-section]").dataset.loaded = "1";
+        loaded(() => {
+          listEl.innerHTML = renderSkillChecks(res.skills || []);
+          listEl.closest("[data-skill-section]").dataset.loaded = "1";
+        });
       } catch (e) {
         listEl.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
       }
@@ -26020,6 +26114,8 @@ async function refreshPods() {
       if (!(p.vm_status && p.vm_status.image_quarantined)) rearmParkedFilesTilePreviews("image", p.id);
     }
     fetchMissingPodServices();
+    followOpenBotDialog();
+    followOpenPodDialog();
     void restoreWatch.podsListed(state.pods.map((p) => p.id));
   } catch (e) {
     toast(e.message, "error");
@@ -27155,7 +27251,7 @@ async function setBotArchived(botId, archived, opts = {}) {
   if (opts.fromModal) {
     if (opts.returnToPodBots && podId) {
       const p = state.pods.find((x) => x.id === podId);
-      if (p) openPodModal(p, { initialTab: "bots" });
+      if (p) openPodSettings(p, { initialTab: "bots" });
       else closeModal();
     } else {
       closeModal();
@@ -27249,33 +27345,20 @@ function collectPod(form) {
   return out;
 }
 
-// The settings of a Pod that the server keeps when they are not named, and those it
-// must be told, each with its field in the settings dialog.
-const POD_FIELDS_KEPT = {
-  cpu_limit: "cpu_limit", memory_limit_mb: "memory_limit_mb", idle_reap_seconds: "idle_reap_seconds", sandbox_image: "sandbox_image",
-  auto_lock_seconds: "auto_lock_hours", ssh_enabled: "ssh_enabled", speech_enabled: "speech_enabled", env: "env",
-};
-const POD_FIELDS_NEEDED = {
-  display_name: "display_name", privileged: "privileged", allow_privileged_messages: "allow_privileged", allowed_privileged_pods: "allowed_privileged_pods",
-};
+// The settings of a Pod whose field in the dialog is called otherwise.
+const POD_FIELD_NAMES = { auto_lock_seconds: "auto_lock_hours", allow_privileged_messages: "allow_privileged" };
 
 // leaveOutUnchangedPodFields takes from body what the user did not change in this dialog:
-// another window can have saved newer values since it was opened. Of what the server must
-// be told, latest (the Pod as this page knows it now) has the value. A field that was sent
-// once is sent again, since a save that failed can have been stored.
-function leaveOutUnchangedPodFields(body, form, latest) {
+// another window can have saved newer values since it was opened, and the server keeps what
+// is not named. A field that was sent once is sent again, since a save that failed can have
+// been stored.
+function leaveOutUnchangedPodFields(body, form) {
+  const all = { ...body };
+  leaveOutUnchanged(body, form, POD_FIELD_NAMES);
+  if (!form.querySelector('[name="privileged"]')) delete body.privileged; // only an admin's dialog has it
   const sent = (form._podSent = form._podSent || new Set());
-  const unchanged = (name) => {
-    const el = form.querySelector(`[name="${name}"]`);
-    if (!el || sent.has(name)) return false;
-    if (el.type === "checkbox" ? el.checked === el.defaultChecked : el.value === el.defaultValue) return true;
-    sent.add(name);
-    return false;
-  };
-  for (const [key, name] of Object.entries(POD_FIELDS_KEPT)) if (unchanged(name)) delete body[key];
-  for (const [key, name] of Object.entries(POD_FIELDS_NEEDED)) {
-    if (unchanged(name) && latest && latest[key] !== undefined) body[key] = latest[key];
-  }
+  for (const key of sent) if (key in all) body[key] = all[key];
+  for (const key of Object.keys(body)) if (key !== "slug") sent.add(key);
 }
 
 function collectBot(form) {
@@ -27284,7 +27367,7 @@ function collectBot(form) {
   const head = normalizeAvatarHead(get("avatar_head"));
   const podId = form.dataset.podId || "";
   const botId = form.dataset.botId || "";
-  const existing = botId ? findBot(botId) : null;
+  const existing = botId ? form._botRecord || findBot(botId) : null;
   const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
   let avatarConfig = "";
   if (head === "goldeneye") {
@@ -27390,7 +27473,7 @@ async function savePod(form) {
     return;
   }
   const existing = podId && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podId) : null;
-  if (podId) leaveOutUnchangedPodFields(body, form, existing);
+  if (podId) leaveOutUnchangedPodFields(body, form);
   const opened = (form && form._podOpened) || existing || {}; // the policies that the dialog showed at first
   const fwModeSel = form && typeof form.querySelector === "function" ? form.querySelector("#pod-firewall-mode-select") : null;
   const modalEl = (form && typeof form.closest === "function" && form.closest(".modal")) || $("#modal-root");
@@ -27493,7 +27576,6 @@ async function savePod(form) {
   try {
     if (podId) {
       delete body.slug;
-      if (existing) body.disabled_skills = existing.disabled_skills || [];
       const updated = await api(`/api/pods/${encodeURIComponent(podId)}`, { method: "PUT", body });
       if (form && form.dataset) {
         delete form.dataset.fwApplyPending;
@@ -27685,7 +27767,7 @@ function collectBotBody(form) {
     });
     body.disabled_skills = disabled;
   } else if (botId) {
-    const ex = findBot(botId);
+    const ex = form._botRecord || findBot(botId);
     body.disabled_skills = ex ? ex.disabled_skills || [] : [];
   }
   return body;
@@ -27702,7 +27784,7 @@ const BOT_AUTOSAVE_CHANGE_MS = 250;
 // they are saved when the field is committed, never mid-typing.
 const BOT_AUTOSAVE_COMMIT_ONLY = new Set(["name", "display_name"]);
 
-let botAutosave = null; // { form, botId, lastJSON, timer, saving, again, savedAny }
+let botAutosave = null; // { form, botId, saved, timer, saving, again, waits, savedAny }
 
 function setBotAutosaveStatus(text, isError) {
   const el = document.querySelector("#bot-autosave-status");
@@ -27711,19 +27793,13 @@ function setBotAutosaveStatus(text, isError) {
   el.style.color = isError ? "var(--danger, #e5484d)" : "";
 }
 
-function wireBotAutosave(form) {
+// saved is what the settings of the form were when they were last the server's: a save sends
+// what differs from it. The form has a copy of the bot as it shows it (_botRecord).
+function wireBotAutosave(form, bot) {
   if (!form || !form.dataset.botId) return;
-  const initBody = collectBotBody(form);
-  const st = {
-    form,
-    botId: form.dataset.botId,
-    lastJSON: JSON.stringify(initBody),
-    lastDisableAutoTasks: Boolean(initBody.disable_auto_tasks),
-    timer: 0,
-    saving: false,
-    again: false,
-    savedAny: false,
-  };
+  form._botRecord = structuredClone({ ...bot, tasks: [] });
+  noteShown(form);
+  const st = { form, botId: form.dataset.botId, saved: collectBotBody(form), timer: 0, saving: false, again: false, waits: false, savedAny: false };
   botAutosave = st;
   const schedule = (ms) => {
     clearTimeout(st.timer);
@@ -27741,6 +27817,75 @@ function wireBotAutosave(form) {
   form.addEventListener("click", (e) => {
     if (e.target && e.target.closest("button")) schedule(BOT_AUTOSAVE_CHANGE_MS);
   });
+  form.addEventListener("focusout", () => setTimeout(followOpenBotDialog));
+}
+
+// settleBotForm lets fn change fields of the form that the user did not: what is not the
+// user's own change by then counts as saved, and is not sent.
+function settleBotForm(form, fn) {
+  const st = botAutosave && botAutosave.form === form ? botAutosave : null;
+  if (!st) {
+    fn();
+    return;
+  }
+  const own = changedSettings(collectBotBody(form), st.saved);
+  const clean = untouched(form);
+  fn();
+  for (const el of clean) el._shown = controlValue(el);
+  for (const [key, value] of Object.entries(collectBotBody(form))) if (!(key in own)) st.saved[key] = value;
+}
+
+// followOpenBotDialog shows in an open bot dialog what the page knows of the bot by now, but
+// for what the user changed there, and for the field with the caret until that leaves it.
+function followOpenBotDialog() {
+  const st = botAutosave;
+  const bot = st && st.form.isConnected ? findBot(st.botId) : null;
+  const pod = bot && findPodForBot(st.botId);
+  if (!bot || !pod || isPodLocked(pod)) return;
+  const seen = st.form._botRecord;
+  if (!st.waits && settingsJSON(bot, BOT_FIELDS) === settingsJSON(seen, BOT_FIELDS)) return;
+  settleBotForm(st.form, () => {
+    const fresh = document.createElement("template");
+    fresh.innerHTML = openBotModal(bot, bot.pod_id, { htmlOnly: true });
+    st.form._botRecord = structuredClone({ ...bot, tasks: [] });
+    const colors = st.form.querySelector(".rat-swatches");
+    const own = touched(st.form);
+    if (colors && !own.some((el) => el.dataset.ratColor)) colors.dataset.customColors = fresh.content.querySelector(".rat-swatches").dataset.customColors;
+    // The style and its text are one: a text that is being written stays with its style.
+    const style = own.some((el) => /^tts_style/.test(el.name));
+    st.waits = followRecord(st.form, fresh.content, {
+      active: document.activeElement,
+      same: (el, twin) =>
+        (/^tts_style/.test(el.name) && (style || (el.name === "tts_style_prompt" && bot.tts_style !== "prompt"))) ||
+        sameEnv(el, twin) ||
+        (el.type !== "checkbox" && el.value.trim() === twin.value.trim()),
+    });
+    const text = st.form.querySelector("#bot-tts-style-prompt");
+    if (text && !style) text.dispatchEvent(new Event("input")); // which notes it as the draft
+    followSkills(st.form, seen.disabled_skills, bot.disabled_skills);
+  });
+  syncBashWritesNote(st.form.querySelector("#bot-env"), bot, esc);
+}
+
+// The settings that decide what a task may send to which model endpoint, judged together.
+const BOT_MODEL_FIELDS = { llm_model_id: "#bot-llm-model-select", task_llm_model_id: "#bot-task-llm-model-select", task_share_parent_context: "#bot-task-share-parent-context" };
+
+// resetBotModelFields shows the models as they are stored, after the server refused others
+// or the user took them back.
+function resetBotModelFields(st) {
+  const saved = findBot(st.botId);
+  if (!saved || !st.form) return;
+  for (const [key, selector] of Object.entries(BOT_MODEL_FIELDS)) {
+    const el = st.form.querySelector(selector);
+    if (!el) continue;
+    if (el.type === "checkbox") el.checked = Boolean(saved[key]);
+    else el.value = saved[key] || "";
+    el._shown = controlValue(el);
+  }
+  const now = collectBotBody(st.form);
+  for (const key of Object.keys(BOT_MODEL_FIELDS)) st.saved[key] = now[key];
+  if (typeof st.form._syncBotCrossWarn === "function") st.form._syncBotCrossWarn();
+  st.again = true; // what else was changed is still to be saved
 }
 
 async function runBotAutosave(st) {
@@ -27752,15 +27897,17 @@ async function runBotAutosave(st) {
   }
   // The form may already be detached (flush on close); its field values are
   // still readable.
-  const body = collectBotBody(st.form);
-  if (!body.name) {
+  const now = collectBotBody(st.form);
+  if (!now.name) {
     if (botAutosave === st) setBotAutosaveStatus("Name (slug) is required", true);
     return;
   }
-  const json = JSON.stringify(body);
-  if (json === st.lastJSON) return;
-  const nextDisableAutoTasks = Boolean(body.disable_auto_tasks);
-  const autoTasksChanged = nextDisableAutoTasks !== Boolean(st.lastDisableAutoTasks);
+  const body = changedSettings(now, st.saved);
+  if (!Object.keys(body).length) {
+    noteShown(st.form);
+    return;
+  }
+  const sent = touched(st.form).map((el) => [el, controlValue(el)]);
   st.saving = true;
   if (botAutosave === st) setBotAutosaveStatus("Saving…");
   try {
@@ -27769,23 +27916,13 @@ async function runBotAutosave(st) {
       updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
     } catch (e) {
       if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
-        const msg = body.task_share_parent_context
+        const msg = now.task_share_parent_context
           ? "This encrypted Pod will send task prompts, MEMORY.md, and parent conversation history (snapshots and read_parent_history) to a different model endpoint.\n\nConfirm this change?"
           : "This encrypted Pod will send task prompts and MEMORY.md to a different model endpoint than this bot.\n\nConfirm this change?";
         if (confirm(msg)) {
           updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body: { ...body, confirm_cross_endpoint: true } });
         } else {
-          const savedBot = findBot(st.botId);
-          if (savedBot && st.form) {
-            const taskSel = st.form.querySelector("#bot-task-llm-model-select");
-            const chatSel = st.form.querySelector("#bot-llm-model-select");
-            const shareCb = st.form.querySelector("#bot-task-share-parent-context");
-            if (taskSel) taskSel.value = savedBot.task_llm_model_id || "";
-            if (chatSel) chatSel.value = savedBot.llm_model_id || "";
-            if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
-            st.lastJSON = JSON.stringify(collectBotBody(st.form));
-            if (typeof st.form._syncBotCrossWarn === "function") st.form._syncBotCrossWarn();
-          }
+          resetBotModelFields(st);
           if (botAutosave === st) setBotAutosaveStatus("Change cancelled");
           return;
         }
@@ -27793,51 +27930,40 @@ async function runBotAutosave(st) {
         throw e;
       }
     }
-    st.lastJSON = json;
-    st.lastDisableAutoTasks = nextDisableAutoTasks;
+    Object.assign(st.saved, body);
+    for (const [el, value] of sent) el._shown = value;
     st.savedAny = true;
     // The bot_updated event refreshes the visible UI; keep the rest of the
     // local record (model, prompts, skills…) current as well.
     const bot = findBot(st.botId);
     if (updated && typeof updated === "object") {
-      // The server leaves the note out when there is none: the old one must go then.
-      if (bot) Object.assign(bot, { bash_writes_note: "" }, updated);
-      syncBashWritesNote(st.form && st.form.querySelector ? st.form.querySelector("#bot-env") : null, updated, esc);
+      if (bot) takeRecord(bot, updated, BOT_FIELDS);
+      if (botAutosave === st) followOpenBotDialog();
     }
     const builtinEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-builtin-system-prompt") : null;
     const podId = (st.form && st.form.dataset && st.form.dataset.podId) || (bot && bot.pod_id) || "";
-    if (builtinEl && builtinEl.isConnected && podId && autoTasksChanged) {
+    if (builtinEl && builtinEl.isConnected && podId && "disable_auto_tasks" in body) {
       api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt?bot_id=${encodeURIComponent(st.botId)}`)
         .then((res) => {
           if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
-            builtinEl.value = res.builtin_prompt;
+            builtinEl.value = builtinEl._shown = res.builtin_prompt;
           }
         })
         .catch(() => {});
     }
-    // Clear any prior inline policy refusal banner once a save succeeds.
-    const policyErrEl = st.form && st.form.querySelector ? st.form.querySelector("#bot-task-policy-error") : null;
+    // Clear any prior inline policy refusal banner once a save of the models succeeds.
+    const policyErrEl = Object.keys(BOT_MODEL_FIELDS).some((key) => key in body) && st.form && st.form.querySelector ? st.form.querySelector("#bot-task-policy-error") : null;
     if (policyErrEl) { policyErrEl.hidden = true; policyErrEl.textContent = ""; }
     if (botAutosave === st) setBotAutosaveStatus("Saved");
   } catch (e) {
     let errText = e.message || String(e);
-    if (e && (e.status === 403 || e.status === 409 || e.status === 423)) {
+    if (e && (e.status === 403 || e.status === 409 || e.status === 423) && Object.keys(BOT_MODEL_FIELDS).some((key) => key in body)) {
       errText = typeof formatCrossEndpointRefusalError === "function"
         ? formatCrossEndpointRefusalError(e, "Only the Pod owner may change this cross-endpoint setting.")
         : (e.message || "Only the Pod owner may change this cross-endpoint setting.");
-      const savedBot = findBot(st.botId);
-      if (savedBot && st.form) {
-        const taskSel = st.form.querySelector("#bot-task-llm-model-select");
-        const chatSel = st.form.querySelector("#bot-llm-model-select");
-        const shareCb = st.form.querySelector("#bot-task-share-parent-context");
-        if (taskSel) taskSel.value = savedBot.task_llm_model_id || "";
-        if (chatSel) chatSel.value = savedBot.llm_model_id || "";
-        if (shareCb) shareCb.checked = Boolean(savedBot.task_share_parent_context);
-        st.lastJSON = JSON.stringify(collectBotBody(st.form));
-        if (typeof st.form._syncBotCrossWarn === "function") st.form._syncBotCrossWarn();
-        const policyErrEl = st.form.querySelector("#bot-task-policy-error");
-        if (policyErrEl) { policyErrEl.textContent = errText; policyErrEl.hidden = false; }
-      }
+      resetBotModelFields(st);
+      const policyErrEl = st.form.querySelector("#bot-task-policy-error");
+      if (policyErrEl) { policyErrEl.textContent = errText; policyErrEl.hidden = false; }
     }
     if (botAutosave === st) setBotAutosaveStatus("Not saved: " + errText, true);
     toast(errText, "error");
@@ -29052,6 +29178,7 @@ function openLLMEndpointFormModal(endpointId) {
       <button type="button" class="btn ghost" data-action="open-account-llm">Back</button>
       <button type="submit" form="llm-endpoint-form" class="btn primary">${isEdit ? "Save Endpoint" : "Add Endpoint"}</button>`,
     onMount: (root) => {
+      noteShown(root.querySelector("form"));
       if (!providesAccountDefault) return;
       const cb = root.querySelector('input[name="enabled"]');
       const warn = root.querySelector("#llm-disable-default-warn");
@@ -29128,6 +29255,11 @@ async function saveAccountLLMEndpoint(form) {
   const clearHeaders = Boolean(form.querySelector('[name="clear_headers"]')?.checked);
   if (clearHeaders) body.clear_headers = true;
   else if (headersText) body.headers = parseHeadersText(headersText);
+  if (isEdit) {
+    const shownURL = body.base_url;
+    leaveOutUnchanged(body, form, { headers: "headers_text" });
+    if (body.api_key || body.headers) body.base_url = shownURL; // they are for the server that this dialog shows
+  }
 
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
@@ -29279,6 +29411,7 @@ function openLLMModelFormModal(endpointId, modelRowId) {
       <button type="button" class="btn ghost" data-action="open-account-llm">Back</button>
       <button type="submit" form="llm-model-form" class="btn primary">${isEdit ? "Save Model" : "Add Model"}</button>`,
     onMount: (root) => {
+      noteShown(root.querySelector("form"));
       if (!isAccountDefault) return;
       const cb = root.querySelector('input[name="enabled"]');
       const warn = root.querySelector("#llm-disable-default-warn");
@@ -29307,6 +29440,7 @@ async function saveAccountLLMModel(form) {
     supports_vision: Boolean(form.querySelector('[name="supports_vision"]')?.checked),
     enabled: Boolean(form.querySelector('[name="enabled"]')?.checked),
   };
+  if (isEdit) leaveOutUnchanged(body, form);
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
@@ -30838,7 +30972,7 @@ async function afterPodSandboxImageChange(podId) {
   const form = $("#pod-settings-form");
   if (form && form.dataset.podId === podId) {
     const pod = (state.pods || []).find((x) => x.id === podId);
-    if (pod) openPodModal(pod, { initialTab: "runtime" });
+    if (pod) openPodSettings(pod, { initialTab: "runtime" });
   }
 }
 
@@ -31095,23 +31229,16 @@ async function saveAdminEditUser(form) {
   }
 }
 
-async function reloadAccountImageSettingsModalBody(expectedModal = null) {
-  const modal = expectedModal || resolveModalElement($("#modal-root"));
-  if (!modal || !isActiveModalElement(modal)) return;
-  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
-  if (!mb || !isActiveModalElement(mb)) return;
-  try {
-    const cfg = await api("/api/account/image-settings");
-    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
-    const hasKey = Boolean(cfg && cfg.has_api_key);
-    const hint = (cfg && cfg.api_key_hint) || "configured";
-    const defBase = (cfg && cfg.default_base_url) || "https://api.openai.com/v1";
-    const defModel = (cfg && cfg.default_model) || "gpt-image-1";
-    const savedModel = (cfg && cfg.image_model) || "";
-    const initialModelOpt = savedModel
-      ? `<option value="${escAttr(savedModel)}" selected>${esc(savedModel)}</option>`
-      : `<option value="">Enter API key to load models…</option>`;
-    mb.innerHTML = `
+function accountImageSettingsFormHTML(cfg) {
+  const hasKey = Boolean(cfg && cfg.has_api_key);
+  const hint = (cfg && cfg.api_key_hint) || "configured";
+  const defBase = (cfg && cfg.default_base_url) || "https://api.openai.com/v1";
+  const defModel = (cfg && cfg.default_model) || "gpt-image-1";
+  const savedModel = (cfg && cfg.image_model) || "";
+  const initialModelOpt = savedModel
+    ? `<option value="${escAttr(savedModel)}" selected>${esc(savedModel)}</option>`
+    : `<option value="">Enter API key to load models…</option>`;
+  return `
       <form data-form="account-image-settings" id="account-image-settings-form" data-has-key="${hasKey ? "1" : "0"}" data-saved-model="${escAttr(savedModel)}">
         <div class="small muted" style="margin:0 0 12px; line-height:1.5">
           Configure an optional OpenAI-compatible image pipeline on your user account (<strong>${esc((cfg && cfg.user) || (state.me && state.me.user) || "account")}</strong>).
@@ -31135,6 +31262,18 @@ async function reloadAccountImageSettingsModalBody(expectedModal = null) {
           )}
         </div>
       </form>`;
+}
+
+async function reloadAccountImageSettingsModalBody(expectedModal = null) {
+  const modal = expectedModal || resolveModalElement($("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
+  try {
+    const cfg = await api("/api/account/image-settings");
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
+    const hasKey = Boolean(cfg && cfg.has_api_key);
+    mb.innerHTML = accountImageSettingsFormHTML(cfg);
     setModalFooter(
       mb,
       `<div class="modal-foot-group">
@@ -31149,6 +31288,7 @@ async function reloadAccountImageSettingsModalBody(expectedModal = null) {
     );
     const form = mb.querySelector('form[data-form="account-image-settings"]');
     if (form && isActiveModalElement(form)) {
+      noteShown(form);
       let modelDebounce = 0;
       const scheduleModels = () => {
         clearTimeout(modelDebounce);
@@ -31257,8 +31397,10 @@ async function saveAccountImageSettings(form) {
     image_base_url: baseURL,
     image_model: model,
   };
+  leaveOutUnchangedImageSettings(body, form);
   if (rawKey !== "") {
     body.image_api_key = rawKey;
+    body.image_base_url = baseURL; // the key is for the server that this dialog shows
   }
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
@@ -31274,21 +31416,29 @@ async function saveAccountImageSettings(form) {
     closeModal();
   } catch (e) {
     toast(e.message, "error");
-  } finally {
     if (btn) btn.disabled = false;
   }
 }
 
+// A model goes with its server: a new address is sent with the model that the dialog shows.
+function leaveOutUnchangedImageSettings(body, form) {
+  const model = body.image_model;
+  leaveOutUnchanged(body, form);
+  if ("image_base_url" in body) body.image_model = model;
+}
+
 async function clearAccountImageKey() {
+  let form = null;
   try {
-    const form = $('#modal-root form[data-form="account-image-settings"]');
+    form = $('#modal-root form[data-form="account-image-settings"]');
     const expectedModal = form ? resolveModalElement(form) : null;
-    const baseURL = form ? String(new FormData(form).get("image_base_url") || "").trim() : "";
-    const model = form ? String(new FormData(form).get("image_model") || "").trim() : "";
-    const saved = await api("/api/account/image-settings", {
-      method: "PUT",
-      body: { image_base_url: baseURL, image_model: model, clear_api_key: true },
-    });
+    const body = {};
+    if (form) {
+      body.image_base_url = String(new FormData(form).get("image_base_url") || "").trim();
+      body.image_model = String(new FormData(form).get("image_model") || "").trim();
+      leaveOutUnchangedImageSettings(body, form);
+    }
+    const saved = await api("/api/account/image-settings", { method: "PUT", body: { ...body, clear_api_key: true } });
     try {
       updateMe(await api("/api/me"));
     } catch {
@@ -41941,12 +42091,10 @@ function handleBotUpdated(ev) {
     const parent = findParentBot(bot.id);
     if (parent && Array.isArray(parent.tasks)) parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
   } else {
-    // Real-bot update. Only copy the mutable live/config keys; the payload for a
-    // real-bot update omits `tasks`, so the nested task roster is preserved.
-    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "llm_model_id", "vision_llm_model_id", "task_llm_model_id", "task_share_parent_context", "context_window", "latest_reply_seq", "active_schedule_count", "archived", "disable_auto_tasks"]) {
-      if (payload[key] !== undefined) bot[key] = payload[key];
-    }
+    // Real-bot update: the whole record, but for its live state and its tasks.
+    takeRecord(bot, payload, BOT_FIELDS);
   }
+  followOpenBotDialog();
   renderSidebar();
   if (!state.userMenuOpen) renderHeader();
   const tileEl = findTileElForBot(botId);
@@ -42918,7 +43066,7 @@ document.addEventListener("click", (e) => {
       break;
     case "open-bot-model-settings": {
       const b = el.dataset.botId ? findBot(el.dataset.botId) : null;
-      if (b) openBotModal(b, b.pod_id, { tab: "model" });
+      if (b) openBotSettings(b, b.pod_id, { tab: "model" });
       break;
     }
     case "open-image-settings":
@@ -43238,7 +43386,7 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-settings": {
       const p = state.pods.find((x) => x.id === el.dataset.podId);
-      if (p) openPodModal(p);
+      if (p) openPodSettings(p);
       break;
     }
     case "select-bot": {
@@ -43266,7 +43414,7 @@ document.addEventListener("click", (e) => {
     }
     case "bot-settings": {
       const b = findBot(el.dataset.botId);
-      if (b) openBotModal(b, b.pod_id);
+      if (b) openBotSettings(b, b.pod_id);
       break;
     }
     case "bot-menu":
@@ -43307,17 +43455,17 @@ document.addEventListener("click", (e) => {
       break;
     case "parent-settings": {
       const p = findBot(el.dataset.botId);
-      if (p) openBotModal(p, p.pod_id);
+      if (p) openBotSettings(p, p.pod_id);
       break;
     }
     case "pod-bot-open-settings": {
       const b = findBot(el.dataset.botId);
-      if (b) openBotModal(b, el.dataset.podId || b.pod_id, { fromPodBots: true });
+      if (b) openBotSettings(b, el.dataset.podId || b.pod_id, { fromPodBots: true });
       break;
     }
     case "back-to-pod-bots": {
       const p = state.pods.find((x) => x.id === el.dataset.podId);
-      if (p) openPodModal(p, { initialTab: "bots" });
+      if (p) openPodSettings(p, { initialTab: "bots" });
       break;
     }
     case "set-bot-archived":
@@ -43630,13 +43778,10 @@ document.addEventListener("click", (e) => {
       const botId = el.dataset.botId;
       const bot = findBot(botId);
       if (bot) {
-        openBotModal(bot, bot.pod_id);
-        setTimeout(() => {
-          const avatarTab = document.querySelector('#modal-root .tab[data-tab="avatar"]');
-          if (avatarTab) switchTab(avatarTab);
+        void openBotSettings(bot, bot.pod_id, { tab: "avatar" }).then(() => {
           const sel = $("#bot-tts-voice-select");
           if (sel) sel.focus();
-        }, 0);
+        });
       }
       break;
     }
