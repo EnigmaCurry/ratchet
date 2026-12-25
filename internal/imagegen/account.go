@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 // SameServer reports whether two base URLs reach the same image server, so that a key for
@@ -20,7 +20,7 @@ func SameServer(a, b string) bool {
 		targetB, portB, _, errB := parseSSHURL(b)
 		return errA == nil && errB == nil && targetA == targetB && portA == portB
 	}
-	return llm.SameOrigin(a, b)
+	return origin.Same(a, b)
 }
 
 // keyStaysHome returns httpc, but a redirect to another server gets no key. net/http itself
