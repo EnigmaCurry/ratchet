@@ -827,7 +827,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 					return "", false, nil
 				}
 				if !ps.hasFirewall(fwInsp, policy) {
-					if ps.firewallSpent(fwInsp) {
+					if ps.firewallSpentLocked(pod, fwInsp) {
 						return "", false, nil // both are replaced
 					}
 					if lerr := m.loadFirewallLocked(ctx, ps, fwInsp, policy); lerr != nil {

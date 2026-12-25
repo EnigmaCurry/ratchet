@@ -349,9 +349,14 @@ func (ps *podState) hasFirewall(fw *ContainerInspect, policy model.PodEgressPoli
 // a new sidecar, for which they mean nothing, starts afresh.
 var firewallLoadsGivenUpMax = 100
 
-// firewallSpent reports whether nothing is loaded into the sidecar fw any more.
-func (ps *podState) firewallSpent(fw *ContainerInspect) bool {
-	return ps.fwGivenUpIn == fw.ID && len(ps.fwGivenUp) >= firewallLoadsGivenUpMax
+// firewallSpentLocked reports whether nothing is loaded into pod's sidecar fw any more, so that
+// it has to be replaced with the Pod's container, and logs it. Caller must hold ps.mu.
+func (ps *podState) firewallSpentLocked(pod model.Pod, fw *ContainerInspect) bool {
+	if ps.fwGivenUpIn != fw.ID || len(ps.fwGivenUp) < firewallLoadsGivenUpMax {
+		return false
+	}
+	log.Printf("ratchet [WARN] Pod %q: its container and firewall sidecar are replaced, which ends what runs in it: %d loads of firewall rules into the sidecar did not come to an end that Ratchet has seen", podKey(pod), len(ps.fwGivenUp))
+	return true
 }
 
 // loadFirewallLocked loads the rules of policy into the Pod's sidecar and remembers them as
@@ -773,7 +778,7 @@ func (m *SandboxManager) applyFirewallLocked(ctx context.Context, ps *podState, 
 	// A sidecar not built from the operator's image (one made before the
 	// sidecar stopped using the Pod's image) is never exec'd into as root:
 	// the reset recreates it from the operator's image.
-	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID || !sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) || ps.firewallSpent(fwInsp) {
+	if fwErr != nil || !fwInsp.State.Running || insp.HostConfig.NetworkMode != "container:"+fwInsp.ID || !sameImageRef(fwInsp.Config.Image, m.firewallSidecarImage()) || ps.firewallSpentLocked(pod, fwInsp) {
 		return false, true, nil
 	}
 

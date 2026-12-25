@@ -1816,6 +1816,7 @@ func TestSpentSidecarIsReplaced(t *testing.T) {
 			}
 			c.stored.EgressPolicy = strict
 			reset, err, spent := false, error(nil), givenUp == 5
+			logged := captureLog(t)
 			switch how {
 			case "taken back":
 				reset, err = c.m.PodFirewallTakenBack(ctx, c.stored, standard)
@@ -1823,6 +1824,9 @@ func TestSpentSidecarIsReplaced(t *testing.T) {
 				_, reset, err = c.m.ApplyPodFirewall(ctx, c.stored)
 			case "used":
 				c.use()
+			}
+			if said := strings.Count(logged(), "Pod \""+podKey(c.stored)+"\": its container and firewall sidecar are replaced, which ends what runs in it: 5 loads"); said != map[bool]int{true: 1, false: 0}[spent] {
+				t.Errorf("%s after %d: warned %d times:\n%s", how, givenUp, said, logged())
 			}
 			if err != nil || reset != (spent && how != "used") {
 				t.Errorf("%s after %d: reset %v, %v", how, givenUp, reset, err)
