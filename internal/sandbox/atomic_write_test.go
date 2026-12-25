@@ -673,6 +673,43 @@ func TestExactWrite(t *testing.T) {
 			t.Errorf("err %v, output %q, content %q", err, out, readOrEmpty(w.sshConfig))
 		}
 	})
+	// The staged file is replaced by a link, or by another file, before each step in turn.
+	for _, before := range []string{"\tgot=$((", "\t\t\tm=$(stat", "\tstaged \"$t1\" ||", "\t\tstaged \"$t\" ||"} {
+		for _, links := range []string{pathExact, pathFollow} {
+			for name, swap := range map[string]string{"a link": `rm -f "$x"; ln -s '%s' "$x"`, "another file": `rm -f "$x"; echo EVIL > "$x" # %s`} {
+				last := strings.Contains(before, `"$t"`) // here the rename has been
+				if last && links == pathFollow {
+					continue
+				}
+				t.Run(fmt.Sprintf("staged file becomes %s before %q, links %q", name, before, links), func(t *testing.T) {
+					w := plant(t)
+					do(t, os.Chmod(w.config, 0o755))
+					ec := writeFileExec(w.config, 3, links)
+					cmd := slices.Clone(ec.Cmd)
+					if strings.Count(cmd[6], before) != 1 {
+						t.Fatal("the script has changed")
+					}
+					x := "x=$t1; "
+					if last {
+						x = "x=$t; "
+					}
+					cmd[6] = strings.Replace(cmd[6], before, x+fmt.Sprintf(swap, w.sshConfig)+"\n"+before, 1)
+					want, text := listing(t, w.root), "nothing was written"
+					out, err := runAtomicWriteCmd(nil, ec, cmd, "NEW")
+					if last {
+						text = "it may not hold what was to be written"
+					} else if after := listing(t, w.root); after != want {
+						t.Errorf("changed\n%s\nto\n%s", want, after)
+					}
+					fi, serr := os.Stat(w.sshConfig)
+					do(t, serr)
+					if err == nil || !strings.Contains(out, text) || readOrEmpty(w.sshConfig) != key || fi.Mode().Perm() != 0o640 {
+						t.Errorf("err %v, output %q, other file %q %v", err, out, readOrEmpty(w.sshConfig), fi.Mode())
+					}
+				})
+			}
+		}
+	}
 	t.Run("no link", func(t *testing.T) {
 		w := plant(t)
 		out, err := run(w.config, "NEW", pathExact)

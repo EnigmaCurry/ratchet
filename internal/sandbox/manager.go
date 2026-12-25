@@ -3703,7 +3703,8 @@ const (
 // NAME_MAX); one a killed write left behind is swept by a later write to the same directory. It
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
-// removes the temporary file once it is ours.
+// removes the temporary file once it is ours. If another process replaces that file, the
+// write fails; when that happens in the rename itself, only a write with LINKS=exact notices.
 //
 // With LINKS=exact the data lands at PATH or nowhere. The script goes down to the folder
 // one step at a time, refusing links, and from then on names files relative to it, so that
@@ -3711,11 +3712,11 @@ const (
 // which replaces a link rather than following it (-T: also one to a folder). Nothing is
 // rewritten in place, as opening the file would follow a link and reach other hard links:
 // the latter are cut, and a file of another owner or in a folder without write access is
-// refused. What remains: a process of the bot that moves the folder itself (or one above it)
-// between that last look and the rename takes the write along.
+// refused. This is against links only: a process of the bot that moves real folders, so that
+// another one is at PATH when the script looks, steers the write (docs/design.md, *Card*).
 const atomicWriteScript = `# ratchet-atomic-write
-t=$1 n=$2 links=$4 tmp=
-fail() { [ -z "$tmp" ] || rm -f -- "$tmp"; printf '%s\n' "$*" >&2; exit 1; }
+t=$1 n=$2 links=$4
+fail() { printf '%s\n' "$*" >&2; exit 1; }
 leads() {
 	r=$(readlink -f -- "$1") || r=
 	fail "$1 is not a plain path now, it leads to ${r:-another place}: only $1 itself was allowed, so nothing was written. To write there, ask for that path"
@@ -3769,32 +3770,50 @@ b=${t##*/}
 if [ $(($(printf '%s' "$b" | wc -c))) -gt 200 ]; then b=; else b=.$b; fi
 if [ -w "$d" ]; then t1=$d/$b.ratchet-tmp-$$-$3; elif [ -n "$links" ]; then fail "no write access to the folder of $1"
 else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
-# Created and filled through one open, so that it cannot be swapped for a link in between.
-(set -C; { cat || exit 9; } > "$t1")
+# The staged file is created here and kept open as 3. All that is done to it goes through
+# that, never through its name, which a process of the bot could make a link meanwhile.
+# (fail exits with 9: any other status is a file that could not be created, so not ours.)
+staged() { # is it still the file with the name $1, and no link?
+	i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] && [ "$(stat -c %d:%i -- "$1")" = "$i" ]
+}
+(
+fail() { rm -f -- "$t1"; printf '%s\n' "$*" >&2; exit 9; }
+set -C
+{
+	set +C
+	cat >&3 || fail "cannot stage $t"
+	got=$(($(wc -c < /proc/self/fd/3))) || fail "cannot size $t1"
+	[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
+	if [ -e "$t" ]; then
+		if [ -n "$links" ]; then
+			[ -O "$t" ] || fail "$1 belongs to another user"
+		elif [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
+		if [ -z "$inplace" ]; then
+			m=$(stat -c %a -- "$t") && chmod "$m" /proc/self/fd/3 || fail "cannot copy the mode of $t"
+		fi
+	fi
+	if [ -n "$inplace" ]; then
+		cat /proc/self/fd/3 > "$t" || fail "cannot write $t"
+		rm -f -- "$t1"
+		exit 0
+	fi
+	if [ -n "$links" ]; then
+		[ ! -L "$t" ] && in_dir "$at" || leads "$1"
+	fi
+	staged "$t1" || fail "the temporary file for $1 was replaced by another process, so nothing was written"
+	if [ -n "$links" ]; then
+		mv -fT -- "$t1" "$t" || fail "cannot rename over $1"
+		staged "$t" || fail "another process replaced $1 during the write, so it may not hold what was to be written: look at it before you go on"
+	else
+		mv -f -- "$t1" "$t" || fail "cannot rename over $t"
+	fi
+} 3> "$t1"
+)
 case $? in
-0) tmp=$t1 ;;
-9) tmp=$t1; fail "cannot stage $t" ;;
+0) ;;
+9) exit 1 ;;
 *) fail "cannot create a temporary file for $t" ;;
 esac
-got=$(($(wc -c < "$tmp"))) || fail "cannot size $tmp"
-[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
-if [ -e "$t" ]; then
-	if [ -n "$links" ]; then
-		[ -O "$t" ] || fail "$1 belongs to another user"
-	elif [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
-	if [ -z "$inplace" ]; then
-		m=$(stat -c %a -- "$t") && chmod "$m" -- "$tmp" || fail "cannot copy the mode of $t"
-	fi
-fi
-if [ -n "$links" ]; then
-	[ ! -L "$t" ] && in_dir "$at" || leads "$1"
-	mv -fT -- "$tmp" "$t" || fail "cannot rename over $1"
-elif [ -n "$inplace" ]; then
-	cat -- "$tmp" > "$t" || fail "cannot write $t"
-	rm -f -- "$tmp"
-else
-	mv -f -- "$tmp" "$t" || fail "cannot rename over $t"
-fi
 `
 
 // writeFileExec is the exec of one atomicWriteScript run for path and size
