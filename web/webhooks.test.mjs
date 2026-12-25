@@ -82,6 +82,7 @@ function editor() {
         if (p.role instanceof Error) throw p.role;
         return { member_role: p.role };
       }
+      if (!opts && p.role.status === 404) throw p.role;
       if (!opts) return structuredClone(p.server);
       p.sent.push([url, JSON.parse(JSON.stringify(opts.body))]);
       if (p.during) await p.during();
@@ -217,6 +218,21 @@ test("the form closes for who is no editor any more, after a refusal or a change
     await settled();
     assert.ok(p.slot.form);
   }
+});
+
+test("a save of a webhook that is gone, in a Pod that is not, tells that", async () => {
+  const p = editor();
+  p.state.pods = [{ id: "p", member_role: "editor" }];
+  await p.load();
+  p.edit("w1");
+  p.slot.form.get("slug").value = "mine";
+  p.fail = Object.assign(new Error("not found"), { status: 404 });
+  p.server.shift();
+  await p.save();
+  await settled();
+  assert.equal(p.slot.form, null);
+  assert.equal(p.create.hidden, false);
+  assert.deepEqual(p.toasts.map(([m]) => m), ["This webhook was deleted"]);
 });
 
 test("a mode that there is not is shown as such", () => {

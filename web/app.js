@@ -22555,6 +22555,7 @@ async function loadPodWebhooksPane(podId, root) {
   } catch (e) {
     if (nth !== pane._asked) return;
     const list = pane.querySelector("[data-webhook-list]");
+    if (list && e.status === 404) return readPodRole(podId);
     if (list) toast(e.message, "error"); // what is being written stays
     else pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
     return;
@@ -22708,10 +22709,11 @@ function handleWebhooksChanged(ev) {
   void readPodRole(ev.pod_id);
 }
 
-// refusedWebhookChange looks whether a change was refused because the role is another one now.
+// refusedWebhookChange looks whether a change was refused because the role is another one now:
+// what is in a Pod is not found for who has no role in it.
 function refusedWebhookChange(e) {
   const pane = $('#modal-root [data-pane="webhooks"]');
-  if (e.status === 403 && pane) void readPodRole(pane.dataset.podId);
+  if ((e.status === 403 || e.status === 404) && pane) void readPodRole(pane.dataset.podId);
 }
 
 // readPodRole asks for the user's role in a Pod, of whose change no event tells, and shows the
