@@ -197,7 +197,7 @@ test("the form closes for who is no editor any more, after a refusal or a change
       if (by === "event") {
         p.event({ pod_id: "p" });
       } else {
-        p.fail = Object.assign(new Error("only an owner or an editor"), { status: 403 });
+        p.fail = role === gone ? gone : Object.assign(new Error("only an owner or an editor"), { status: 403 });
         p.slot.form.get("slug").value = "mine";
         await p.save();
       }
@@ -205,7 +205,8 @@ test("the form closes for who is no editor any more, after a refusal or a change
       assert.equal(p.slot.form, null, by);
       assert.equal(p.create.hidden, true);
       assert.doesNotMatch(p.list.innerHTML, /edit-webhook|delete-webhook/);
-      assert.match(p.toasts.at(-1)[0], /form was closed: you can no longer change/);
+      assert.equal(p.toasts.length, 1, "nothing else is told");
+      assert.match(p.toasts[0][0], /form was closed: you can no longer change/);
     }
   }
   const p = editor(); // who is still one keeps it, also if the role cannot be read
