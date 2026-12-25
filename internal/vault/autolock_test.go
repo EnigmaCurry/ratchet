@@ -1,0 +1,229 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// autoLockHarness has a Vault with a clock of its own, and notes the order of what is
+// called. calls has "lock p" for the rest of a lock and "cancel p" for BeforeUnlock's.
+type autoLockHarness struct {
+	*Vault
+	t     *testing.T
+	past  atomic.Int64
+	mu    sync.Mutex
+	calls []string
+	lock  func(podID string) error // called in onLock
+}
+
+func newAutoLockHarness(t *testing.T) *autoLockHarness {
+	h := &autoLockHarness{Vault: New(), t: t}
+	start := time.Now()
+	h.nowFn = func() time.Time { return start.Add(time.Duration(h.past.Load())) }
+	h.BeforeUnlock(func(_ context.Context, podID string) error {
+		h.note("cancel " + podID)
+		return nil
+	})
+	return h
+}
+
+func (h *autoLockHarness) note(call string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls = append(h.calls, call)
+}
+
+func (h *autoLockHarness) noted() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.calls)
+}
+
+func (h *autoLockHarness) want(what string, calls ...string) {
+	h.t.Helper()
+	if got := h.noted(); !slices.Equal(got, calls) {
+		h.t.Errorf("%s: %q, want %q", what, got, calls)
+	}
+}
+
+func (h *autoLockHarness) unlock(ctx context.Context, podID string) error {
+	_, err := h.unlockPodWithDEKAndOrigin(ctx, model.Pod{ID: podID, Encrypted: true, AutoLockSeconds: 60}, bytes.Repeat([]byte{1}, 32), "", "")
+	return err
+}
+
+func (h *autoLockHarness) usable(podID string) bool {
+	_, ok := h.PeekPodDEK(podID)
+	return ok
+}
+
+// start starts the auto-locker. It fails the test if a Pod is unlocked during its lock.
+func (h *autoLockHarness) start(interval time.Duration) {
+	h.StartAutoLocker(h.t.Context(), interval, func(podID string) error {
+		h.note("lock " + podID)
+		var err error
+		if h.lock != nil {
+			err = h.lock(podID)
+		}
+		if h.usable(podID) {
+			h.t.Errorf("%s was unlocked while its lock was going on", podID)
+		}
+		return err
+	})
+}
+
+// open unlocks the Pods for the first time and forgets the calls of that.
+func (h *autoLockHarness) open(podIDs ...string) {
+	h.t.Helper()
+	for _, id := range podIDs {
+		if err := h.unlock(h.t.Context(), id); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls = nil
+}
+
+func (h *autoLockHarness) expire() { h.past.Add(int64(time.Minute)) }
+
+func soon(t *testing.T, what string, c <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-c:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s: still waiting", what)
+		return nil
+	}
+}
+
+func async(fn func() error) <-chan error {
+	c := make(chan error, 1)
+	go func() { c <- fn() }()
+	return c
+}
+
+// An unlock that comes after the time is over and before the auto-locker first ends what
+// still runs in the Pod.
+func TestUnlockBeforeAutoLocker(t *testing.T) {
+	for _, noticed := range []bool{false, true} {
+		h := newAutoLockHarness(t)
+		h.start(time.Hour)
+		h.open("p")
+		h.expire()
+		if noticed {
+			h.TouchPod("p")
+		}
+		if err := h.unlock(t.Context(), "p"); err != nil || !h.usable("p") {
+			t.Errorf("%v, usable %v", err, h.usable("p"))
+		}
+		h.want("unlock", "lock p", "cancel p")
+		h.lockExpired()
+		h.want("the auto-locker after it", "lock p", "cancel p")
+	}
+}
+
+// A lock that could not be finished is neither forgotten nor passed over by an unlock.
+func TestAutoLockFails(t *testing.T) {
+	h := newAutoLockHarness(t)
+	fail := errors.New("disk I/O error")
+	h.lock = func(string) error { return fail }
+	h.start(time.Hour)
+	h.open("p")
+	h.expire()
+	h.lockExpired()
+	if err := h.unlock(t.Context(), "p"); !errors.Is(err, ErrStaysLocked) || !errors.Is(err, fail) || h.usable("p") {
+		t.Errorf("%v, usable %v; want the Pod to stay locked", err, h.usable("p"))
+	}
+	h.want("failed", "lock p", "lock p")
+	h.lock = nil
+	h.lockExpired()
+	h.lockExpired()
+	h.want("then finished once", "lock p", "lock p", "lock p")
+	if err := h.unlock(t.Context(), "p"); err != nil {
+		t.Error(err)
+	}
+}
+
+// The auto-locker is slow with one Pod. Another one that is unlocked meanwhile is not
+// touched when its turn comes, and the first is not unlocked before its lock is finished.
+func TestUnlockDuringAutoLocker(t *testing.T) {
+	h := newAutoLockHarness(t)
+	began, goOn := make(chan string, 1), make(chan struct{})
+	var slow atomic.Bool
+	h.lock = func(podID string) error {
+		if slow.CompareAndSwap(false, true) {
+			began <- podID
+			<-goOn
+		}
+		return nil
+	}
+	h.start(time.Millisecond)
+	h.open("a", "b")
+	h.expire()
+	first := <-began
+	other := map[string]string{"a": "b", "b": "a"}[first]
+
+	if err := soon(t, "unlock of the other Pod", async(func() error { return h.unlock(t.Context(), other) })); err != nil || !h.usable(other) {
+		t.Errorf("%v, usable %v", err, h.usable(other))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	gaveUp := async(func() error { return h.unlock(ctx, first) })
+	stays := async(func() error { return h.unlock(t.Context(), first) })
+	time.Sleep(20 * time.Millisecond)
+	if h.usable(first) {
+		t.Error("unlocked in the middle of its lock")
+	}
+	cancel()
+	if err := soon(t, "unlock that was given up", gaveUp); !errors.Is(err, ErrStaysLocked) || !errors.Is(err, context.Canceled) {
+		t.Errorf("given up: %v", err)
+	}
+	close(goOn)
+	if err := soon(t, "unlock of the first Pod", stays); err != nil {
+		t.Error(err)
+	}
+	time.Sleep(20 * time.Millisecond) // some more rounds
+	h.want("in all", "lock "+first, "lock "+other, "cancel "+other, "cancel "+first)
+	if !h.usable("a") || !h.usable("b") {
+		t.Error("a Pod is locked again")
+	}
+}
+
+// An unlock that waits, here for the database, holds up neither that of another Pod nor
+// the auto-locker, and ends with its request.
+func TestUnlockWaitsAlone(t *testing.T) {
+	h := newAutoLockHarness(t)
+	h.start(time.Hour)
+	h.open("b")
+	h.expire()
+	inCancel := make(chan struct{}, 1)
+	h.BeforeUnlock(func(ctx context.Context, podID string) error {
+		if podID != "a" {
+			return nil
+		}
+		inCancel <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := async(func() error { return h.unlock(ctx, "a") })
+	<-inCancel
+	soon(t, "auto-locker", async(func() error { h.lockExpired(); return nil }))
+	h.want("auto-locker", "lock b")
+	if err := soon(t, "unlock of b", async(func() error { return h.unlock(t.Context(), "b") })); err != nil || !h.usable("b") {
+		t.Errorf("b: %v", err)
+	}
+	cancel()
+	if err := soon(t, "unlock of a", a); !errors.Is(err, ErrStaysLocked) || h.usable("a") {
+		t.Errorf("a: %v, usable %v", err, h.usable("a"))
+	}
+}
