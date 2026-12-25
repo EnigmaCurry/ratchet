@@ -366,3 +366,100 @@ func TestNotificationSavesKeepEachOther(t *testing.T) {
 		t.Errorf("stored %s, want %s", us.PushPrefsJSON, want)
 	}
 }
+
+func (s *beforeSaves) EditWebhook(ctx context.Context, id string, edit func(model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	s.run()
+	return s.SQLiteStore.EditWebhook(ctx, id, edit)
+}
+
+// TestWebhookSavesTogether: as TestEndpointSavesTogether, for a webhook: a secret of one
+// request does not open the target of another.
+func TestWebhookSavesTogether(t *testing.T) {
+	env := newStaleEnv(t)
+	pod := env.makePod(t, "pod")
+	for _, id := range []string{"b1", "b2", "b3"} {
+		if _, err := env.st.CreateBot(t.Context(), model.Bot{ID: id, PodID: pod.ID, Name: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := model.WebhookChange{Slug: new("hook"), TargetBotID: new("b1"), SecretMode: new("bearer"), SecretValue: new("secret-1"), PromptTemplate: new("p"), Enabled: new(true)}
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: "b1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/webhooks/" + wh.ID
+	state := func() map[string]any {
+		wh, err := env.st.GetWebhook(t.Context(), wh.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"slug": wh.Slug, "target_bot_id": wh.TargetBotID, "secret_mode": wh.SecretMode, "secret_value": wh.SecretValue, "prompt_template": wh.PromptTemplate, "enabled": wh.Enabled}
+	}
+	requests := []string{
+		`{"target_bot_id":"b2"}`,
+		`{"target_bot_id":"b3","secret_value":"secret-3","secret_mode":"hmac_sha256"}`,
+		`{"target_bot_id":"b1","secret_value":"secret-1-new"}`,
+		`{"secret_value":"secret-1-new"}`,
+		`{"secret_mode":"hmac_sha256"}`,
+		`{"enabled":false}`,
+		`{"prompt_template":""}`,
+		`{"slug":"hook-2"}`,
+		`{"slug":"hook","target_bot_id":"b1","secret_mode":"bearer","secret_value":"","prompt_template":"q","enabled":true}`,
+	}
+	refused := 0
+	for _, other := range requests {
+		for _, body := range requests {
+			if _, _, err := env.st.EditWebhook(t.Context(), wh.ID, func(model.Webhook) (model.WebhookChange, error) { return start, nil }); err != nil {
+				t.Fatal(err)
+			}
+			found := state()
+			var between map[string]any
+			code := env.race(t, path, body, func() {
+				env.do(t, http.MethodPut, path, other)
+				between = state()
+			})
+			sent := strings.Replace(body, `"secret_value":"",`, "", 1) // empty: not sent
+			want, _ := overlay(t, found, between, sent, "", "secret_value")
+			ok := asked(t, found, between, want, sent, "secret_value", "target_bot_id", "secret_mode", "secret_value")
+			if !ok {
+				want = between
+				refused++
+			}
+			if got := state(); (code == 200) != ok || !ok && code != 409 || !mapsEqual(got, want) {
+				t.Errorf("%s while %s is saved: %d, stored %v, want %v", body, other, code, got, want)
+			}
+		}
+	}
+	if refused == 0 {
+		t.Error("nothing was refused")
+	}
+}
+
+// TestWebhookDeletedMeanwhile: a save of a webhook that is deleted meanwhile is a 404, and
+// one that takes the slug of another is refused.
+func TestWebhookDeletedMeanwhile(t *testing.T) {
+	env := newStaleEnv(t)
+	pod := env.makePod(t, "pod")
+	bot, err := env.st.CreateBot(t.Context(), model.Bot{PodID: pod.ID, Name: "bot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, slug := range []string{"one", "two"} {
+		wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: slug, PodID: pod.ID, TargetBotID: bot.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, wh.ID)
+	}
+	if code := env.race(t, "/api/webhooks/"+ids[0], `{"slug":"two"}`, func() {}); code != http.StatusBadRequest {
+		t.Errorf("a slug that is taken: %d", code)
+	}
+	if code := env.race(t, "/api/webhooks/"+ids[0], `{"enabled":true}`, func() {
+		if err := env.st.DeleteWebhook(t.Context(), ids[0]); err != nil {
+			t.Error(err)
+		}
+	}); code != http.StatusNotFound {
+		t.Errorf("deleted meanwhile: %d", code)
+	}
+}

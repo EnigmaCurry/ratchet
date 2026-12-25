@@ -722,11 +722,8 @@ func (s *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mode
 	}
 	return out, nil
 }
-func (s *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.webhooks[wh.ID] = wh
-	return wh, nil
+func (s *fakeStore) EditWebhook(context.Context, string, func(model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	return before, after, model.ErrNotFound
 }
 func (s *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
 	s.mu.Lock()

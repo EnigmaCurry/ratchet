@@ -516,8 +516,8 @@ func (f *fakeStore) GetWebhookBySlug(ctx context.Context, slug string) (model.We
 func (f *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]model.Webhook, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
-	return wh, nil
+func (f *fakeStore) EditWebhook(context.Context, string, func(model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
+	return before, after, model.ErrNotFound
 }
 func (f *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
 	return nil

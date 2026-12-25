@@ -1833,7 +1833,8 @@ type Store interface {
 	GetWebhook(ctx context.Context, id string) (Webhook, error)
 	GetWebhookBySlug(ctx context.Context, slug string) (Webhook, error)
 	ListWebhooksByPod(ctx context.Context, podID string) ([]Webhook, error)
-	UpdateWebhook(ctx context.Context, wh Webhook) (Webhook, error)
+	// EditWebhook writes the settings that edit names, and no others, as EditPod does.
+	EditWebhook(ctx context.Context, id string, edit func(current Webhook) (WebhookChange, error)) (before, after Webhook, err error)
 	TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error
 	DeleteWebhook(ctx context.Context, id string) error
 
