@@ -348,7 +348,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// Materialize the event if it was not already appended (paused/resumed path).
 	if !payloadAlreadyAppended(ev) {
 		if err := e.materializeEvent(ctx, pod, bot, ev); err != nil {
-			return
+			e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", err, ev.ID)
+			return true
 		}
 	}
 
@@ -368,14 +369,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// below are claimed and completed in this turn rather than triggering an
 	// empty follow-up turn.
 	priority := priorityForEventType(ev.EventType)
-	preDrained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
-	for i := range preDrained {
-		if !payloadAlreadyAppended(&preDrained[i]) {
-			if merr := e.materializeEvent(ctx, pod, bot, &preDrained[i]); merr != nil {
+	drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
+	var preDrained []model.MailboxEvent
+	for _, mev := range drained {
+		if !payloadAlreadyAppended(&mev) {
+			if merr := e.materializeEvent(ctx, pod, bot, &mev); merr != nil {
+				e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", merr, mev.ID)
 				continue
 			}
 		}
-		if p := priorityForEventType(preDrained[i].EventType); p < priority {
+		preDrained = append(preDrained, mev)
+		if p := priorityForEventType(mev.EventType); p < priority {
 			priority = p
 		}
 	}
@@ -1240,14 +1244,15 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// Mid-turn tool-boundary injection.
 		// These end with the turn, like the event that started it.
 		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
-		preDrained = append(preDrained, drained...)
 		for _, mev := range drained {
 			p := parseInboxPayload(mev.Payload)
 			if !p.AlreadyAppended {
 				if err := e.materializeEvent(ctx, pod, bot, &mev); err != nil {
+					e.requeue(ctx, pod, bot, "Failed to store a queued message in the bot's log", err, mev.ID)
 					continue
 				}
 			}
+			preDrained = append(preDrained, mev)
 			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
 				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Tool execution complete; reading new event."})
 			}
@@ -1731,6 +1736,19 @@ func formatModelUnavailableNotice(targetBotID string, err *model.BotModelUnavail
 		`<llm_model_unavailable bot_id=%q model_id=%q purpose=%q account_default="0">**Selected LLM model unavailable (%s)** — %s. This bot will not fall back to another model automatically. Choose another model in Bot Settings → Model or switch it to your Account Default.</llm_model_unavailable>`,
 		targetBotID, err.ModelRowID, purpose, label, err.Reason,
 	)
+}
+
+// requeue puts claimed events back in the queue, to be tried again, because of err. If that
+// fails too, the bot's next loop recovers them.
+func (e *Engine) requeue(ctx context.Context, pod model.Pod, bot model.Bot, what string, err error, eventIDs ...string) {
+	if !errors.Is(err, model.ErrPodLocked) && !errors.Is(err, model.ErrBotArchived) {
+		e.recordLog("error", "actor", pod, bot, what+"; it is tried again", err.Error())
+	}
+	for _, id := range eventIDs {
+		_ = retryStore(ctx, func(ctx context.Context) error {
+			return e.deps.Store.UpdateMailboxStatus(ctx, id, model.MailboxPending)
+		})
+	}
 }
 
 // materializeEvent appends a user-role Message for a not-yet-appended mailbox

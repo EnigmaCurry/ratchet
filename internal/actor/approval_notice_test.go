@@ -2,8 +2,10 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,5 +176,138 @@ func TestApprovalDecidedAsPodIsLocked(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// faultStore fails what fail returns an error for: "claim", "pod", "bot", "message".
+type faultStore struct {
+	*store.SQLiteStore
+	fail atomic.Pointer[func(what string) error]
+}
+
+func (s *faultStore) err(what string) error {
+	if f := s.fail.Load(); f != nil {
+		return (*f)(what)
+	}
+	return nil
+}
+
+func (s *faultStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	if err := s.err("pod"); err != nil {
+		return model.Pod{}, err
+	}
+	return s.SQLiteStore.GetPod(ctx, id)
+}
+
+func (s *faultStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	if err := s.err("bot"); err != nil {
+		return model.Bot{}, err
+	}
+	return s.SQLiteStore.GetBot(ctx, id)
+}
+
+func (s *faultStore) ClaimApprovedBashApprovalForRun(ctx context.Context, id, botID string) (model.BashApproval, error) {
+	if err := s.err("claim"); err != nil {
+		return model.BashApproval{}, err
+	}
+	return s.SQLiteStore.ClaimApprovedBashApprovalForRun(ctx, id, botID)
+}
+
+func (s *faultStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	if err := s.err("message"); err != nil {
+		return model.Message{}, err
+	}
+	return s.SQLiteStore.AppendMessage(ctx, m)
+}
+
+// The message of a queued event cannot be stored. The event is tried again, and neither
+// lost nor taken for one that a restart cut short.
+func TestQueuedMessageThatCannotBeStored(t *testing.T) {
+	for _, when := range []string{"first of its turn", "with another", "between tool calls"} {
+		t.Run(when, func(t *testing.T) {
+			ctx := context.Background()
+			h, bot := newArchiveHarness(t)
+			eng := h.newEngine()
+			st := &faultStore{SQLiteStore: h.st}
+			eng.deps.Store = st
+			queue := func(text string) {
+				payload, _ := json.Marshal(inboxPayload{Content: text, Sender: "u1"})
+				if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload}); err != nil {
+					t.Error(err)
+				}
+			}
+			var failed atomic.Int32
+			armed := make(chan struct{}) // the failing call is the first or second after this
+			nth := int32(1)
+			var calls atomic.Int32
+			f := func(what string) error {
+				select {
+				case <-armed:
+				default:
+					return nil
+				}
+				if what == "message" && calls.Add(1) == nth {
+					failed.Add(1)
+					return errBrokenStore
+				}
+				return nil
+			}
+			st.fail.Store(&f)
+			answered := map[string]int{}
+			h.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+				for _, m := range req.Messages {
+					for _, text := range []string{"ONE", "TWO"} {
+						if m.Role == "user" && strings.Contains(m.Content, text) {
+							answered[text]++
+						}
+					}
+				}
+				if when == "between tool calls" && h.llm.requestCount() == 1 {
+					queue("TWO")
+					nth = 3 // after the call and its result
+					close(armed)
+					return model.ChatResponse{ToolCalls: []model.ToolCall{toolCall("list_schedules", "{}")}}, true
+				}
+				return model.ChatResponse{Content: "done"}, true
+			}
+			queue("ONE")
+			want := map[string]bool{"ONE": true}
+			switch when {
+			case "first of its turn":
+				close(armed)
+			case "with another":
+				queue("TWO")
+				nth = 2
+				close(armed)
+			}
+			if when != "first of its turn" {
+				want["TWO"] = true
+			}
+			startEngine(t, eng)
+			eng.wake(bot.ID)
+			waitFor(t, func() bool { return failed.Load() == 1 && !h.isRunning(eng, bot.ID) }, "the message to fail")
+			eng.SweepBudgetPauses(ctx)
+			waitIdle(t, h, eng, bot.ID)
+			for text := range want {
+				n := 0
+				for _, m := range h.log(t, bot.ID) {
+					if strings.Contains(m.Content, "daemon restart") {
+						t.Errorf("told of a restart: %q", m.Content)
+					}
+					if m.Role == "user" && strings.Contains(m.Content, text) {
+						n++
+					}
+				}
+				if n != 1 || answered[text] == 0 {
+					t.Errorf("%s is %d times in the log and was sent in %d model calls; want 1 and some", text, n, answered[text])
+				}
+			}
+			if left, err := h.st.ListProcessingMailboxEvents(ctx); err != nil || len(left) != 0 {
+				t.Errorf("%d events in progress, %v", len(left), err)
+			}
+			if !hasErrorLog(h, errBrokenStore) {
+				t.Error("not logged")
+			}
+		})
 	}
 }
