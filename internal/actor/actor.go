@@ -1780,8 +1780,8 @@ func (e *Engine) requeue(ctx context.Context, pod model.Pod, bot model.Bot, what
 		e.mu.Lock()
 		logged := true
 		for _, id := range eventIDs {
-			logged = logged && e.failedEvents[id]
-			e.failedEvents[id] = true
+			logged = logged && e.failedEvents[id] != ""
+			e.failedEvents[id] = bot.ID
 		}
 		e.mu.Unlock()
 		if !logged {

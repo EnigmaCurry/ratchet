@@ -404,7 +404,25 @@ func TestFailureOfEventIsLoggedOnce(t *testing.T) {
 			t.Errorf("logged %d times for %d events", n, round)
 		}
 	}
-	if len(eng.failedEvents) != 0 {
-		t.Errorf("still remembered: %v", eng.failedEvents)
+	remembered := func() int {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return len(eng.failedEvents)
 	}
+	if n := remembered(); n != 0 {
+		t.Errorf("%d events still remembered", n)
+	}
+
+	// Nor is one that an archive drops.
+	st.fail.Store(&f)
+	payload, _ := json.Marshal(inboxPayload{Content: "ONE", Sender: "u1"})
+	if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: bot.PodID, EventType: model.EventUserMessage, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	eng.wake(bot.ID)
+	waitFor(t, func() bool { return remembered() == 1 }, "the failure")
+	release := eng.EndBot(bot.ID)
+	archiveBot(t, h.st, bot.ID, true)
+	release()
+	waitFor(t, func() bool { return remembered() == 0 }, "the dropped event to be forgotten")
 }

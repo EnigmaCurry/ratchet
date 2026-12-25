@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -126,6 +127,11 @@ func (e *Engine) wakeQueued(ctx context.Context, botID string) {
 	ctx, cancel := context.WithTimeout(ctx, model.StoreWriteTimeout)
 	defer cancel()
 	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err == nil && bot.Archived || errors.Is(err, model.ErrNotFound) { // its events are dropped
+		e.mu.Lock()
+		maps.DeleteFunc(e.failedEvents, func(_, b string) bool { return b == botID })
+		e.mu.Unlock()
+	}
 	if errors.Is(err, model.ErrNotFound) { // deleted: this is called at the end of its hold
 		e.forgetBotState(botID)
 		return
