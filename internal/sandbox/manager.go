@@ -428,6 +428,17 @@ func (ps *podState) abortHolders() (done func()) {
 	}
 }
 
+// lockForTeardown takes ps.mu for a teardown of pod, whose holders give up now. One who
+// does not let go of it until ctx, a removalContext, ends is not waited for.
+func (ps *podState) lockForTeardown(ctx context.Context, pod model.Pod) error {
+	doneAborting := ps.abortHolders()
+	defer doneAborting()
+	if err := ps.mu.lockWithin(ctx); err != nil {
+		return fmt.Errorf("sandbox: Pod %q is still in use, try again later: %w", podKey(pod), err)
+	}
+	return nil
+}
+
 // tearingDown reports whether a teardown is aborting the Pod's ps.mu
 // holders (abortHolders).
 func (ps *podState) tearingDown() bool {
@@ -5465,11 +5476,8 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
-	doneAborting := ps.abortHolders()
-	err := ps.mu.lockWithin(ctx)
-	doneAborting()
-	if err != nil {
-		return fmt.Errorf("sandbox: Pod %q is still in use: %w", podKey(pod), err)
+	if err := ps.lockForTeardown(ctx, pod); err != nil {
+		return err
 	}
 	defer ps.mu.Unlock()
 	ps.pod = pod
@@ -5533,7 +5541,8 @@ func markJobsKilledLocked(ps *podState) {
 // RemovePodResources tears down a pod's container, firewall sidecar, and network (and optionally volume).
 // With removeVolume the Pod is being deleted: from the call on, nothing is
 // created for it again (ErrPodDeleted), unless UndoPodRemoval is called. Its time is
-// bounded like ResetPodVM's.
+// bounded like ResetPodVM's. It returns an error only if it removed nothing, because the Pod
+// was in use all that time.
 func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
@@ -5544,9 +5553,9 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
-	doneAborting := ps.abortHolders()
-	ps.mu.Lock()
-	doneAborting()
+	if err := ps.lockForTeardown(ctx, pod); err != nil {
+		return err
+	}
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
@@ -5669,9 +5678,9 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 	m.AbortPodMonitors(pod, "")
 	// Holders stuck on this Pod (a FIFO read) give up now, not when their
 	// own ctx ends, so the teardown gets ps.mu promptly.
-	doneAborting := ps.abortHolders()
-	ps.mu.Lock()
-	doneAborting()
+	if err := ps.lockForTeardown(ctx, pod); err != nil {
+		return err
+	}
 	defer ps.mu.Unlock()
 	if err := ps.checkNotDeleted(); err != nil {
 		return err

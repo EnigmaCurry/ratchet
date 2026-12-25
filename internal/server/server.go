@@ -1967,7 +1967,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.deletePodAndResources(r.Context(), pod); err != nil {
-		s.writeStoreError(w, err)
+		s.writeOperationError(w, r, "sandbox", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -2274,7 +2274,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 				undoer.UndoPodRemoval(pod)
 			}
 		}()
-		_ = s.deps.Sandbox.RemovePodResources(ctx, pod, true)
+		if err := s.deps.Sandbox.RemovePodResources(ctx, pod, true); err != nil {
+			return err // without the Pod, nothing would remove them
+		}
 	}
 	s.purgePodTTSSummaries(ctx, pod.ID)
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile

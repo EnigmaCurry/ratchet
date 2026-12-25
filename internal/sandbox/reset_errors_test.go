@@ -6,8 +6,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // With the engine down a lock is told that the workspace and the container of the Pod may
@@ -99,5 +102,49 @@ func TestResetDoesNotWaitForever(t *testing.T) {
 	reapRemoveTimeout = limit
 	if err := m.ResetPodVM(ctx, pod); err != nil || f.has(PodContainerName(pod)) {
 		t.Errorf("%v, container there %v", err, f.has(PodContainerName(pod)))
+	}
+}
+
+// A delete and a new workspace give up too, if whoever uses the Pod does not let go of it.
+// Nothing is removed then, and the next one finds the Pod as it was.
+func TestRemovalsDoNotWaitForever(t *testing.T) {
+	ctx := context.Background()
+	for name, remove := range map[string]func(*SandboxManager, model.Pod) error{
+		"delete":        func(m *SandboxManager, pod model.Pod) error { return m.RemovePodResources(ctx, pod, true) },
+		"new workspace": func(m *SandboxManager, pod model.Pod) error { return m.RecreatePodWorkspace(ctx, pod) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newLimitsBench(t)
+			b.start(b.a)
+			limit := reapRemoveTimeout
+			defer func() { reapRemoveTimeout = limit }()
+			reapRemoveTimeout = 200 * time.Millisecond
+			ps := b.m.getPodState(podKey(b.a))
+			ps.mu.Lock()
+			removed := make(chan error, 1)
+			go func() { removed <- remove(b.m, b.a) }()
+			select {
+			case err := <-removed:
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "still in use, try again later") {
+					t.Errorf("%v, want that the Pod is still in use", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("still waiting")
+				ps.mu.Unlock()
+				<-removed
+				return
+			}
+			if ps.tearingDown() {
+				t.Error("whoever uses the Pod next is still sent away")
+			}
+			if !b.f.has(PodContainerName(b.a)) {
+				t.Error("the container was removed while the Pod was in use")
+			}
+			ps.mu.Unlock()
+			reapRemoveTimeout = limit
+			if err := remove(b.m, b.a); err != nil || b.f.has(PodContainerName(b.a)) {
+				t.Errorf("%v, container there %v", err, b.f.has(PodContainerName(b.a)))
+			}
+		})
 	}
 }
