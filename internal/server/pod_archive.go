@@ -872,6 +872,12 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			warnings = append(warnings, fmt.Sprintf("bot %q: cross-endpoint parent context sharing cleared on encrypted Pod restore; re-enable in bot settings if intended", name))
 		}
 
+		temperature := bundle.Bot.Temperature
+		if checkTemperature(temperature) != nil {
+			warnings = append(warnings, fmt.Sprintf("bot %q: archived temperature (%g) is not from 0 to 2; reset to the model's default", name, temperature))
+			temperature = 0
+		}
+
 		newID := parentID[bundle.Bot.ID]
 		if newID == "" {
 			newID = uuid.NewString()
@@ -890,7 +896,7 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			TaskLLMModelID:         taskLLMModelID,
 			TaskShareParentContext: taskShareParentContext,
 			ReasoningEffort:        bundle.Bot.ReasoningEffort,
-			Temperature:            bundle.Bot.Temperature,
+			Temperature:            temperature,
 			TTSEnabled:             bundle.Bot.TTSEnabled,
 			TTSVoice:               bundle.Bot.TTSVoice,
 			TTSStyle:               bundle.Bot.TTSStyle,
