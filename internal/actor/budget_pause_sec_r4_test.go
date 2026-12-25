@@ -434,6 +434,8 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 			p, _ := f.st.GetBotBudgetPause(ctx, bot2.ID)
 			return p != nil && p.PauseReason == model.BudgetPauseReasonInFlight
 		})
+		// Its turn stores the pause before it ends, and until then can resume the bot itself.
+		f.waitTurnEnded(t, bot2.ID)
 
 		if need := f.eng.getInFlightReserveNeeded(bot2.ID); need <= 256 {
 			t.Fatalf("expected large ReserveNeeded > 256, got %d", need)

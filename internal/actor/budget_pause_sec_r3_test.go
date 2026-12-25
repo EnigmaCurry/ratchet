@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -208,6 +209,18 @@ func TestR3_RestartInFlightPauseStaysHeldWhileReservedAndNoDuplicateNotice(t *te
 // budgeted call hits maxCallHold, Bot 1 fails cleanly with a sanitized error
 // notice (no retry loop), releases headroom, and wakes Bot 2 via releaseHook.
 func TestR3_ExhaustedToInFlightToResumedAndMaxHoldActorUX(t *testing.T) {
+	// The hold runs from when bot1's call begins. If the machine is so busy that it ends
+	// before bot2 has paused, there was nothing to see: again with a longer one.
+	for hold := 250 * time.Millisecond; !pausedThenReleasedByMaxHold(t, hold); hold *= 4 {
+		if hold > 10*time.Second {
+			t.Fatalf("bot2 did not pause within %v", hold)
+		}
+	}
+}
+
+// pausedThenReleasedByMaxHold reports whether bot2 was seen to pause while bot1's call held
+// the budget.
+func pausedThenReleasedByMaxHold(t *testing.T, hold time.Duration) bool {
 	ctx := context.Background()
 	streamGate := make(chan struct{})
 	firstEntered := make(chan struct{})
@@ -232,7 +245,7 @@ func TestR3_ExhaustedToInFlightToResumedAndMaxHoldActorUX(t *testing.T) {
 
 	_, _ = f.st.UpdateLLMGrantBudget(ctx, f.owner.ID, f.modelA.ID, f.grantee.ID, 300, model.BudgetPeriodDay)
 	f.router.SetBudgetWaitTimeout(80 * time.Millisecond)
-	f.router.SetBudgetMaxCallDuration(250 * time.Millisecond)
+	f.router.SetBudgetMaxCallDuration(hold)
 
 	bot2, _ := f.st.CreateBot(ctx, model.Bot{PodID: f.pod.ID, Name: "bot-b", DisplayName: "Bot B", LLMModelID: f.modelA.ID})
 
@@ -240,12 +253,7 @@ func TestR3_ExhaustedToInFlightToResumedAndMaxHoldActorUX(t *testing.T) {
 	<-firstEntered
 
 	_, _ = f.eng.SendUserMessage(ctx, bot2.ID, "alice", "follow up")
-	waitUntil(t, 3*time.Second, "bot2 paused in_flight", func() bool {
-		p, _ := f.st.GetBotBudgetPause(ctx, bot2.ID)
-		return p != nil && p.PauseReason == model.BudgetPauseReasonInFlight
-	})
-
-	waitUntil(t, 4*time.Second, "bot1 fails cleanly after maxCallHold", func() bool {
+	bot1Failed := func() bool {
 		b, _ := f.st.GetBot(ctx, f.bot.ID)
 		msgs, _ := f.st.ListMessages(ctx, f.bot.ID, 0, 50)
 		hasErr := false
@@ -255,11 +263,38 @@ func TestR3_ExhaustedToInFlightToResumedAndMaxHoldActorUX(t *testing.T) {
 			}
 		}
 		return b.State == model.BotStateSleeping && hasErr
+	}
+	paused := false
+	waitUntil(t, hold+30*time.Second, "bot2 paused in_flight, or bot1's end", func() bool {
+		over := bot1Failed() // looked at first: a pause seen after it began before it
+		p, _ := f.st.GetBotBudgetPause(ctx, bot2.ID)
+		paused = p != nil && p.PauseReason == model.BudgetPauseReasonInFlight
+		return paused || over
 	})
+	if !paused {
+		return false
+	}
+	// The end of a call wakes only a bot whose pause is stored by then; one that pauses just
+	// after it waits for the next sweep. So bot1's call must still hold the budget now.
+	f.waitTurnEnded(t, bot2.ID)
+	target, err := f.router.ResolveBotModel(ctx, f.pod, bot2, "chat")
+	if err == nil {
+		err = f.router.CheckBudgetHeadroom(ctx, f.grantee.ID, bot2.ID, target, 0, true)
+	}
+	var held *model.GrantBudgetExceededError
+	if err != nil && !errors.As(err, &held) {
+		t.Fatal(err)
+	}
+	if held == nil || held.PauseReason != model.BudgetPauseReasonInFlight { // the call is over
+		return false
+	}
 
-	waitUntil(t, 4*time.Second, "bot2 leaves in_flight after bot1 maxCallHold", func() bool {
+	waitUntil(t, hold+30*time.Second, "bot1 fails cleanly after maxCallHold", bot1Failed)
+
+	waitUntil(t, 10*time.Second, "bot2 leaves in_flight after bot1 maxCallHold, before the next sweep", func() bool {
 		p, _ := f.st.GetBotBudgetPause(ctx, bot2.ID)
 		return p == nil || p.PauseReason == model.BudgetPauseReasonExhausted
 	})
 	closeGate()
+	return true
 }
