@@ -318,7 +318,9 @@ func TestLockDropsSpokenSummaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, id := range []string{"b", task.ID, "other"} {
-			h.srv.CacheTTSSummary(id, "secret")
+			if err := h.srv.CacheTTSSummary(model.Pod{}, id, "secret"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if by == "its owner" {
 			h.do(http.MethodPost, "/lock", "")
@@ -332,6 +334,20 @@ func TestLockDropsSpokenSummaries(t *testing.T) {
 		if h.srv.CachedTTSSummary("b") != "" || h.srv.CachedTTSSummary(task.ID) != "" || h.srv.CachedTTSSummary("other") == "" {
 			t.Errorf("by %s: a summary is left, or one of another Pod is gone", by)
 		}
+	}
+}
+
+// A summary is ready just when its Pod is locked. It is not kept after the lock.
+func TestLockWhileSummaryIsWritten(t *testing.T) {
+	h := newLockHarness(t)
+	release := h.srv.HoldTTSSummaries()
+	written := make(chan error, 1)
+	go func() { written <- h.srv.CacheTTSSummary(h.pod, "b", "secret") }()
+	time.Sleep(50 * time.Millisecond) // it waits for the cache
+	h.vt.LockPod("p")
+	release()
+	if err := <-written; !errors.Is(err, model.ErrPodLocked) || h.srv.CachedTTSSummary("b") != "" {
+		t.Errorf("%v, and the summary is %q", err, h.srv.CachedTTSSummary("b"))
 	}
 }
 

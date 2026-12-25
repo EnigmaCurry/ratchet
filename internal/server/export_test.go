@@ -119,7 +119,15 @@ func (s *Server) FirewallWritePods() int {
 }
 
 // CacheTTSSummary puts the summary of a bot's message into the cache.
-func (s *Server) CacheTTSSummary(botID, summary string) { s.cacheTTSSummary(botID+":1", summary) }
+func (s *Server) CacheTTSSummary(pod model.Pod, botID, summary string) error {
+	return s.cacheTTSSummary(pod, botID+":1", summary)
+}
+
+// HoldTTSSummaries holds the cache until release.
+func (s *Server) HoldTTSSummaries() (release func()) {
+	s.ttsSummaryMu.Lock()
+	return s.ttsSummaryMu.Unlock
+}
 
 // CachedTTSSummary is what the cache has for that message.
 func (s *Server) CachedTTSSummary(botID string) string {
