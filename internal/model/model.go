@@ -424,9 +424,10 @@ const StoppedToolResultContent = "error: tool call NOT run: the turn was stopped
 type turnEventKey struct{}
 
 // WithTurnEvent marks ctx as belonging to the turn that eventID started. Once that
-// event is dropped, because the bot was archived, the store refuses with
-// ErrBotArchived what the turn still wants to put in a log or a queue: checked in the
-// write itself, so nothing of the turn comes after the note about the drop.
+// event is dropped, because the bot was archived, or deleted, because its Pod was reset,
+// the store refuses with ErrBotArchived what the turn still wants to put in a log or a
+// queue: checked in the write itself, so nothing of the turn comes after the note about
+// the drop, or into the wiped log.
 func WithTurnEvent(ctx context.Context, eventID string) context.Context {
 	return context.WithValue(ctx, turnEventKey{}, eventID)
 }

@@ -68,3 +68,34 @@ func TestStopAnswersEveryToolCall(t *testing.T) {
 		t.Errorf("answers in the next prompt: %q", answers)
 	}
 }
+
+// TestResetDuringToolCallLeavesLogEmpty: a command outlasts the reset of its Pod. Its
+// result does not go into the wiped log, and is not shown.
+func TestResetDuringToolCallLeavesLogEmpty(t *testing.T) {
+	ctx := context.Background()
+	h, bot, eng, finish := startThreeCalls(t)
+	shown, unsubscribe := h.hub.Subscribe()
+	defer unsubscribe()
+	release := eng.EndBot(bot.ID) // as the reset handler does
+	eng.ResetBotHistoryState([]string{bot.ID})
+	if err := h.st.ResetPodHistory(ctx, bot.PodID); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	finish()
+	waitFor(t, func() bool { return !h.isRunning(eng, bot.ID) }, "the turn to end")
+	if log := h.log(t, bot.ID); len(log) != 0 {
+		t.Errorf("the wiped log has %d messages, the first is %+v", len(log), log[0])
+	}
+	for len(shown) > 0 {
+		if ev := <-shown; ev.Type == "message_created" {
+			t.Errorf("shown after the reset: %+v", ev.Payload)
+		}
+	}
+	h.noQueued(t, bot.ID)
+
+	if _, err := eng.SendUserMessage(ctx, bot.ID, "ryan", "new"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { l := h.log(t, bot.ID); return len(l) == 2 && l[1].Content == "done" }, "the answer to a new message")
+}
