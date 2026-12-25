@@ -2137,11 +2137,34 @@ func writeStreamFrame(w io.Writer, streamType byte, data []byte) {
 // Test helpers
 // ---------------------------------------------------------------------------
 
+// serveEngine serves h like an engine, on a unix socket, and returns its DockerHost. Each exec
+// is a connection of its own. Over TCP the many of these tests fill the machine's table of
+// connections (nf_conntrack), which keeps closed ones for minutes: then the kernel drops new
+// ones, also those of other programs, and a test that waits for one seems to hang.
+func serveEngine(t *testing.T, h http.Handler) (host string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "e") // t.TempDir's can be too long for a socket
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(h)
+	_ = srv.Listener.Close()
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(func() { srv.Close(); _ = os.RemoveAll(dir) })
+	return "unix://" + sock
+}
+
 func newTestManager(t *testing.T, image string, mod func(*config.Config)) (*SandboxManager, *fakeDocker) {
 	t.Helper()
 	f := newFakeDocker()
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
+	host := serveEngine(t, f)
 	t.Cleanup(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -2157,7 +2180,7 @@ func newTestManager(t *testing.T, image string, mod func(*config.Config)) (*Sand
 	f.mu.Unlock()
 
 	cfg := config.Config{
-		DockerHost:       srv.URL,
+		DockerHost:       host,
 		SandboxImage:     image,
 		DefaultIdleReapS: 120,
 		ReaperIntervalS:  30,
