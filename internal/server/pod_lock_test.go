@@ -160,6 +160,7 @@ type lockHarness struct {
 	vt  *vault.Vault
 	srv *server.Server
 	fa  *fakeActor
+	sb  *fakeSandbox
 	pod model.Pod
 	dek []byte
 }
@@ -173,8 +174,9 @@ func newLockHarness(t *testing.T) *lockHarness {
 	}
 	t.Cleanup(func() { st.Close() })
 	h := &lockHarness{lockFaults: &lockFaults{}, st: st, vt: vault.New(), dek: bytes.Repeat([]byte("k"), 32), fa: &fakeActor{st: st}}
+	h.sb = newFakeSandbox()
 	h.srv = server.New(server.Deps{Cfg: config.Config{AuthMode: "proxy", DataDir: filepath.Join(tmp, "data"), WebAuthnRPID: lockRPID, WebAuthnOrigin: "https://" + lockRPID}, Store: lockFaultStore{st, h.lockFaults},
-		Sandbox: lockFaultSandbox{newFakeSandbox(), h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
+		Sandbox: lockFaultSandbox{h.sb, h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
 	st.SetKeyring(h.vt)
 	h.pod = model.Pod{ID: "p", Slug: "p", CreatedBy: "u@example.com", Encrypted: true, EncryptedDEK: "x", AutoLockSeconds: 3600}
 	h.vt.UnlockPodWithDEK(h.pod, h.dek)

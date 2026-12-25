@@ -125,6 +125,36 @@ func (s *Server) hasPodAccess(ctx context.Context, u model.User, pod model.Pod, 
 	return allowed || (strings.TrimSpace(pod.OwnerUserID) == "" && u.IsAdmin()), nil
 }
 
+// accessLostError is the answer to one who may not do any more what they began.
+type accessLostError struct {
+	status int
+	text   string
+}
+
+func (e *accessLostError) Error() string { return e.text }
+
+// stillOwner is requirePodAccess's check for an owner, for what goes on after a wait. An
+// error that says that userID is none any more is an accessLostError.
+func (s *Server) stillOwner(ctx context.Context, userID, podID string) error {
+	notFound := &accessLostError{http.StatusNotFound, "not found"}
+	u, err := s.deps.Store.GetUser(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return notFound
+	}
+	if err != nil {
+		return err
+	}
+	if u.Disabled {
+		return &accessLostError{http.StatusForbidden, "account is disabled"}
+	}
+	if ok, err := s.mayImport(ctx, u, podID); err != nil {
+		return err
+	} else if !ok {
+		return notFound
+	}
+	return nil
+}
+
 // requireBotAccess resolves botID and checks Pod membership on bot.PodID.
 func (s *Server) requireBotAccess(w http.ResponseWriter, r *http.Request, botID string, minRole model.PodRole) (model.Bot, model.Pod, model.User, bool) {
 	u, ok := s.currentUser(w, r)

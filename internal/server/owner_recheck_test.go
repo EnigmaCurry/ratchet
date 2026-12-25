@@ -70,3 +70,48 @@ func TestChangeThatWaitedNeedsOwnerStill(t *testing.T) {
 		}
 	}
 }
+
+// New limits wait once more, for the Pod, in the sandbox.
+func TestLimitsThatWaitedForThePodNeedOwnerStill(t *testing.T) {
+	const user = "u@example.com"
+	for name, tc := range map[string]struct {
+		lose func(h *lockHarness) error
+		want int
+	}{
+		"still the owner": {func(*lockHarness) error { return nil }, http.StatusOK},
+		"an editor":       {func(h *lockHarness) error { return h.st.SetPodMember(t.Context(), "q", user, model.PodRoleEditor) }, http.StatusNotFound},
+		"removed":         {func(h *lockHarness) error { return h.st.RemovePodMember(t.Context(), "q", user) }, http.StatusNotFound},
+		"disabled": {func(h *lockHarness) error {
+			_, err := h.st.UpdateUserAdmin(t.Context(), model.User{ID: user, Role: model.UserRoleUser, Disabled: true})
+			return err
+		}, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newLockHarness(t)
+			if _, err := h.st.CreatePod(t.Context(), model.Pod{ID: "q", Slug: "q", OwnerUserID: "another"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.st.SetPodMember(t.Context(), "q", user, model.PodRoleOwner); err != nil {
+				t.Fatal(err)
+			}
+			waited := false
+			h.sb.onLimits = func(model.Pod) {
+				waited = true
+				if err := tc.lose(h); err != nil {
+					t.Error(err)
+				}
+			}
+			rec := h.api(http.MethodPut, "/api/pods/q", `{"cpu_limit": 1, "display_name": "new"}`)
+			if rec.Code != tc.want || !waited {
+				t.Errorf("%d %s, want %d", rec.Code, rec.Body, tc.want)
+			}
+			pod, err := h.st.GetPod(t.Context(), "q")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if saved := pod.CPULimit != 0 || pod.DisplayName == "new"; saved != (tc.want == http.StatusOK) {
+				t.Errorf("saved: %v", saved)
+			}
+		})
+	}
+}

@@ -1832,6 +1832,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		if namesAutoLock {
 			defer s.lockPodAutoLock(existing.ID)()
 		}
+		// The sandbox can have waited long for the Pod: the user may not own it any more.
+		if err := s.stillOwner(ctx, u.ID, existing.ID); err != nil {
+			return model.Pod{}, err
+		}
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
@@ -1881,6 +1885,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	unlockLimits()
 	if err != nil && !saved {
 		err = notSaved(err)
+	}
+	var lost *accessLostError
+	if errors.As(err, &lost) {
+		writeError(w, lost.status, lost.text)
+		return
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, u.ID))
