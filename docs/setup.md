@@ -881,6 +881,22 @@ If a sealed value in the database file itself was damaged, Ratchet can take what
 the secret: the webhook then answers `401` to every delivery, without a warning in the log.
 Enter the secret again.
 
+## Encrypted Pods cannot be unlocked
+
+At each unlock Ratchet first cancels, in the database, the commands that were approved before
+the Pod was locked, so that none of them runs afterwards. If the database cannot be written
+(disk full, file or file system read-only, wrong owner, damaged), **no encrypted Pod can be
+unlocked until it can be written again**, not with a security key and not with the recovery
+key. This is on purpose: the Pod stays locked rather than being unlocked without this step.
+The key and the recovery key are fine, and no data is lost.
+
+- The unlock is answered with status `500` and the reason, and **Logs** in the menu of the
+  web UI has a `Database error` with it.
+- If another process is writing to the database, an unlock waits for it up to 30 seconds
+  before it fails. Try again when that process is done.
+- Otherwise repair the cause (free disk space, the owner and mode of the data directory, the
+  mount), and unlock again. A restart is only needed if the errors go on.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

@@ -172,10 +172,11 @@ func (s *SQLiteStore) reader(ctx context.Context) *sql.DB {
 // of the Pod that were approved before and have not started: none may outlive a lock.
 func (s *SQLiteStore) SetKeyring(kr model.PodKeyring) {
 	if v, ok := kr.(*vault.Vault); ok && v != nil {
-		v.BeforeUnlock(func(podID string) error {
-			_, err := s.CancelApprovedBashApprovalsByPod(context.Background(), podID, model.ApprovalCancelledByLock, nowUTC())
+		v.BeforeUnlock(func(ctx context.Context, podID string) error {
+			_, err := s.CancelApprovedBashApprovalsByPod(ctx, podID, model.ApprovalCancelledByLock, nowUTC())
 			return err
 		})
+		v.ReadPodWith(s.GetPod)
 	}
 	s.krMu.Lock()
 	defer s.krMu.Unlock()

@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -93,12 +94,13 @@ type unlockedPodEntry struct {
 // Offline Recovery Key, and unlocked Pod DEKs are wiped automatically when the
 // FIDO authentication auto-lockout window expires or on daemon restart.
 type Vault struct {
-	unlockMu     sync.Mutex // held for a whole unlock, taken before mu
-	beforeUnlock func(podID string) error
-
 	mu             sync.Mutex
+	beforeUnlock   func(ctx context.Context, podID string) error
+	readPod        func(ctx context.Context, podID string) (model.Pod, error)
+	onLock         func(podID string) error // see StartAutoLocker
 	unlocked       map[string]*unlockedPodEntry
-	expired        map[string]struct{}
+	expired        map[string]struct{} // locked by the end of their time, and onLock is still to be done
+	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
 	slotMigrations map[string]PendingSlotMigration
@@ -112,12 +114,20 @@ type Vault struct {
 	nowFn func() time.Time
 }
 
+// podHold is one unlock or onLock of a Pod, and what has changed of the Pod during it.
+type podHold struct {
+	done            chan struct{} // closed at the end
+	autoLockSeconds int           // set by UpdatePodAutoLock
+	forgotten       bool          // set by ForgetPod
+}
+
 // New creates an empty zero-knowledge in-memory Vault keyring. Every encrypted
 // Pod starts locked on daemon startup.
 func New() *Vault {
 	return &Vault{
 		unlocked:       map[string]*unlockedPodEntry{},
 		expired:        map[string]struct{}{},
+		held:           map[string]*podHold{},
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
 		slotMigrations: map[string]PendingSlotMigration{},
@@ -150,68 +160,142 @@ var ErrStaysLocked = errors.New("the Pod stays locked")
 
 // BeforeUnlock has fn called at each unlock of a locked Pod, before its key can be used,
 // however the Pod came to be locked: by LockPod, by the end of its time, or because this
-// process has not unlocked it yet. If fn fails the Pod stays locked. fn must not unlock
-// a Pod.
-func (v *Vault) BeforeUnlock(fn func(podID string) error) {
-	v.unlockMu.Lock()
-	defer v.unlockMu.Unlock()
+// process has not unlocked it yet. If fn fails the Pod stays locked. ctx is that of the
+// unlock. fn must not unlock a Pod.
+func (v *Vault) BeforeUnlock(fn func(ctx context.Context, podID string) error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	v.beforeUnlock = fn
+}
+
+// ReadPodWith has an unlock with the Vault key read its Pod again with fn, since the caller
+// may have read it long before. If fn fails, the unlock fails.
+func (v *Vault) ReadPodWith(fn func(ctx context.Context, podID string) (model.Pod, error)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.readPod = fn
+}
+
+// tryHold takes the Pod for an unlock or for its onLock, which exclude each other. If
+// another has it, it returns a channel that is closed when that one is done.
+func (v *Vault) tryHold(podID string) (busy <-chan struct{}) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if h, ok := v.held[podID]; ok {
+		return h.done
+	}
+	v.held[podID] = &podHold{done: make(chan struct{})}
+	return nil
+}
+
+func (v *Vault) release(podID string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	close(v.held[podID].done)
+	delete(v.held, podID)
+}
+
+// finishLock does what is still to be done of the lock of a Pod whose time is over. The
+// caller holds the Pod. If it fails, it is still to be done.
+func (v *Vault) finishLock(podID string) error {
+	v.mu.Lock()
+	_, due := v.expired[podID]
+	onLock := v.onLock
+	v.mu.Unlock()
+	if !due {
+		return nil
+	}
+	if onLock != nil {
+		if err := onLock(podID); err != nil {
+			return err
+		}
+	}
+	v.mu.Lock()
+	delete(v.expired, podID)
+	v.mu.Unlock()
+	return nil
 }
 
 // UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod. It returns the zero
 // time if the Pod stays locked (see BeforeUnlock).
 func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
-	until, _ := v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+	until, _ := v.unlockPodWithDEKAndOrigin(context.Background(), pod, dek, "", "", nil)
 	return until
 }
 
-func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, credIDB64 string) (time.Time, error) {
-	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
-	cp := make([]byte, len(dek))
-	copy(cp, dek)
-
-	// One unlock at a time: a Pod found locked here is still locked when its key is set.
-	v.unlockMu.Lock()
-	defer v.unlockMu.Unlock()
-	v.mu.Lock()
-	if e, ok := v.unlocked[pod.ID]; v.beforeUnlock != nil && (!ok || entryExpired(e, v.now().UTC())) {
-		if ok {
-			v.markExpiredLocked(pod.ID, e)
+func (v *Vault) unlockPodWithDEKAndOrigin(ctx context.Context, pod model.Pod, dek []byte, method, credIDB64 string, readPod func(context.Context, string) (model.Pod, error)) (time.Time, error) {
+	// While the Pod is held nothing else unlocks it: found locked, it still is when its
+	// key is set.
+	for busy := v.tryHold(pod.ID); busy != nil; busy = v.tryHold(pod.ID) {
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return time.Time{}, fmt.Errorf("%w: %w", ErrStaysLocked, ctx.Err())
 		}
+	}
+	defer v.release(pod.ID)
+	// What changes from here on is noted in the podHold.
+	if readPod != nil {
+		var err error
+		if pod, err = readPod(ctx, pod.ID); err != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", ErrStaysLocked, err)
+		}
+	}
+
+	v.mu.Lock()
+	e, ok := v.unlocked[pod.ID]
+	if ok && entryExpired(e, v.now().UTC()) {
+		v.markExpiredLocked(pod.ID, e)
+		ok = false
+	}
+	if !ok {
+		beforeUnlock := v.beforeUnlock
 		v.mu.Unlock()
-		if err := v.beforeUnlock(pod.ID); err != nil {
-			ZeroBytes(cp)
+		// First the rest of the lock: it must neither be left out nor hit the unlocked Pod.
+		err := v.finishLock(pod.ID)
+		if err == nil && beforeUnlock != nil {
+			err = beforeUnlock(ctx, pod.ID)
+		}
+		if err != nil {
 			return time.Time{}, fmt.Errorf("%w: %w", ErrStaysLocked, err)
 		}
 		v.mu.Lock()
+	}
+	defer v.mu.Unlock()
+	hold := v.held[pod.ID]
+	if hold.forgotten {
+		return time.Time{}, fmt.Errorf("%w: it was deleted: %w", ErrStaysLocked, model.ErrNotFound)
+	}
+	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
+	if hold.autoLockSeconds > 0 {
+		autoS = hold.autoLockSeconds
 	}
 	now := v.now().UTC()
 	if prev, ok := v.unlocked[pod.ID]; ok {
 		ZeroBytes(prev.dek)
 	}
-	delete(v.expired, pod.ID)
 	v.unlocked[pod.ID] = &unlockedPodEntry{
-		dek:             cp,
+		dek:             bytes.Clone(dek),
 		unlockedAt:      now,
 		autoLockSeconds: autoS,
 		unlockMethod:    method,
 		unlockCredID:    credIDB64,
 	}
-	v.mu.Unlock()
 	return now.Add(time.Duration(autoS) * time.Second), nil
 }
 
 // UnlockPodWithVaultKey decrypts pod.EncryptedDEK using the transiently
 // unwrapped 32-byte Vault private key and loads ONLY pod's DEK into RAM.
 func (v *Vault) UnlockPodWithVaultKey(pod model.Pod, vaultPriv []byte) (time.Time, error) {
-	return v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "", "")
+	return v.UnlockPodWithVaultKeyOrigin(context.Background(), pod, vaultPriv, "", "")
 }
 
 // UnlockPodWithVaultKeyOrigin decrypts pod.EncryptedDEK using the transiently
 // unwrapped 32-byte Vault private key, recording the unlocking factor's origin
 // (method + canonical FIDO2 credential ID) so timeout extension can be bound to
-// the exact token that unlocked the Pod.
-func (v *Vault) UnlockPodWithVaultKeyOrigin(pod model.Pod, vaultPriv []byte, method, credIDB64 string) (time.Time, error) {
+// the exact token that unlocked the Pod. If the Pod's last unlock ran out it waits for the
+// rest of that lock (see StartAutoLocker). It stays locked if ctx ends before it is unlocked.
+func (v *Vault) UnlockPodWithVaultKeyOrigin(ctx context.Context, pod model.Pod, vaultPriv []byte, method, credIDB64 string) (time.Time, error) {
 	if !pod.Encrypted {
 		return time.Time{}, nil
 	}
@@ -220,7 +304,10 @@ func (v *Vault) UnlockPodWithVaultKeyOrigin(pod model.Pod, vaultPriv []byte, met
 		return time.Time{}, err
 	}
 	defer ZeroBytes(dek)
-	return v.unlockPodWithDEKAndOrigin(pod, dek, method, credIDB64)
+	v.mu.Lock()
+	readPod := v.readPod
+	v.mu.Unlock()
+	return v.unlockPodWithDEKAndOrigin(ctx, pod, dek, method, credIDB64, readPod)
 }
 
 // PodUnlockOrigin reports how the Pod is currently unlocked in RAM: its
@@ -267,6 +354,16 @@ func (v *Vault) LockPod(podID string) bool {
 	return true
 }
 
+// ForgetPod is LockPod for a Pod that has been deleted: an unlock that is under way fails.
+func (v *Vault) ForgetPod(podID string) {
+	v.mu.Lock()
+	if h, ok := v.held[podID]; ok {
+		h.forgotten = true
+	}
+	v.mu.Unlock()
+	v.LockPod(podID)
+}
+
 // TouchPod checks whether an unlocked Pod's FIDO authentication window has
 // expired and immediately wipes its DEK if so. Normal activity never extends
 // the FIDO authentication auto-lockout window; only fresh unlock or verified
@@ -281,12 +378,20 @@ func (v *Vault) TouchPod(podID string) {
 }
 
 // UpdatePodAutoLock updates the FIDO auth auto-lockout duration for an
-// already-unlocked Pod.
+// already-unlocked Pod, and for one whose unlock is under way.
 func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	autoS := effectiveAutoLockS(autoLockSeconds)
+	now := v.now().UTC()
 	v.mu.Lock()
+	if h, ok := v.held[podID]; ok {
+		h.autoLockSeconds = autoS
+	}
 	if e, ok := v.unlocked[podID]; ok {
-		e.autoLockSeconds = autoS
+		if entryExpired(e, now) {
+			v.markExpiredLocked(podID, e) // a longer time must not bring it back
+		} else {
+			e.autoLockSeconds = autoS
+		}
 	}
 	v.mu.Unlock()
 }
@@ -392,17 +497,13 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		return true, nil
 	}
 	autoS := effectiveAutoLockS(e.autoLockSeconds)
-	if pod.AutoLockSeconds > 0 && pod.AutoLockSeconds > autoS {
-		autoS = pod.AutoLockSeconds
-		e.autoLockSeconds = autoS
-	}
 	until := e.unlockedAt.Add(time.Duration(autoS) * time.Second)
 	return false, &until
 }
 
 // SweepExpired wipes any unlocked Pod keys and ephemeral step-up grants that
-// have exceeded their TTL and returns the list of newly locked Pod IDs
-// (including any Pods lazily expired since the previous sweep).
+// have exceeded their TTL and returns the IDs of the Pods locked by that, now or
+// before, whose lock is not finished yet (see StartAutoLocker).
 func (v *Vault) SweepExpired() []string {
 	now := v.now().UTC()
 	v.mu.Lock()
@@ -416,7 +517,6 @@ func (v *Vault) SweepExpired() []string {
 		lockedIDs = make([]string, 0, len(v.expired))
 		for podID := range v.expired {
 			lockedIDs = append(lockedIDs, podID)
-			delete(v.expired, podID)
 		}
 	}
 	for id, ch := range v.challenges {
@@ -459,11 +559,17 @@ func (v *Vault) SweepExpired() []string {
 }
 
 // StartAutoLocker runs a background loop sweeping expired unlocked Pods and
-// invoking onLock for each newly locked Pod ID.
-func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration, onLock func(podID string)) {
+// invoking onLock for each of them, to end what still runs in the Pod. The Pod is
+// not unlocked before onLock is done: an unlock waits for it, or calls it if the
+// loop has not come to the Pod yet. If onLock fails, the Pod stays locked until a
+// later call, at the next unlock or sweep, succeeds. onLock must not unlock a Pod.
+func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration, onLock func(podID string) error) {
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
+	v.mu.Lock()
+	v.onLock = onLock
+	v.mu.Unlock()
 	go func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
@@ -472,14 +578,20 @@ func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration, onL
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				for _, podID := range v.SweepExpired() {
-					if onLock != nil {
-						onLock(podID)
-					}
-				}
+				v.lockExpired()
 			}
 		}
 	}()
+}
+
+func (v *Vault) lockExpired() {
+	for _, podID := range v.SweepExpired() {
+		if v.tryHold(podID) != nil {
+			continue // an unlock has it, and finishes the lock first
+		}
+		_ = v.finishLock(podID) // on failure the next sweep has it again
+		v.release(podID)
+	}
 }
 
 func entryExpired(e *unlockedPodEntry, now time.Time) bool {

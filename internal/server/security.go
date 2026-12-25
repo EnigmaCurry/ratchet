@@ -1072,7 +1072,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	}
 	defer vault.ZeroBytes(vaultPriv)
 
-	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, method, usedCredIDB64)
+	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(r.Context(), pod, vaultPriv, method, usedCredIDB64)
 	if errors.Is(err, vault.ErrStaysLocked) {
 		s.writeStoreError(w, err)
 		return

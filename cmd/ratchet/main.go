@@ -435,10 +435,14 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_services", PodID: ev.PodID, Payload: ev})
 	})
 	sb.StartReaper(ctx)
-	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) {
+	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) error {
 		pod, gerr := st.GetPod(ctx, podID)
+		if errors.Is(gerr, store.ErrNotFound) {
+			return nil
+		}
 		if gerr != nil {
-			return
+			log.Printf("ratchet [WARN] auto-lock of pod %s is not finished, it stays locked: %v", podID, gerr)
+			return gerr
 		}
 		// The key is gone: unmount the plaintext workspace first.
 		sb.DetachEncryptedWorkspace(ctx, pod)
@@ -460,6 +464,7 @@ func main() {
 		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
 			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})
 		}
+		return nil
 	})
 	if pods, perr := st.ListPods(ctx); perr == nil {
 		go func(pods []model.Pod) {

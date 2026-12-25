@@ -1834,6 +1834,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			s.firewallWrites.failed(existing.ID, firewall)
 			firewall = nil
 		}
+		if saved && updated.Encrypted && s.deps.Vault != nil {
+			s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
+		}
 		return updated, err
 	}
 	limitsFailed := false // at the engine, not in the store
@@ -1887,9 +1890,6 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
-	}
-	if updated.Encrypted && s.deps.Vault != nil {
-		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 	}
 	updated.Locked = s.isPodLocked(updated)
 	s.decoratePod(&updated)
@@ -2272,6 +2272,9 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	s.endPodBots(ctx, pod.ID, held) // one created meanwhile
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	gone = err == nil || s.podGone(pod.ID)
+	if gone && s.deps.Vault != nil {
+		s.deps.Vault.ForgetPod(pod.ID) // for an unlock meanwhile
+	}
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
