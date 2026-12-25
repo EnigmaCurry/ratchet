@@ -321,3 +321,30 @@ func TestImageSettingsKeepWhatIsLeftOut(t *testing.T) {
 		}
 	}
 }
+
+// TestPodLockedDuringSaveIsShownLocked: a Pod that is locked while its save waits for the
+// sandbox is not shown unlocked again by the event.
+func TestPodLockedDuringSaveIsShownLocked(t *testing.T) {
+	for path, body := range map[string]string{"/bash-approval-policy": `{"mode":"all"}`, "": `{"display_name":"Two"}`} {
+		b := newBootAPI(t)
+		pod := b.newPod(model.Pod{ID: "enc", Encrypted: true})
+		b.vt.UnlockPodWithDEK(pod, make([]byte, 32))
+		b.do("owner", http.MethodPut, "/api/pods/enc", `{"env":{"KEY":"sesame"}}`, http.StatusOK)
+		b.sb.onStatus = func() { b.vt.LockPod("enc") }
+		events, stop := b.hub.Subscribe()
+		b.do("owner", http.MethodPut, "/api/pods/enc"+path, body, http.StatusOK)
+		seen := false
+		for len(events) > 0 {
+			if p, ok := (<-events).Payload.(model.Pod); ok {
+				seen = true
+				if !p.Locked || p.Env["KEY"] == "sesame" {
+					t.Errorf("%q: locked %v, env %v", path, p.Locked, p.Env)
+				}
+			}
+		}
+		stop()
+		if !seen {
+			t.Errorf("%q: no event with the Pod", path)
+		}
+	}
+}

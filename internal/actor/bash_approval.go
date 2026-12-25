@@ -572,7 +572,8 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		})
 		if uerr == nil {
 			updatedPolicy = savedPod.BashApprovalPolicy
-			e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: PodForEvent(ctx, e.deps.Store, e.deps.Sandbox, savedPod)})
+			SetQuotaCaps(ctx, e.deps.Sandbox, &savedPod)
+			PublishPod(ctx, e.deps.Hub, e.deps.Store, savedPod, func(p *model.Pod) { p.Locked = e.isPodLocked(*p) })
 		} else {
 			alwaysPattern = "" // approved, but no rule was added: do not record one
 		}
@@ -1292,30 +1293,6 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 type podApprovalCountPayload struct {
 	ID                   string `json:"id"`
 	PendingApprovalCount int    `json:"pending_approval_count"`
-}
-
-// podReader is the part of the store that StoredNow needs.
-type podReader interface {
-	GetPod(ctx context.Context, id string) (model.Pod, error)
-}
-
-// PodForEvent returns saved, a Pod as a new bash policy left it, for the event of that: with
-// its quota caps, and as it is stored once those are known.
-func PodForEvent(ctx context.Context, store podReader, sandbox model.SandboxManager, saved model.Pod) model.Pod {
-	SetQuotaCaps(ctx, sandbox, &saved)
-	return StoredNow(ctx, store, saved)
-}
-
-// StoredNow returns pod as it is stored by now, with what is known of it only while it runs.
-// Someone else can have saved it since it was read, and have sent an event already: one with
-// the older settings must not come after that.
-func StoredNow(ctx context.Context, store podReader, pod model.Pod) model.Pod {
-	now, err := store.GetPod(context.WithoutCancel(ctx), pod.ID)
-	if err != nil {
-		return pod
-	}
-	now.QuotaCPUCap, now.QuotaMemoryCapMB, now.Locked = pod.QuotaCPUCap, pod.QuotaMemoryCapMB, pod.Locked
-	return now
 }
 
 // publishPodApprovalCountUpdate broadcasts an authoritative, lock-safe

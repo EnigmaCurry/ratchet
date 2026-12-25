@@ -538,7 +538,7 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 			if !enabled && e.deps.Hub != nil {
 				if freshBot, gerr := e.deps.Store.GetBot(ctx, sc.BotID); gerr == nil {
 					if pod, perr := e.deps.Store.GetPod(ctx, freshBot.PodID); perr == nil && !e.isPodLocked(pod) {
-						e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: freshBot.ID, Payload: freshBot})
+						e.publishBot(ctx, freshBot)
 					}
 				}
 			}

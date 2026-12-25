@@ -495,9 +495,7 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		return "", err
 	}
 	tc.bot = saved
-	if e.deps.Hub != nil {
-		e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: saved.ID, Payload: saved})
-	}
+	e.publishBot(tc.ctx, saved)
 
 	resp := map[string]any{
 		"ok":            true,

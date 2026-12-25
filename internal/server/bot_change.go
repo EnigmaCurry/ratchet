@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
@@ -101,6 +102,28 @@ func (s *Server) saveBot(ctx context.Context, botID string, judged botModels, ch
 	return found, after, err
 }
 
+// publishBot shows bot, which was just saved, to the other windows, as it is stored by now.
+func (s *Server) publishBot(ctx context.Context, event string, bot model.Bot) {
+	if s.deps.Hub == nil {
+		return
+	}
+	pod, _ := s.deps.Store.GetPod(context.WithoutCancel(ctx), bot.PodID)
+	actor.PublishBot(ctx, s.deps.Hub, s.deps.Store, event, bot, func(b *model.Bot) {
+		s.applyBotLiveState(b)
+		if s.isPodLocked(pod) {
+			b.LatestReplySeq = 0
+		}
+	})
+}
+
+// publishPod shows pod, which was just saved, to the other windows, as it is stored by now.
+func (s *Server) publishPod(ctx context.Context, pod model.Pod) {
+	actor.PublishPod(ctx, s.deps.Hub, s.deps.Store, pod, func(p *model.Pod) {
+		p.Locked = s.isPodLocked(*p)
+		s.decoratePod(p)
+	})
+}
+
 // saveAvatarConfig stores what edit makes of a bot's avatar_config, and the Goldeneye head
 // if goldeneye is set, and shows the bot. An error of edit answers the request with 400.
 func (s *Server) saveAvatarConfig(w http.ResponseWriter, r *http.Request, botID string, goldeneye bool, edit func(config string) (string, error)) (updated model.Bot, ok bool) {
@@ -126,8 +149,6 @@ func (s *Server) saveAvatarConfig(w http.ResponseWriter, r *http.Request, botID 
 		return updated, false
 	}
 	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	return updated, true
 }

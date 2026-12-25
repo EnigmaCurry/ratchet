@@ -1962,11 +1962,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
-	if s.deps.Hub != nil { // for the other windows that show the Pod
-		shown := actor.StoredNow(r.Context(), s.deps.Store, updated)
-		s.decoratePod(&shown)
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: shown})
-	}
+	s.publishPod(r.Context(), updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -2691,9 +2687,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_created", PodID: created.PodID, BotID: created.ID, Payload: created})
-	}
+	s.publishBot(r.Context(), "bot_created", created)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -2962,9 +2956,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		s.resumeBudgetPausedForBot(r.Context(), updated.ID)
 	}
 
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -3036,9 +3028,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existi
 		}
 	}
 	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -3635,9 +3625,7 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.applyBotLiveState(&updated)
-	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
-	}
+	s.publishBot(r.Context(), "bot_updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -5243,7 +5231,7 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
-	bot, pod, ok := s.requireUnlockedBot(w, r)
+	bot, _, ok := s.requireUnlockedBot(w, r)
 	if !ok {
 		return
 	}
@@ -5251,11 +5239,7 @@ func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.Hub != nil {
-		if freshBot, gerr := s.deps.Store.GetBot(r.Context(), bot.ID); gerr == nil {
-			s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: freshBot.ID, Payload: freshBot})
-		}
-	}
+	s.publishBot(r.Context(), "bot_updated", bot)
 	w.WriteHeader(http.StatusNoContent)
 }
 

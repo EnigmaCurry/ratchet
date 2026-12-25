@@ -123,7 +123,8 @@ func (s *Server) handleUpdatePodBashApprovalPolicy(w http.ResponseWriter, r *htt
 		s.deps.Vault.TouchPod(updated.ID)
 	}
 	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: actor.PodForEvent(r.Context(), s.deps.Store, s.deps.Sandbox, updated)})
+		actor.SetQuotaCaps(r.Context(), s.deps.Sandbox, &updated)
+		s.publishPod(r.Context(), updated)
 	}
 
 	outPolicy := cleanPolicy
