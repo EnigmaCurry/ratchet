@@ -1533,6 +1533,7 @@ func TestMidStreamIdempotentWebhookDuringNonToolReplyAndPostRecoveryDedup(t *tes
 	}
 	sealWithTestKey(t, h.st)
 	wh, err := h.st.CreateWebhook(ctx, model.Webhook{
+		SecretMode:     "bearer",
 		ID:             "wh-mid-1",
 		Slug:           "gh-hook",
 		PodID:          pod.ID,
