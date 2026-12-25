@@ -75,7 +75,7 @@ function editor() {
   };
   const p = {
     ...settingsForm, Event, pane, list, create, slot, sent: [], toasts: [], server: [{ id: "w1", slug: "one", secret_mode: "bearer", prompt_template: "old", enabled: true, target_bot_id: "b" }, { id: "w2", slug: "two", secret_mode: "x", prompt_template: "", enabled: false, target_bot_id: "b" }],
-    $: (sel) => (sel === "#modal-root" ? { querySelector: () => pane } : pane), state: { pods: [] }, esc: String, escAttr: String, botNameById: String, webhookURL: String, field() {}, botOptions() {}, toast: (m, kind) => p.toasts.push([m, kind]),
+    $: (sel) => (sel === "#modal-root" ? { querySelector: () => pane } : pane), state: { pods: [] }, mayEdit: true, isPodEditorOrOwner: () => p.mayEdit, esc: String, escAttr: String, botNameById: String, webhookURL: String, field() {}, botOptions() {}, toast: (m, kind) => p.toasts.push([m, kind]),
     document: { activeElement: null, createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
     api: async (url, opts) => {
       if (!opts) return structuredClone(p.server);
@@ -160,6 +160,21 @@ test("a list that was asked for earlier does not replace a newer one", async () 
   answers[0]([{ ...p.server[0], slug: "old" }]);
   await Promise.all(loads);
   assert.match(p.list.innerHTML, />new</);
+});
+
+test("who may not change the webhooks of a Pod sees no controls for it", async () => {
+  const p = editor();
+  await p.load();
+  assert.match(p.list.innerHTML, /data-action="edit-webhook".*data-action="delete-webhook"/s);
+  assert.equal(p.create.hidden, false);
+  p.edit("w1");
+  p.mayEdit = false; // no editor any more
+  await p.load();
+  assert.doesNotMatch(p.list.innerHTML, /edit-webhook|delete-webhook/);
+  assert.match(p.list.innerHTML, /copy-webhook/);
+  assert.match(p.list.innerHTML, /Only an owner or an editor/);
+  assert.equal(p.create.hidden, true);
+  assert.equal(p.slot.form, null);
 });
 
 test("a mode that there is not is shown as such", () => {

@@ -22561,8 +22561,13 @@ async function loadPodWebhooksPane(podId, root) {
       <div class="list" data-webhook-list></div>`;
   }
   pane._webhooks = whs;
+  const mayEdit = isPodEditorOrOwner(state.pods.find((x) => x.id === podId));
+  const create = pane.querySelector('form[data-form="webhook"]');
+  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) closeWebhookEdit(pane);
+  create.hidden = !mayEdit || Boolean(pane.querySelector('form[data-form="webhook-edit"]'));
   const html =
-    whs
+    (mayEdit ? "" : `<div class="muted small">Only an owner or an editor of this Pod can change its webhooks.</div>`) +
+    (whs
       .map(
         (wh) => `
           <div class="list-item webhook-item">
@@ -22571,12 +22576,12 @@ async function loadPodWebhooksPane(podId, root) {
               <div class="sub">→ ${esc(botNameById(wh.target_bot_id))} · ${esc(wh.secret_mode)} · ${wh.enabled ? "enabled" : "disabled"}</div>
               <div class="sub mono">${esc(webhookURL(wh.slug))}</div>
             </div>
-            <button type="button" class="btn small" data-action="edit-webhook" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook ${escAttr(wh.slug)}">Edit</button>
+            ${mayEdit ? `<button type="button" class="btn small" data-action="edit-webhook" data-webhook-id="${escAttr(wh.id)}" aria-label="Edit webhook ${escAttr(wh.slug)}">Edit</button>` : ""}
             <button type="button" class="btn small ghost" data-action="copy-webhook" data-url="${escAttr(webhookURL(wh.slug))}">Copy URL</button>
-            <button type="button" class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>
+            ${mayEdit ? `<button type="button" class="btn small danger" data-action="delete-webhook" data-webhook-id="${escAttr(wh.id)}">Delete</button>` : ""}
           </div>`
       )
-      .join("") || `<div class="muted small">No webhooks yet.</div>`;
+      .join("") || `<div class="muted small">No webhooks yet.</div>`);
   const list = pane.querySelector("[data-webhook-list]");
   if (pane._listHTML !== html) {
     const had = list.contains(document.activeElement) ? document.activeElement.dataset : null;

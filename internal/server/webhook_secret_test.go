@@ -380,3 +380,48 @@ func TestWebhookChangesAreTold(t *testing.T) {
 	}
 	told(3)
 }
+
+// TestViewerIsToldWhyWebhooksStay: a viewer, who sees the webhooks of a Pod, is told that they
+// may not change them, and one without access to the Pod nothing.
+func TestViewerIsToldWhyWebhooksStay(t *testing.T) {
+	env, _, _ := hookEnv(t)
+	pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "theirs", OwnerUserID: "someone", CreatedBy: "someone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := env.st.CreateBot(t.Context(), model.Bot{PodID: pod.ID, Name: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "h", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "a-secret-for-tests"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		role             model.PodRole
+		create, put, del int
+		says             string
+	}{
+		{"", 404, 404, 404, "not found"},
+		{model.PodRoleViewer, 403, 403, 403, "only an owner or an editor of this Pod can change its webhooks"},
+		{model.PodRoleEditor, 201, 200, 204, ""},
+	} {
+		if c.role != "" {
+			if err := env.st.SetPodMember(t.Context(), pod.ID, "ryan", c.role); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, r := range []struct {
+			method, path, body string
+			want               int
+		}{
+			{http.MethodPost, "/api/pods/" + pod.ID + "/webhooks", `{"slug":"new","target_bot_id":"` + bot.ID + `","secret_value":"a-secret-for-tests"}`, c.create},
+			{http.MethodPut, "/api/webhooks/" + wh.ID, `{"prompt_template":"x"}`, c.put},
+			{http.MethodDelete, "/api/webhooks/" + wh.ID, "", c.del},
+		} {
+			if rec := env.do(t, r.method, r.path, r.body); rec.Code != r.want || !strings.Contains(rec.Body.String(), c.says) {
+				t.Errorf("%q: %s %s: %d %s, want %d", c.role, r.method, r.path, rec.Code, rec.Body, r.want)
+			}
+		}
+	}
+}

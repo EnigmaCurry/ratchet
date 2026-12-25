@@ -431,7 +431,7 @@ func (s *Server) registerRoutes() {
 
 	// Webhook management (authenticated)
 	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleViewer, s.handleListPodWebhooks))
-	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleEditor, s.handleCreateWebhook))
+	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.withPodWebhookAccess(s.handleCreateWebhook))
 	authed.HandleFunc("PUT /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleUpdateWebhook))
 	authed.HandleFunc("DELETE /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleDeleteWebhook))
 
