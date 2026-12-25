@@ -1105,21 +1105,44 @@ func (s *Server) completeEvent(ev *model.SSEEvent) {
 }
 
 func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStatus {
-	var st model.PodVMStatus
-	var foreign bool
-	var foreignErr string
-	if s.deps.Sandbox != nil {
-		var err error
-		st, err = s.deps.Sandbox.PodStatus(ctx, pod)
-		if err == nil {
-			st.ImageQuarantined = st.ImageQuarantined || pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
-			s.overlayVaultLockState(pod, &st)
-			return st
-		}
-		foreign = errors.Is(err, sandbox.ErrForeignInstance)
-		if foreign {
-			foreignErr = err.Error()
-		}
+	if s.deps.Sandbox == nil {
+		return s.podVMStatusFrom(pod, model.PodVMStatus{}, errors.ErrUnsupported)
+	}
+	st, err := s.deps.Sandbox.PodStatus(ctx, pod)
+	return s.podVMStatusFrom(pod, st, err)
+}
+
+// podVMStatusSoon is podVMStatus for a request that has more to do: it does not wait long
+// for a sandbox that hangs, or for a Pod that starts. Without an answer in time the status
+// is that of a sandbox that failed.
+func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool) {
+	if s.deps.Sandbox == nil {
+		return s.podVMStatusFrom(pod, st, errors.ErrUnsupported), true
+	}
+	st, answered, err := actor.PodStatusSoon(ctx, s.deps.Sandbox, pod)
+	if !answered {
+		err = context.DeadlineExceeded
+	}
+	return s.podVMStatusFrom(pod, st, err), answered
+}
+
+// podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
+func (s *Server) podVMStatusesSoon(ctx context.Context, pods []model.Pod) []model.PodVMStatus {
+	out := make([]model.PodVMStatus, len(pods))
+	var wg sync.WaitGroup
+	for i, p := range pods {
+		wg.Go(func() { out[i], _ = s.podVMStatusSoon(ctx, p) })
+	}
+	wg.Wait()
+	return out
+}
+
+// podVMStatusFrom completes what the sandbox answered about pod.
+func (s *Server) podVMStatusFrom(pod model.Pod, st model.PodVMStatus, err error) model.PodVMStatus {
+	if err == nil {
+		st.ImageQuarantined = st.ImageQuarantined || pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
+		s.overlayVaultLockState(pod, &st)
+		return st
 	}
 	st = model.PodVMStatus{
 		PodID:         pod.ID,
@@ -1130,8 +1153,8 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 	}
 	// The container under the Pod's name is another instance's: say so,
 	// rather than a bare "reaped" (backlog #139).
-	if foreign {
-		st.Error = foreignErr
+	if errors.Is(err, sandbox.ErrForeignInstance) {
+		st.Error = err.Error()
 	}
 	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 	s.overlayVaultLockState(pod, &st)
@@ -1258,8 +1281,9 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	approvalCounts := s.pendingApprovalCountMap(r.Context())
 	bootCounts := s.pendingBootApprovalCounts(r.Context())
 	out := make([]model.PodWithDetails, 0, len(pods))
-	for _, p := range pods {
-		vm := s.podVMStatus(r.Context(), p)
+	vms := s.podVMStatusesSoon(r.Context(), pods)
+	for i, p := range pods {
+		vm := vms[i]
 		locked := s.isPodLocked(p)
 		p.Locked = vm.Locked
 		p.QuotaCPUCap, p.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
@@ -1711,7 +1735,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
-	vm := s.podVMStatus(r.Context(), pod)
+	vm, _ := s.podVMStatusSoon(r.Context(), pod)
 	pod.Locked = vm.Locked
 	pod.QuotaCPUCap, pod.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	s.decoratePod(&pod)
@@ -1929,8 +1953,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	vm := s.podVMStatus(r.Context(), updated)
-	if s.deps.Hub != nil {
+	vm, answered := s.podVMStatusSoon(r.Context(), updated)
+	if s.deps.Hub != nil && answered {
 		s.deps.Hub.Publish(model.SSEEvent{
 			Type:    "pod_vm_status",
 			PodID:   updated.ID,

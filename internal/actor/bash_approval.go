@@ -1302,7 +1302,7 @@ type podReader interface {
 // PodForEvent returns saved, a Pod as a new bash policy left it, for the event of that: with
 // its quota caps, and as it is stored once those are known.
 func PodForEvent(ctx context.Context, store podReader, sandbox model.SandboxManager, saved model.Pod) model.Pod {
-	setQuotaCaps(ctx, sandbox, &saved)
+	SetQuotaCaps(ctx, sandbox, &saved)
 	return StoredNow(ctx, store, saved)
 }
 
@@ -1316,29 +1316,6 @@ func StoredNow(ctx context.Context, store podReader, pod model.Pod) model.Pod {
 	}
 	now.QuotaCPUCap, now.QuotaMemoryCapMB, now.Locked = pod.QuotaCPUCap, pod.QuotaMemoryCapMB, pod.Locked
 	return now
-}
-
-// quotaCapsTimeout bounds how long setQuotaCaps waits for the sandbox.
-var quotaCapsTimeout = 2 * time.Second
-
-// setQuotaCaps puts into pod the caps that it has only because of its owner's quota. Without
-// an answer of sandbox in time they are left out: the page then keeps those that it has.
-func setQuotaCaps(ctx context.Context, sandbox model.SandboxManager, pod *model.Pod) {
-	if sandbox == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, quotaCapsTimeout)
-	defer cancel()
-	of, got := *pod, make(chan model.PodVMStatus, 1)
-	go func() { // can wait for the Pod's lock, whatever ctx says
-		st, _ := sandbox.PodStatus(ctx, of) // no caps with an error
-		got <- st
-	}()
-	select {
-	case st := <-got:
-		pod.QuotaCPUCap, pod.QuotaMemoryCapMB = st.QuotaCPUCap, st.QuotaMemoryCapMB
-	case <-ctx.Done():
-	}
 }
 
 // publishPodApprovalCountUpdate broadcasts an authoritative, lock-safe
