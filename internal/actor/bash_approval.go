@@ -660,11 +660,14 @@ func formatExpiryNotice(apr model.BashApproval) string {
 // approved execution whose row was already consumed or cancelled. ranApproved
 // is true when at least one approved command was claimed and executed in this
 // call, so an iter==0 budget pause afterwards knows to park a continuation
-// event rather than re-parking the already-executed approval event.
-func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) (proceedWithLLM bool, ranApproved bool) {
+// event rather than re-parking the already-executed approval event. If a command could
+// not be started and the bot could not be told so either, or the Pod is locked, it
+// returns the error: the turn's events are to be queued again. A command that ran does not
+// run again then.
+func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent, preDrained []model.MailboxEvent) (proceedWithLLM, ranApproved bool, err error) {
 	aprStore := e.bashApprovalStore()
 	if aprStore == nil {
-		return true, false
+		return true, false, nil
 	}
 
 	all := make([]*model.MailboxEvent, 0, 1+len(preDrained))
@@ -688,29 +691,15 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			continue
 		}
 
-		// Re-check Pod unlock and bot lifecycle right before running.
-		freshPod, perr := e.deps.Store.GetPod(ctx, pod.ID)
-		if perr != nil || e.isPodLocked(freshPod) {
+		freshPod, apr, cerr := e.claimApproved(ctx, aprStore, pod, bot, p.ApprovalID)
+		if errors.Is(cerr, errBotStopped) {
 			continue
-		}
-		freshBot, berr := e.deps.Store.GetBot(ctx, bot.ID)
-		if berr != nil || e.isHeld(bot.ID) || freshBot.Archived || (freshBot.IsTask() && freshBot.TaskStatus == model.TaskStatusClosed) {
-			continue
-		}
-
-		// Before the claim, and until it is marked executed: an approval that is
-		// "running" without this was cut by a restart (recoverRunningBashApprovals).
-		added := e.setExecuting(p.ApprovalID, true)
-		apr, cerr := aprStore.ClaimApprovedBashApprovalForRun(ctx, p.ApprovalID, bot.ID)
-		if cerr != nil {
-			if added { // otherwise it ran and could not be marked executed
-				e.setExecuting(p.ApprovalID, false)
+		} else if cerr != nil {
+			told, terr := e.notStarted(ctx, aprStore, pod, mev, p, cerr)
+			if terr != nil {
+				return false, ranApproved, terr
 			}
-			// Already executed, cancelled, or hash mismatch: never re-run. One
-			// that ran in a turn that was cut short still gets its answer.
-			if got, gerr := aprStore.GetBashApproval(ctx, p.ApprovalID); gerr == nil && got.Status == model.BashApprovalStatusExecuted {
-				executedOrOther = true
-			}
+			executedOrOther = executedOrOther || told
 			continue
 		}
 
@@ -772,7 +761,84 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 		}
 	}
-	return executedOrOther, ranApproved
+	return executedOrOther, ranApproved, nil
+}
+
+var errBotStopped = errors.New("the bot is stopped")
+
+// claimApproved claims an approved command to run it now, and remembers it as executing. It
+// tries again if the store fails.
+func (e *Engine) claimApproved(ctx context.Context, aprStore model.BashApprovalStore, pod model.Pod, bot model.Bot, id string) (freshPod model.Pod, apr model.BashApproval, err error) {
+	// Re-check Pod unlock and bot lifecycle right before running.
+	var freshBot model.Bot
+	if err = retryStore(ctx, func(ctx context.Context) (err error) {
+		if freshPod, err = e.deps.Store.GetPod(ctx, pod.ID); err == nil {
+			freshBot, err = e.deps.Store.GetBot(ctx, bot.ID)
+		}
+		return err
+	}); err != nil {
+		return freshPod, apr, err
+	}
+	if e.isHeld(bot.ID) || freshBot.Archived || (freshBot.IsTask() && freshBot.TaskStatus == model.TaskStatusClosed) {
+		return freshPod, apr, errBotStopped
+	}
+	if e.isPodLocked(freshPod) {
+		return freshPod, apr, model.ErrPodLocked
+	}
+
+	// Before the claim, and until it is marked executed: an approval that is
+	// "running" without this was cut by a restart (recoverRunningBashApprovals).
+	added := e.setExecuting(id, true)
+	var refused error
+	err = retryStore(ctx, func(ctx context.Context) (err error) {
+		apr, err = aprStore.ClaimApprovedBashApprovalForRun(ctx, id, bot.ID)
+		if errors.Is(err, model.ErrBashApprovalNotApproved) || errors.Is(err, model.ErrBashApprovalHashMismatch) || errors.Is(err, model.ErrPodLocked) {
+			refused, err = err, nil
+		}
+		return err
+	})
+	if err == nil {
+		err = refused
+	}
+	if err != nil && added { // otherwise it ran and could not be marked executed
+		e.setExecuting(id, false)
+	}
+	return freshPod, apr, err
+}
+
+// notStarted handles an approved command that could not be claimed because of cause. It
+// reports whether the bot has something to go on with: the output of the command if it ran
+// in a turn that was cut short, or the notice, stored here, that it did not run. It returns
+// an error if the event must be kept.
+func (e *Engine) notStarted(ctx context.Context, aprStore model.BashApprovalStore, pod model.Pod, ev *model.MailboxEvent, p inboxPayload, cause error) (told bool, err error) {
+	if errors.Is(cause, model.ErrPodLocked) {
+		return false, cause
+	}
+	why := "it could not be started (" + cause.Error() + ")"
+	command := ""
+	apr, err := aprStore.GetBashApproval(ctx, p.ApprovalID)
+	switch {
+	case errors.Is(err, model.ErrPodLocked):
+		return false, err
+	case err != nil:
+		apr = model.BashApproval{ID: p.ApprovalID, BotID: ev.BotID, PodID: ev.PodID, Payload: model.BashApprovalPayload{ChainID: ev.ChainID, HopCount: ev.HopCount}}
+	case apr.Status == model.BashApprovalStatusExecuted, apr.Status == model.BashApprovalStatusRunning && e.isExecuting(apr.ID):
+		return true, nil
+	case strings.HasPrefix(apr.DecidedBy, "system:pod_"):
+		why = "it was cancelled because the Pod was locked"
+	case apr.Status != model.BashApprovalStatusApproved && apr.Status != model.BashApprovalStatusRunning:
+		return false, nil
+	}
+	if apr.Payload.Command != "" {
+		command = fmt.Sprintf("\nCommand (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+	}
+	notice := e.approvalNotice(pod, apr, p.Sender, fmt.Sprintf("Approved command (%s) did NOT run: %s.%s", apr.ID, why, command), e.now())
+	saved, err := e.deps.Store.AppendMessage(ctx, notice)
+	if err != nil {
+		return false, cause
+	}
+	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: ev.BotID, Payload: saved})
+	return true, nil
 }
 
 // setExecuting reports whether it changed something.

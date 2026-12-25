@@ -101,6 +101,8 @@ func TestApprovalDecidedAsPodIsLocked(t *testing.T) {
 	}{
 		{"deny", func(_ *realRecoveryHarness, eng *Engine, id string) error { return decide(eng, id, "deny") },
 			"was refused by u1 and did NOT run. Reason: not now", model.BashApprovalStatusDenied},
+		{"approve", func(_ *realRecoveryHarness, eng *Engine, id string) error { return decide(eng, id, "approve") },
+			"it was cancelled because the Pod was locked", model.BashApprovalStatusCancelled},
 		{"expiry", func(_ *realRecoveryHarness, eng *Engine, _ string) error {
 			later := time.Now().Add(1000 * time.Hour)
 			eng.SetClock(func() time.Time { return later })
@@ -218,6 +220,104 @@ func (s *faultStore) AppendMessage(ctx context.Context, m model.Message) (model.
 		return model.Message{}, err
 	}
 	return s.SQLiteStore.AppendMessage(ctx, m)
+}
+
+// The store fails as an approved command is to run. It runs once after all, or the bot is
+// told that it did not.
+func TestApprovedCommandWhenStoreFails(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		fails string // calls that fail from the first claim, or read just before it, on
+		times int    // how often; 0 is until the sweep
+		err   error
+		ran   int
+		told  int
+	}{
+		{"claim fails once", "claim", 1, errBrokenStore, 1, 0},
+		{"claim keeps failing", "claim", 0, errBrokenStore, 0, 1},
+		{"Pod cannot be read", "pod", 3, errBrokenStore, 0, 1},
+		{"bot cannot be read", "bot", 3, errBrokenStore, 0, 1},
+		{"changed command", "claim", 0, model.ErrBashApprovalHashMismatch, 0, 1},
+		{"nothing can be stored", "claim message", 0, errBrokenStore, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newRealRecoveryHarness(t)
+			eng := h.newEngine()
+			st := &faultStore{SQLiteStore: h.st}
+			eng.deps.Store = st
+			pod, id := openCard(t, h, eng)
+			if _, err := eng.ResolveBashApproval(ctx, "b", id, "u1", model.BashApprovalActionRequest{Decision: "deny"}, true); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return h.llm.requestCount() == 2 }, "the first answer")
+			waitIdle(t, h, eng, "b")
+
+			// A second approval, whose turn is called here: the reads that fail are its own.
+			apr, err := h.st.CreateBashApproval(ctx, model.BashApproval{PodID: "p", BotID: "b", Status: model.BashApprovalStatusApproved, DecidedBy: "u1",
+				Payload: model.BashApprovalPayload{Tool: model.BashApprovalToolBash, Command: "make again", Cwd: "/workspace", Mode: model.BashApprovalModeAll}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.st.EnqueueMailbox(ctx, approvalEvent(apr, "u1", time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			if !eng.tryClaimBot("b") {
+				t.Fatal("the bot is busy")
+			}
+			ev, err := h.st.ClaimNextMailbox(ctx, "b")
+			if err != nil || ev == nil {
+				t.Fatalf("event %v, %v", ev, err)
+			}
+			bot, _ := h.st.GetBot(ctx, "b")
+			failed := 0
+			f := func(what string) error {
+				if !strings.Contains(c.fails, what) || c.times > 0 && failed == c.times {
+					return nil
+				}
+				failed++
+				return c.err
+			}
+			var stop bool
+			if c.fails == "pod" || c.fails == "bot" {
+				st.fail.Store(&f)
+				proceed, ran, err := eng.executePendingApprovedEvents(ctx, ctx, pod, bot, ev, nil)
+				if !proceed || ran || err != nil {
+					t.Errorf("proceed = %v, ran = %v, %v; want true, false", proceed, ran, err)
+				}
+				_ = h.st.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+			} else {
+				st.fail.Store(&f)
+				stop = eng.runTurn(ctx, "b", ev)
+			}
+			if kept := c.fails == "claim message"; stop != kept {
+				t.Errorf("stop = %v, want %v", stop, kept)
+			}
+			if failed == 0 {
+				t.Error("nothing failed")
+			}
+			st.fail.Store(nil)
+			eng.mu.Lock()
+			eng.clearRunningLocked("b")
+			eng.mu.Unlock()
+			if stop {
+				eng.retryLater("b")
+			}
+			eng.SweepBudgetPauses(ctx)
+			waitIdle(t, h, eng, "b")
+			told, restarts := 0, 0
+			for _, m := range h.log(t, "b") {
+				told += strings.Count(m.Content, "did NOT run: it could not be started")
+				restarts += strings.Count(m.Content, "daemon restart")
+			}
+			if n := len(h.sandbox.bashCalls); n != c.ran || told != c.told || restarts != 0 {
+				t.Errorf("the command ran %d times, the bot was told %d times that it did not, and %d times of a restart; want %d, %d and 0", n, told, restarts, c.ran, c.told)
+			}
+			if eng.isExecuting(apr.ID) {
+				t.Error("still remembered as running")
+			}
+		})
+	}
 }
 
 // The message of a queued event cannot be stored. The event is tried again, and neither

@@ -299,9 +299,9 @@ func TestExecutedApprovalStillGetsItsTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 		payload, _ := json.Marshal(inboxPayload{AlreadyAppended: true, ApprovalID: apr.ID, ApprovalDecision: model.BashApprovalStatusApproved})
-		proceed, ran := eng.executePendingApprovedEvents(ctx, ctx, pod, bot, &model.MailboxEvent{EventType: model.EventBashApprovalResponse, Payload: payload}, nil)
-		if proceed != want || ran {
-			t.Errorf("%s: proceed = %v, ran = %v; want %v, false", status, proceed, ran, want)
+		proceed, ran, err := eng.executePendingApprovedEvents(ctx, ctx, pod, bot, &model.MailboxEvent{EventType: model.EventBashApprovalResponse, Payload: payload}, nil)
+		if proceed != want || ran || err != nil {
+			t.Errorf("%s: proceed = %v, ran = %v, %v; want %v, false", status, proceed, ran, err, want)
 		}
 	}
 }

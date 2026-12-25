@@ -169,7 +169,7 @@ func TestFailedClaimIsForgotten(t *testing.T) {
 	h := newRealRecoveryHarness(t)
 	eng := h.newEngine()
 	st := &markStore{SQLiteStore: h.st, onMark: func(int) error { return nil }}
-	st.failClaims.Store(1)
+	st.failClaims.Store(3)
 	eng.deps.Store = st
 	_, id, _ := approveCommand(t, h, eng)
 	if n := len(h.sandbox.bashCalls); n != 0 || st.failClaims.Load() != 0 {

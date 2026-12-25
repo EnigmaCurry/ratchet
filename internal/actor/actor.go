@@ -408,7 +408,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	// Execute any approved bash/monitor command(s) claimed by this turn under
 	// BeginTurn/EndTurn and turnCtx BEFORE loading the transcript for the LLM.
-	proceedWithLLM, ranApproved := e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained)
+	proceedWithLLM, ranApproved, err := e.executePendingApprovedEvents(ctx, turnCtx, pod, bot, ev, preDrained)
+	if err != nil {
+		e.requeue(ctx, pod, bot, "Failed to start an approved command", err, turnEventIDs()...)
+		return true
+	}
 	if !proceedWithLLM {
 		finishTurnEvents(model.MailboxDone)
 		return
