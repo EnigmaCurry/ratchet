@@ -2700,6 +2700,7 @@ type botMutationRequest struct {
 	AvatarHeadPtr             *string            `json:"avatar_head"`
 	AvatarConfigPtr           *string            `json:"avatar_config"`
 	TemperaturePtr            *float64           `json:"temperature"`
+	DefaultCwdPtr             *string            `json:"default_cwd"`
 	ArchivedPtr               *bool              `json:"archived"`
 	DisableAutoTasksPtr       *bool              `json:"disable_auto_tasks"`
 }
@@ -2815,8 +2816,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	} else if req.ContextWindow <= 0 {
 		req.ContextWindow = existing.ContextWindow
 	}
-	if strings.TrimSpace(req.DefaultCwd) == "" {
-		req.DefaultCwd = existing.DefaultCwd
+	if body.DefaultCwdPtr != nil {
+		if req.DefaultCwd = *body.DefaultCwdPtr; strings.TrimSpace(req.DefaultCwd) == "" {
+			req.DefaultCwd = "/workspace" // cleared: as for a new bot
+		}
 	}
 	req.ActiveCheckpointID = existing.ActiveCheckpointID
 	req.State = existing.State

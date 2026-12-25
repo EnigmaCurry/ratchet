@@ -23265,7 +23265,7 @@ function openBotModal(existing, podId, opts = {}) {
           <div class="hint">When a task runs on a different model endpoint from this bot, parent snapshots, read_parent_history, list_tasks, and sibling read_task are withheld by default (MEMORY.md and workspace files stay available). Enable to send parent history across endpoints.</div>
         </div>
         <div class="field-row">
-          ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
+          ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${isNew ? 0.7 : b.temperature > 0 ? escAttr(String(b.temperature)) : ""}" placeholder="the model's default">`, "Leave blank for the default of the model's server")}
           ${field("Context window", `<input type="number" name="context_window" min="0" value="${b.context_window > 0 ? escAttr(String(b.context_window)) : ""}" placeholder="inherit from model (default 262144)">`, "Leave blank or 0 to inherit the resolved model's context window")}
         </div>
       </div>
@@ -27395,6 +27395,7 @@ function collectBot(form) {
   } else if (existing) {
     avatarConfig = existing.avatar_config || "";
   }
+  const temperatureEl = form.querySelector('[name="temperature"]');
   const cwRaw = get("context_window");
   const cwParsed = cwRaw === "" ? 0 : Math.max(0, parseInt(cwRaw, 10) || 0);
   const out = {
@@ -27411,7 +27412,8 @@ function collectBot(form) {
       ? Boolean(form.querySelector('input[name="task_share_parent_context"]').checked)
       : Boolean(existing && existing.task_share_parent_context),
     reasoning_effort: get("reasoning_effort"),
-    temperature: parseFloat(get("temperature")),
+    // Blank is 0, the model's default. What is no number yet is no change.
+    temperature: temperatureEl && temperatureEl.validity && temperatureEl.validity.badInput ? (existing ? existing.temperature : 0) : parseFloat(get("temperature")) || 0,
     context_window: cwParsed,
     default_cwd: get("default_cwd"),
     tts_enabled: existing ? Boolean(existing.tts_enabled) : false,

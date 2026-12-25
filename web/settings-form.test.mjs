@@ -482,6 +482,23 @@ test("a saved skill of a Pod does not hide what another tab saved after it", asy
   assert.deepEqual(pod.disabled_skills, ["b", "theirs"]);
 });
 
+test("a cleared temperature or working directory is sent as the default, half a number is not (#251)", () => {
+  const values = { temperature: "", default_cwd: "", context_window: "" };
+  const temperature = { validity: { badInput: false } };
+  const form = { dataset: { botId: "b1" }, _botRecord: { id: "b1", temperature: 0.4 }, querySelector: (sel) => (sel === '[name="temperature"]' ? temperature : null) };
+  const p = { form, FormData: class { get(k) { return values[k] ?? null; } }, normalizeAvatarHead: String, parseAvatarConfigObject: () => ({}), PHOSPHOR_THEME_KEYS: {} };
+  vm.runInNewContext(`${fn("collectBot")}\nglobalThis.collect = () => collectBot(form);`, p);
+  const sent = () => { const b = JSON.parse(JSON.stringify(p.collect())); return [b.temperature, b.default_cwd]; };
+  assert.deepEqual(sent(), [0, ""]);
+  Object.assign(values, { temperature: "0.7", default_cwd: "/workspace/a" });
+  assert.deepEqual(sent(), [0.7, "/workspace/a"]);
+  values.temperature = "";
+  temperature.validity.badInput = true; // "-"
+  assert.deepEqual(sent(), [0.4, "/workspace/a"]);
+  // An existing bot without one shows none.
+  assert.match(app, /name="temperature" step="0\.1" value="\$\{isNew \? 0\.7 : b\.temperature > 0 \?/);
+});
+
 // opener is a page whose dialogs open on what api answers.
 function opener(api) {
   const p = { toasts: [], opened: [], state: {}, root: { firstElementChild: null }, $: () => p.root, api, toast: (m) => p.toasts.push(m), takeRecord, latestAnswer, BOT_FIELDS, POD_FIELDS, bot: { id: "b1", env: {} }, findBot: () => p.bot, openBotModal: (b) => p.opened.push(structuredClone(b)) };

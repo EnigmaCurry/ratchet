@@ -74,6 +74,35 @@ func TestUpdateBotKeepsWhatIsLeftOut(t *testing.T) {
 	}
 }
 
+// TestClearedBotSettings: an empty working directory and temperature 0 are the defaults, and
+// null, like a field that is left out, changes nothing.
+func TestClearedBotSettings(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	pod := decodePod(t, f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "clear"}))
+	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{"name": "b", "temperature": 0.3, "default_cwd": "/workspace/a", "description": "d"})
+	path := "/api/bots/" + settingsOf(t, rec.Body.Bytes())["id"].(string)
+	bot := settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())
+	for _, tc := range []struct {
+		body        map[string]any
+		temperature float64
+		cwd         string
+	}{
+		{map[string]any{"temperature": nil, "default_cwd": nil}, 0.3, "/workspace/a"},
+		{map[string]any{"default_cwd": ""}, 0.3, "/workspace"},
+		{map[string]any{"default_cwd": "/workspace/b"}, 0.3, "/workspace/b"},
+		{map[string]any{"temperature": 0}, 0, "/workspace/b"},
+		{map[string]any{"default_cwd": "  "}, 0, "/workspace"},
+	} {
+		answer := settingsOf(t, f.do(f.alice.ID, http.MethodPut, path, tc.body).Body.Bytes())
+		for _, got := range []map[string]any{answer, settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())} {
+			bot["temperature"], bot["default_cwd"] = tc.temperature, tc.cwd
+			if !reflect.DeepEqual(got, bot) {
+				t.Errorf("%v:\n%v, want\n%v", tc.body, got, bot)
+			}
+		}
+	}
+}
+
 // TestSettingsEventsAreWhole: the event for a saved bot or Pod has what the API derives, so
 // that another window can take the whole record from it.
 func TestSettingsEventsAreWhole(t *testing.T) {
