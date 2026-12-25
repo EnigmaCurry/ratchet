@@ -595,9 +595,34 @@ func (e *Engine) createTaskWithRequester(ctx context.Context, parentBotID, title
 		hopCount:      hop,
 		chainID:       chainID,
 	}); derr != nil {
+		if errors.Is(derr, model.ErrBotArchived) && task.IsOneOffTask() && task.IsBotStartedTask() {
+			e.closeUnstartedTask(ctx, pod, task)
+		}
 		return task, derr
 	}
 	return task, nil
+}
+
+// closeUnstartedTask closes a task whose bot was archived after the task was stored and
+// before its first message was queued. The archive found nothing to drop, and did not close
+// it like the others.
+func (e *Engine) closeUnstartedTask(ctx context.Context, pod model.Pod, task model.Bot) {
+	// Not as the turn that started it, which was dropped.
+	ctx, cancel := context.WithTimeout(model.WithTurnEvent(context.WithoutCancel(ctx), ""), model.StoreWriteTimeout)
+	defer cancel()
+	task, err := e.deps.Store.GetBot(ctx, task.ID)
+	if err != nil || !task.Archived || task.TaskStatus == model.TaskStatusClosed { // its Pod was reset, or it was closed
+		return
+	}
+	closed, err := e.deps.Store.CloseTask(ctx, task.ID, model.ArchivedTaskResult)
+	if err != nil {
+		e.recordLog("error", "actor", pod, task, "Failed to close a task that did not start", err.Error())
+		return
+	}
+	payload := model.TaskEventPayload{Action: model.TaskActionClosed, TaskID: task.ID, TaskTitle: displayTaskTitle(task), TaskMode: task.EffectiveTaskMode(), Summary: model.ArchivedTaskResult}
+	e.appendTaskEvent(ctx, pod, task, payload)
+	e.appendTaskEvent(ctx, pod, model.Bot{ID: task.ParentBotID}, payload)
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
 }
 
 // CloseTask is a user-initiated silent task close (no parent notification),

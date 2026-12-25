@@ -2772,7 +2772,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.publishArchiveNotes(updated)
+	s.publishArchiveNotes(r.Context(), updated)
 	if !before.Archived && updated.Archived && s.deps.Matrix != nil {
 		s.deps.Matrix.OnBotArchived(r.Context(), updated.ID)
 	}
@@ -3452,7 +3452,7 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.publishArchiveNotes(stored)
+	s.publishArchiveNotes(r.Context(), stored)
 	if !before.Archived && stored.Archived && s.deps.Matrix != nil {
 		s.deps.Matrix.OnBotArchived(r.Context(), bot.ID)
 	}
@@ -3485,13 +3485,25 @@ func (s *Server) endBotForArchive(r *http.Request, botID string) (release func()
 }
 
 // publishArchiveNotes shows the notes that EditBot put in the logs of a bot and
-// its tasks when it dropped their queued events.
-func (s *Server) publishArchiveNotes(bot model.Bot) {
-	if s.deps.Hub == nil {
-		return
-	}
+// its tasks, and of bots that wait for them, and wakes these.
+func (s *Server) publishArchiveNotes(ctx context.Context, bot model.Bot) {
+	woken := map[string]bool{}
 	for _, m := range bot.ArchiveNotes {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
+		if s.deps.Hub != nil {
+			s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: m.PodID, BotID: m.BotID, Payload: m})
+		}
+		if !woken[m.PodID] {
+			woken[m.PodID] = true
+			s.wakePendingForPod(context.WithoutCancel(ctx), m.PodID)
+		}
+	}
+}
+
+func (s *Server) wakePendingForPod(ctx context.Context, podID string) {
+	if waker, ok := s.deps.Actor.(interface {
+		WakePendingForPod(context.Context, string)
+	}); ok {
+		waker.WakePendingForPod(ctx, podID)
 	}
 }
 

@@ -449,6 +449,16 @@ func ArchiveDropNote(botID, podID, podSlug string, n int, at time.Time) Message 
 	return archiveNote(botID, podID, podSlug, "Archived: "+events+" dropped and will not be answered.", at)
 }
 
+// ArchivedTaskResult is the result of a one-off task that had not ended when its bot was
+// archived.
+const ArchivedTaskResult = "The bot was archived before this task was done."
+
+// BotArchivedNote tells botID that the bot at address, as send_bot_message has it, was
+// archived with something of botID's undone.
+func BotArchivedNote(botID, podID, podSlug, address string, at time.Time) Message {
+	return archiveNote(botID, podID, podSlug, fmt.Sprintf("Bot %q was archived before it was done with what you asked of it. It will not answer.", address), at)
+}
+
 // MissedSchedulesNote is the note in a bot's log that schedules came due while the
 // bot was archived and do not run: timers one-shot ones, which are over, and
 // repeating ones, which go on with their next time.
@@ -638,8 +648,10 @@ type Bot struct {
 	TaskOverlay            *TaskOverlayInfo `json:"-"`                                 // in-memory provenance from OverlayTaskFromParent
 
 	// ArchiveNotes is set only on what EditBot returns: what it put in the logs of
-	// the bot and its tasks. These are the notes about events dropped at archive and
-	// schedules missed until unarchive, and the answers to tool calls it cut off.
+	// the bot and its tasks, and of bots that wait for them. These are the notes about
+	// events dropped at archive and schedules missed until unarchive, the answers to tool
+	// calls it cut off, the ends of tasks, and the notes to those who wait: these must be
+	// woken.
 	ArchiveNotes []Message `json:"-"`
 }
 

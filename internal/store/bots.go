@@ -320,7 +320,8 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 // EditBot writes the settings that edit names, as model.Store says. Archiving drops the
 // queued events of the bot and its tasks in the same transaction, and notes that in
-// their logs (Bot.ArchiveNotes). So does unarchiving, for events that an older
+// their logs (Bot.ArchiveNotes). It closes the one-off tasks that lose events, and tells
+// the other bots that wait for an answer. Unarchiving drops and notes events that an older
 // version left queued; it also skips the schedules that came due meanwhile, and notes
 // that too.
 func (s *SQLiteStore) EditBot(ctx context.Context, botID string, edit func(current model.Bot) (model.BotChange, error)) (before, after model.Bot, err error) {
@@ -381,9 +382,24 @@ func (s *SQLiteStore) EditBot(ctx context.Context, botID string, edit func(curre
 	}
 	var notes []model.Message
 	if archiving {
+		var cut cutWork
+		if changed.Archived {
+			if cut, err = s.findCutWork(ctx, tx, changed, encrypted); err != nil {
+				return before, after, err
+			}
+		}
 		if notes, err = s.dropQueuedEvents(ctx, tx, changed, podSlug, encrypted); err != nil {
 			return before, after, err
 		}
+		closed, err := s.closeCutTasks(ctx, tx, cut.tasks, encrypted)
+		if err != nil {
+			return before, after, err
+		}
+		told, err := s.tellRequesters(ctx, tx, changed, current.Name, podSlug, cut.requests)
+		if err != nil {
+			return before, after, err
+		}
+		notes = append(append(notes, closed...), told...)
 	}
 	if archiving && !changed.Archived {
 		missed, err := s.skipMissedSchedules(ctx, tx, changed, podSlug, encrypted, time.Now())
