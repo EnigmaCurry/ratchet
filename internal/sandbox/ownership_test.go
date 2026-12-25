@@ -86,7 +86,7 @@ func TestOwnershipScriptOnlyChangesOwners(t *testing.T) {
 		switch line {
 		case "set -eu", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "export PATH", "fi",
 			"mkdir -p /workspace", // the mount point itself
-			`t=; command -v timeout >/dev/null && t="timeout -s KILL 600"`,
+			`t=; command -v timeout >/dev/null && t="timeout -s KILL 7200"`,
 			"$t chown -hR --from=0:0 1000:1000 /workspace",
 			"chown -h 1000:1000 /workspace",
 			"chown -h 1000:1000 /workspace/.ratchet 2>/dev/null || true",
@@ -217,7 +217,7 @@ func TestOwnershipScriptHasALimit(t *testing.T) {
 		_ = cmd.Run()
 		return cmd.ProcessState.ExitCode(), time.Since(start)
 	}
-	if code, took := run(t, "KILL 600", "KILL 1", "chown -hR --from=0:0 1000:1000 /workspace", "sleep 15"); code != 137 || took < time.Second || took > 10*time.Second {
+	if code, took := run(t, "KILL 7200", "KILL 1", "chown -hR --from=0:0 1000:1000 /workspace", "sleep 15"); code != 137 || took < time.Second || took > 10*time.Second {
 		t.Errorf("exit %d after %s, want 137 after 1 s", code, took)
 	}
 	if code, _ := run(t, "command -v timeout", "command -v no-such-program"); code != 0 {

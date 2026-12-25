@@ -1365,8 +1365,8 @@ func sortedEnv(m map[string]string) []string {
 // It is never run for encrypted Pods: their mount script gives the ciphertext
 // directory to 1000:1000 instead.
 //
-// One that takes longer than ownershipTimeout is killed. What it changed stays, so the next
-// start has less to change.
+// One that takes longer than ownershipTimeout is killed. The next start walks everything
+// again, so the limit is only a guard against a hang.
 var ownershipScript = `set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -1714,7 +1714,7 @@ func bootstrapScriptCmd(limit time.Duration) []string {
 // bootstrap.sh (stage C); all run under ps.mu on a fresh boot.
 // Variables so tests can shorten them.
 var (
-	ownershipTimeout       = 10 * time.Minute
+	ownershipTimeout       = 2 * time.Hour
 	bootstrapSetupTimeout  = 60 * time.Second
 	bootstrapScriptTimeout = 15 * time.Minute
 )
