@@ -4639,8 +4639,20 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	// One who has lost the Pod does not delete it, whatever the import failed of.
+	var lost *accessLostError
+	leave := errors.As(err, &lost)
+	if rollbackOnErr && !leave && !errors.Is(err, model.ErrPodDeleted) {
+		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var since *accessLostError
+		leave = errors.As(archive.stillOwner(cctx), &since)
+		cancel()
+		if leave { // since the check above, perhaps
+			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
+		}
+	}
 	removed := false
-	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && held == turn {
+	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && !leave && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
 		removed = s.deletePodAndResources(dctx, pod) == nil
 		cancel()
@@ -4654,12 +4666,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	kept := archive.kept()
+	if rollbackOnErr && leave {
+		kept = " (The Pod was not removed: who began the restore may not do that any more.)" + kept
+	}
 	if errors.Is(err, model.ErrPodDeleted) {
 		kept = ""
 	}
 	status, msg := http.StatusInternalServerError, err.Error()+kept
 	var mbe *http.MaxBytesError
-	var lost *accessLostError
 	switch {
 	case errors.Is(err, model.ErrPodDeleted):
 		status = http.StatusConflict
@@ -4670,9 +4684,9 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, model.ErrUserQuotaExceeded):
 		status, msg = http.StatusTooManyRequests, "The quota of the Pod's owner does not let this Pod run now, so the backup was not restored: "+msg
 	case errors.As(err, &mbe):
-		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"
+		status, msg = http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit"+kept
 	case !up.complete() && r.Context().Err() != nil:
-		msg = "The connection was lost before all of the backup was uploaded."
+		msg = "The connection was lost before all of the backup was uploaded." + kept
 	case errors.Is(err, model.ErrInvalidArchive) || archive.invalid != nil:
 		status = http.StatusBadRequest
 	}

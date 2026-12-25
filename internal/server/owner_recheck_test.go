@@ -138,6 +138,10 @@ func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
 			unlock := b.srv.HoldPodPolicy("p1")
 			return func() { lose(); unlock() }
 		}},
+		"the Pod, a new one": {rollback: true, env: true, arrange: func(b *bootAPI, lose func()) func() {
+			b.sb.importApplied = lose
+			return nil
+		}},
 		"the Pod": {env: true, arrange: func(b *bootAPI, lose func()) func() {
 			b.sb.importApplied = lose
 			return nil
@@ -181,6 +185,8 @@ func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
 				if tc.unknown {
 					settings = ""
 				}
+				_, owner, stop := b.hub.SubscribeClient("u-owner")
+				defer stop()
 				answer := make(chan *httptest.ResponseRecorder, 1)
 				go func() {
 					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(archive(settings, map[string]string{"a": "a"})))
@@ -208,11 +214,10 @@ func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
 					t.Errorf("files extracted: %v", files)
 				}
 				pod, err := b.st.GetPod(t.Context(), "p1")
-				if tc.rollback {
-					if !errors.Is(err, model.ErrNotFound) {
-						t.Errorf("the new Pod is still there: %v", err)
-					}
-					return
+				ev := importEnds(owner)
+				if len(ev) != 1 || ev[0].Removed || strings.Contains(ev[0].Error, "environment") != tc.env ||
+					strings.Contains(ev[0].Error, "The Pod was not removed") != tc.rollback {
+					t.Errorf("the owner's events %+v", ev)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -225,5 +230,65 @@ func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An import with rollback_on_error fails, and who began it has lost the Pod by the time it
+// would be removed: it stays, and its owner is told.
+func TestFailedImportRemovesNoPodOfAnother(t *testing.T) {
+	body := archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"})
+	for name, when := range map[string]string{"never": "", "before the failure": "extracting", "after the failure": "rolling back"} {
+		t.Run(name, func(t *testing.T) {
+			b := newBootAPI(t)
+			if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
+				t.Fatal(err)
+			}
+			lose := func() {
+				if err := b.st.RemovePodMember(t.Context(), "p1", "u-editor"); err != nil {
+					t.Error(err)
+				}
+			}
+			st := &lostStore{failingClearStore: b.fst}
+			b.serveWith(st, b.sb)
+			b.sb.lateErr = errors.New("bad file private-name.txt")
+			checks := 0
+			b.sb.extracting = func() {
+				if when == "extracting" {
+					lose()
+				}
+				st.check = func(userID, _ string) {
+					if userID != "u-editor" {
+						return
+					}
+					// The first is whether they may read why it failed.
+					if checks++; checks == 2 && when == "rolling back" {
+						lose()
+					}
+				}
+			}
+			_, owner, stop := b.hub.SubscribeClient("u-owner")
+			defer stop()
+			answer := string(b.do("editor", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", body, 500))
+			if strings.Contains(answer, "private-name.txt") != (when == "") {
+				t.Errorf("who began it is told %s", answer)
+			}
+			pod, err := b.st.GetPod(t.Context(), "p1")
+			ev := importEnds(owner)
+			if len(ev) != 1 || !strings.Contains(ev[0].Error, "private-name.txt") {
+				t.Fatalf("the owner's events %+v", ev)
+			}
+			if when == "" {
+				if !errors.Is(err, model.ErrNotFound) || !ev[0].Removed {
+					t.Errorf("the new Pod is still there: %v, %+v", err, ev)
+				}
+				return
+			}
+			if err != nil || pod.Env["K"] != "v" {
+				t.Errorf("the Pod: %v, env %v", err, pod.Env)
+			}
+			if ev[0].Removed || !strings.Contains(ev[0].Error, "The Pod was not removed") || !strings.Contains(ev[0].Error, "environment") {
+				t.Errorf("the owner's event %+v", ev[0])
+			}
+		})
 	}
 }

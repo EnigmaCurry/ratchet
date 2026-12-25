@@ -227,7 +227,7 @@ func TestImportAccessThatCannotBeChecked(t *testing.T) {
 }
 
 // TestImportAccessUncheckedAndPodRemoved: the access cannot be checked any more when
-// the failed import has removed the Pod. Its owner gets the reason, unless they are
+// the failed import has removed the Pod; one known to be lost keeps it. Its owner gets the reason, unless they are
 // known to have lost the access; one who began the import as a co-owner, and may have
 // lost that, never does.
 func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
@@ -252,8 +252,8 @@ func TestImportAccessUncheckedAndPodRemoved(t *testing.T) {
 			_, editor, stop2 := b.hub.SubscribeClient("u-editor")
 			defer stop2()
 			told := map[string]string{"answer": string(b.do(who, http.MethodPost, path, body, 500))}
-			if _, err := b.st.GetPod(context.Background(), "p1"); err == nil {
-				t.Fatal("the Pod is there")
+			if _, err := b.st.GetPod(context.Background(), "p1"); (err == nil) != lost {
+				t.Fatalf("lost %v: the Pod: %v", lost, err)
 			}
 			told["GET"] = string(b.do(who, http.MethodGet, "/api/imports/"+importID1, "", 200))
 			st.err = nil
