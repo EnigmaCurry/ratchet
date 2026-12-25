@@ -136,13 +136,13 @@ test("a display name goes along with the slug only while it is the same", () => 
 // tab is a browser tab with the dialog of bot b1 open. It shows what the tab knew of it.
 function tab(known) {
   const kv = (t) => Object.fromEntries(t.split("\n").filter(Boolean).map((l) => l.split("=")));
-  const render = (b) => formOf(text("name", b.name), Object.assign(text("display_name", b.display_name || ""), { id: "bot-display-name-input" }), ...(b.skills || []).map((n) => box("skill", !(b.disabled_skills || []).includes(n), n)), Object.assign(text("rat_theme", JSON.parse(b.avatar_config || "{}").ratchetTheme || ""), { id: "bot-rat-theme" }), text("description", b.description), text("system_prompt", b.system_prompt, "TEXTAREA"), Object.assign(text("env", Object.entries(b.env).map((e) => e.join("=")).join("\n"), "TEXTAREA"), { id: "bot-env" }));
+  const render = (b) => formOf(text("name", b.name), ...("temperature" in b ? [text("temperature", b.temperature > 0 ? String(b.temperature) : "")] : []), Object.assign(text("display_name", b.display_name || ""), { id: "bot-display-name-input" }), ...(b.skills || []).map((n) => box("skill", !(b.disabled_skills || []).includes(n), n)), Object.assign(text("rat_theme", JSON.parse(b.avatar_config || "{}").ratchetTheme || ""), { id: "bot-rat-theme" }), text("description", b.description), text("system_prompt", b.system_prompt, "TEXTAREA"), Object.assign(text("env", Object.entries(b.env).map((e) => e.join("=")).join("\n"), "TEXTAREA"), { id: "bot-env" }));
   const p = {
     ...settingsForm, syncBashWritesNote: (_el, b) => { p.note = b.bash_writes_note || ""; }, note: "", sent: [], bot: known, structuredClone, setTimeout: (f) => { p.later = f; return 1; }, clearTimeout() {}, Event,
-    document: { activeElement: null, querySelector: () => null, createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
+    status: { style: {} }, document: { activeElement: null, querySelector: (sel) => (sel === "#bot-autosave-status" ? p.status : null), createElement: () => ({ set innerHTML(form) { this.content = form; } }) },
     findBot: () => p.bot, findPodForBot: () => ({ id: "p1" }), isPodLocked: () => false, openBotModal: render, esc: String, kvToObj: kv, toast: (m) => { p.toasted = m; },
     parseAvatarConfigObject: (t) => JSON.parse(t || "{}"),
-    collectBotBody: (f) => ({ disabled_skills: disabledSkills(f, f._botRecord.disabled_skills), avatar_config: JSON.stringify({ ...JSON.parse(f._botRecord.avatar_config || "{}"), ratchetTheme: f.get("rat_theme").value }), display_name: f.get("display_name").value, name: f.get("name").value, description: f.get("description").value, system_prompt: f.get("system_prompt").value, env: kv(f.get("env").value) }),
+    collectBotBody: (f) => ({ ...("temperature" in f._botRecord ? { temperature: parseFloat(f.get("temperature").value) || 0 } : {}), disabled_skills: disabledSkills(f, f._botRecord.disabled_skills), avatar_config: JSON.stringify({ ...JSON.parse(f._botRecord.avatar_config || "{}"), ratchetTheme: f.get("rat_theme").value }), display_name: f.get("display_name").value, name: f.get("name").value, description: f.get("description").value, system_prompt: f.get("system_prompt").value, env: kv(f.get("env").value) }),
     api: async (_url, { body } = {}) => {
       if (!body) return { ...structuredClone(p.bot), created_at: "x", ...structuredClone(p.server || {}) };
       p.sent.push(JSON.parse(JSON.stringify(body)));
@@ -404,6 +404,32 @@ test("an answer that comes after a newer save of another tab does not hide that 
   assert.deepEqual(p.bot.env, { THEIRS: "1", MINE: "1" }, "nothing of theirs is lost");
 });
 
+test("a refused temperature is not called saved, and of 0 the page says what it means (#259)", async () => {
+  const p = tab({ ...EMPTY, temperature: 0.4 });
+  const t = p.form.get("temperature");
+  t.value = "-1";
+  p.fail = Object.assign(new Error("temperature must be from 0 to 2"), { status: 400 });
+  await p.save();
+  assert.equal(p.status.textContent, "Not saved: temperature must be from 0 to 2");
+  assert.equal(t.value, "-1", "it stays to be corrected");
+  p.fail = null;
+  t.value = "0";
+  await p.save();
+  assert.deepEqual(p.sent.at(-1), { temperature: 0 });
+  assert.equal(p.status.textContent, "Saved. Temperature 0 means the model's default");
+  assert.equal(t.value, "");
+  t.value = "0"; // nothing to save, but the same question
+  p.status.textContent = "";
+  await p.save();
+  assert.match(p.status.textContent, /0 means the model's default/);
+  for (const v of ["1", ""]) {
+    t.value = v;
+    await p.save();
+    assert.equal(p.status.textContent, "Saved");
+  }
+  assert.match(app, /name="temperature" min="0" max="2" /);
+});
+
 test("the same field, saved by the other tab last, shows what is stored", async () => {
   const p = tab({ ...EMPTY });
   late(p, { description: "theirs" });
@@ -530,7 +556,7 @@ test("a cleared temperature or working directory is sent as the default, half a 
   temperature.validity.badInput = true; // "-"
   assert.deepEqual(sent(), [0.4, "/workspace/a"]);
   // An existing bot without one shows none.
-  assert.match(app, /name="temperature" step="0\.1" value="\$\{isNew \? 0\.7 : b\.temperature > 0 \?/);
+  assert.match(app, /name="temperature" min="0" max="2" step="0\.1" value="\$\{isNew \? 0\.7 : b\.temperature > 0 \?/);
 });
 
 // opener is a page whose dialogs open on what api answers.

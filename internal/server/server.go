@@ -2597,6 +2597,15 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 	}
 }
 
+// checkTemperature allows what the OpenAI API does, which the servers of models follow. 0 is
+// not sent to them: the model's default counts.
+func checkTemperature(t float64) error {
+	if t < 0 || t > 2 {
+		return errors.New("temperature must be from 0 to 2, and 0 means the model's default")
+	}
+	return nil
+}
+
 func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -2660,6 +2669,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ContextWindow < 0 {
 		writeError(w, http.StatusBadRequest, "context_window must be >= 0")
+		return
+	}
+	if err := checkTemperature(req.Temperature); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if strings.TrimSpace(req.DefaultCwd) == "" {
@@ -2888,8 +2901,12 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if body.TemperaturePtr != nil {
-		req.Temperature = *body.TemperaturePtr
+	if t := body.TemperaturePtr; t != nil {
+		if err := checkTemperature(*t); err != nil && *t != existing.Temperature { // an older version stored any
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.Temperature = *t
 	}
 
 	// Preserve archived and disable_auto_tasks unless the request explicitly

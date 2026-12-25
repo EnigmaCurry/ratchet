@@ -23263,7 +23263,7 @@ function openBotModal(existing, podId, opts = {}) {
           <div class="hint">When a task runs on a different model endpoint from this bot, parent snapshots, read_parent_history, list_tasks, and sibling read_task are withheld by default (MEMORY.md and workspace files stay available). Enable to send parent history across endpoints.</div>
         </div>
         <div class="field-row">
-          ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${isNew ? 0.7 : b.temperature > 0 ? escAttr(String(b.temperature)) : ""}" placeholder="the model's default">`, "Leave blank for the default of the model's server")}
+          ${field("Temperature", `<input type="number" name="temperature" min="0" max="2" step="0.1" value="${isNew ? 0.7 : b.temperature > 0 ? escAttr(String(b.temperature)) : ""}" placeholder="the model's default">`, "From 0 to 2. Blank or 0 means the model's default")}
           ${field("Context window", `<input type="number" name="context_window" min="0" value="${b.context_window > 0 ? escAttr(String(b.context_window)) : ""}" placeholder="inherit from model (default 262144)">`, "Leave blank or 0 to inherit the resolved model's context window")}
         </div>
       </div>
@@ -27945,7 +27945,10 @@ async function runBotAutosave(st) {
     return;
   }
   const body = changedSettings(now, st.saved);
+  const zero = now.temperature === 0 && Number((st.form.querySelector('[name="temperature"]') || {}).value || NaN) === 0;
+  const saved = zero ? "Saved. Temperature 0 means the model's default" : "Saved";
   if (!Object.keys(body).length) {
+    if (zero && botAutosave === st) setBotAutosaveStatus(saved);
     noteShown(st.form);
     return;
   }
@@ -28003,7 +28006,7 @@ async function runBotAutosave(st) {
     // Clear any prior inline policy refusal banner once a save of the models succeeds.
     const policyErrEl = Object.keys(BOT_MODEL_FIELDS).some((key) => key in body) && st.form && st.form.querySelector ? st.form.querySelector("#bot-task-policy-error") : null;
     if (policyErrEl) { policyErrEl.hidden = true; policyErrEl.textContent = ""; }
-    if (botAutosave === st) setBotAutosaveStatus("Saved");
+    if (botAutosave === st) setBotAutosaveStatus(saved);
   } catch (e) {
     let errText = e.message || String(e);
     if (e && (e.status === 403 || e.status === 409 || e.status === 423) && Object.keys(BOT_MODEL_FIELDS).some((key) => key in body)) {

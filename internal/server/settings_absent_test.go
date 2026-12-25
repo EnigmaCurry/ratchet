@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -346,5 +348,46 @@ func TestPodLockedDuringSaveIsShownLocked(t *testing.T) {
 		if !seen {
 			t.Errorf("%q: no event with the Pod", path)
 		}
+	}
+}
+
+// TestTemperatureRange: a temperature that no server of models takes is refused, 0 is the
+// model's default, and one that an older version stored keeps no other setting from being saved.
+func TestTemperatureRange(t *testing.T) {
+	env := newStaleEnv(t)
+	pod := env.makePod(t, "p")
+	bot := env.makeBot(t, pod, "b")
+	path := "/api/bots/" + bot.ID
+	stored := func() float64 {
+		b, err := env.st.GetBot(t.Context(), bot.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.Temperature
+	}
+	for i, c := range []struct {
+		sent string
+		ok   bool
+	}{{"0.4", true}, {"-0.1", false}, {"2.01", false}, {"1e300", false}, {"2", true}, {"0", true}} {
+		before := stored()
+		put := env.put(path, `{"temperature":`+c.sent+`}`)
+		post := env.do(t, http.MethodPost, "/api/pods/"+pod.ID+"/bots", fmt.Sprintf(`{"name":"n%d","temperature":%s}`, i, c.sent))
+		want := before
+		if c.ok {
+			want, _ = strconv.ParseFloat(c.sent, 64)
+		}
+		if (put.Code == http.StatusOK) != c.ok || (post.Code == http.StatusCreated) != c.ok || stored() != want {
+			t.Errorf("%s: %d, %d, stored %v", c.sent, put.Code, post.Code, stored())
+		}
+		if !c.ok && (put.Code != http.StatusBadRequest || post.Code != http.StatusBadRequest || !strings.Contains(put.Body.String(), "from 0 to 2, and 0 means")) {
+			t.Errorf("%s: %d %s, %d", c.sent, put.Code, put.Body, post.Code)
+		}
+	}
+	old := 5.0
+	if _, _, err := env.st.EditBot(t.Context(), bot.ID, func(model.Bot) (model.BotChange, error) { return model.BotChange{Temperature: &old}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if rec := env.put(path, `{"temperature":5,"description":"x"}`); rec.Code != http.StatusOK || stored() != 5 {
+		t.Errorf("%d %s", rec.Code, rec.Body)
 	}
 }
