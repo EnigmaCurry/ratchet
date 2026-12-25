@@ -1633,8 +1633,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		if firewall == nil {
 			return err
 		}
-		if back := s.takeBackFirewall(r.Context(), arrived, firewall, false); back.err != nil {
+		if back := s.takeBackFirewall(r.Context(), arrived, firewall); back.err != nil {
 			err = fmt.Errorf("%w; a firewall policy that was not applied could not be taken back either", err)
+		} else if back.again != nil {
+			err = fmt.Errorf("%w; the stored firewall policy could not be applied again: %v", err, back.again)
 		}
 		firewall = nil
 		return err

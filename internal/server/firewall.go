@@ -190,7 +190,7 @@ func (s *Server) applyFirewallWrite(ctx context.Context, pod model.Pod, w *firew
 		s.firewallWrites.applied(pod.ID, w)
 		return applied, nil
 	}
-	back := s.takeBackFirewall(ctx, pod, w, true)
+	back := s.takeBackFirewall(ctx, pod, w)
 	switch {
 	case back.err != nil:
 		err = fmt.Errorf("%w; the policy could not be taken back either, so what is stored may not be what is applied", err)
@@ -213,9 +213,10 @@ type firewallTakenBack struct {
 }
 
 // takeBackFirewall ends w, whose policy is that of pod and is not applied. If nothing was
-// stored since, the Pod gets back the policy from before, also in its container if that can
-// have another one: if w was tried, or the policy changes by this. The client can be gone.
-func (s *Server) takeBackFirewall(ctx context.Context, pod model.Pod, w *firewallWrite, tried bool) (back firewallTakenBack) {
+// stored since, the Pod gets back the policy from before, also in its container. That can have
+// another one even if w was never tried and is the same: an older request that failed can have
+// loaded its own, and left this to w, which was newer. The client can be gone.
+func (s *Server) takeBackFirewall(ctx context.Context, pod model.Pod, w *firewallWrite) (back firewallTakenBack) {
 	ctx = context.WithoutCancel(ctx)
 	defer s.firewallWrites.failed(pod.ID, w) // if the store did not get to it
 	var stored model.Pod
@@ -224,7 +225,7 @@ func (s *Server) takeBackFirewall(ctx context.Context, pod model.Pod, w *firewal
 		if prev, back.undone = s.firewallWrites.failed(pod.ID, w); !back.undone {
 			back.same = model.EqualEgressPolicy(cur.EgressPolicy, pod.EgressPolicy)
 		} else if !sameJSON(prev, cur.EgressPolicy) {
-			c.EgressPolicy, tried = &prev, true
+			c.EgressPolicy = &prev
 		}
 		return c, nil
 	})
@@ -232,7 +233,7 @@ func (s *Server) takeBackFirewall(ctx context.Context, pod model.Pod, w *firewal
 		log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", pod.ID, back.err)
 		return back
 	}
-	if back.undone && tried && s.deps.Sandbox != nil {
+	if back.undone && s.deps.Sandbox != nil {
 		needsReset, err := s.deps.Sandbox.PodFirewallTakenBack(ctx, stored, pod.EgressPolicy)
 		if err == nil && needsReset {
 			err = s.resetForFirewall(ctx, stored)
