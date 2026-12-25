@@ -2079,6 +2079,24 @@ const oneFail = renderBotTurnHTML("bot-1");
 assert.equal(oneFail.includes("tool-fail-card"), false, "legacy resolved row must NOT hoist .tool-fail-card");
 assert.ok(oneFail.includes('<span class="steps-fail-count">· 1 failed</span>'), "single failure shows · 1 failed: " + oneFail);
 
+// 2b. A file write that was stopped is counted apart.
+for (const [fails, seq] of [[false, 13], [true, 16]]) {
+  threads.set("bot-1", {
+    messages: [
+      { seq, role: "assistant", event_type: "assistant_reply", tool_calls: [
+        { id: "call_w", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a", content: "b" }) } },
+        { id: "call_e", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "a" }) } },
+      ] },
+      { seq: seq + 1, role: "tool", event_type: "tool_result", tool_call_id: "call_w", content: "stopped; the file may have changed" },
+      { seq: seq + 2, role: "tool", event_type: "tool_result", tool_call_id: "call_e", content: fails ? "error: no such text" : "stopped; the file may have changed" },
+    ],
+  });
+  const html = renderBotTurnHTML("bot-1");
+  assert.ok(html.includes('<span class="steps-stop-count">· ' + (fails ? 1 : 2) + ' stopped</span>'), html);
+  assert.equal(html.includes("· 1 failed</span>"), fails, html);
+  assert.equal(html.includes("has-failures"), fails, "only a failure makes the chip red");
+}
+
 // 3. Turn with zero failed tool calls omits .steps-fail-count and has-failures.
 threads.set("bot-1", {
   messages: [

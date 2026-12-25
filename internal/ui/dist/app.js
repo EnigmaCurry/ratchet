@@ -8035,7 +8035,9 @@ function computeTurnHeaderParts(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const failedCount = entries.filter((e) => e.status === "failed" && e.failure).length;
+  const notDone = entries.filter((e) => e.status === "failed" && e.failure);
+  const stoppedCount = notDone.filter((e) => e.failure.badge === "stopped").length;
+  const failedCount = notDone.length - stoppedCount;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -8078,7 +8080,7 @@ function computeTurnHeaderParts(cfg) {
   if (hasSteps) {
     barSlots.push({
       slot: "steps",
-      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
+      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${stoppedCount > 0 ? `<span class="steps-stop-count">· ${stoppedCount} stopped</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
     });
   }
   if (thoughtOpen || stepsOpen) {
