@@ -2250,6 +2250,12 @@ func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, conten
 func (f *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if old, ok := f.writtenFiles[path]; ok {
+		if target == "" || !strings.Contains(old, target) {
+			return fmt.Errorf("sandbox: target not found in %s", path)
+		}
+		f.writtenFiles[path] = strings.ReplaceAll(old, target, replacement)
+	}
 	f.edited = append(f.edited, path)
 	return nil
 }

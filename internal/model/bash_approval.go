@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"reflect"
 	"strings"
 	"time"
@@ -262,7 +263,7 @@ type BashApprovalReasonPart struct {
 // pending approval. On encrypted Pods this JSON blob is sealed under the Pod's
 // DEK (AAD scope "bash_approvals.payload").
 type BashApprovalPayload struct {
-	Tool                  string                   `json:"tool"` // "bash" | "monitor"
+	Tool                  string                   `json:"tool"` // BashApprovalTool*
 	Command               string                   `json:"command"`
 	Cwd                   string                   `json:"cwd"`
 	WaitSeconds           int                      `json:"wait_seconds,omitempty"`
@@ -276,6 +277,11 @@ type BashApprovalPayload struct {
 	ServiceConfigSHA256   string                   `json:"service_config_sha256,omitempty"`   // canonical SHA-256 of resolved /workspace/etc/services.toml target(s)
 	ServiceConfigTOML     string                   `json:"service_config_toml,omitempty"`     // verified raw /workspace/etc/services.toml bytes (sealed under Pod DEK)
 	ServiceConfigReadable bool                     `json:"service_config_readable,omitempty"` // true iff services.toml was readable & valid at gate time
+	FilePath              string                   `json:"file_path,omitempty"`               // write_file and edit_file, as the bot gave it
+	FileContent           string                   `json:"file_content,omitempty"`            // write_file
+	FileAppend            bool                     `json:"file_append,omitempty"`             // write_file
+	EditTarget            string                   `json:"edit_target,omitempty"`             // edit_file: the text that is replaced
+	EditReplacement       string                   `json:"edit_replacement,omitempty"`        // edit_file
 	Mode                  string                   `json:"mode"`                              // "rules" | "all"
 	Reason                string                   `json:"reason,omitempty"`
 	ReasonParts           []BashApprovalReasonPart `json:"reason_parts,omitempty"` // Reason, in pieces
@@ -336,6 +342,9 @@ type BashApprovalPrompt struct {
 	Persistent            bool                     `json:"persistent,omitempty"`
 	ServiceAction         string                   `json:"service_action,omitempty"`
 	ServiceName           string                   `json:"service_name,omitempty"`
+	FilePath              string                   `json:"file_path,omitempty"` // write_file and edit_file: the file that is written
+	FileAppend            bool                     `json:"file_append,omitempty"`
+	FileTexts             []BashApprovalFileText   `json:"file_texts,omitempty"`
 	CommandSHA256         string                   `json:"command_sha256"`
 	Mode                  string                   `json:"mode"`
 	Reason                string                   `json:"reason,omitempty"`
@@ -353,6 +362,47 @@ type BashApprovalPrompt struct {
 	CreatedAt             time.Time                `json:"created_at"`
 }
 
+// MaxBashApprovalFileTextRunes bounds what the card shows of each text of a file write.
+const MaxBashApprovalFileTextRunes = 8000
+
+// BashApprovalFileText is a text of write_file or edit_file as the card shows it.
+type BashApprovalFileText struct {
+	Kind  string `json:"kind"`            // "content" | "old" | "new"
+	Text  string `json:"text"`            // the start of it, up to MaxBashApprovalFileTextRunes
+	Chars int    `json:"chars"`           // of the whole text
+	Cut   int    `json:"cut,omitempty"`   // characters that Text leaves out at the end
+	Lines int    `json:"lines,omitempty"` // of the whole text
+}
+
+func newFileText(kind, s string) BashApprovalFileText {
+	t := BashApprovalFileText{Kind: kind, Text: s, Chars: utf8.RuneCountInString(s)}
+	if s != "" {
+		t.Lines = strings.Count(strings.TrimSuffix(s, "\n"), "\n") + 1
+	}
+	if t.Cut = max(t.Chars-MaxBashApprovalFileTextRunes, 0); t.Cut > 0 {
+		t.Text = string([]rune(s)[:MaxBashApprovalFileTextRunes])
+	}
+	return t
+}
+
+func fileTexts(p BashApprovalPayload) []BashApprovalFileText {
+	switch p.Tool {
+	case BashApprovalToolWriteFile:
+		return []BashApprovalFileText{newFileText("content", p.FileContent)}
+	case BashApprovalToolEditFile:
+		return []BashApprovalFileText{newFileText("old", p.EditTarget), newFileText("new", p.EditReplacement)}
+	}
+	return nil
+}
+
+// cleanFilePath is the path as the sandbox reads it.
+func cleanFilePath(p string) string {
+	if strings.HasPrefix(p, "/") {
+		return path.Clean(p)
+	}
+	return p
+}
+
 // ToPrompt projects a BashApproval row into the UI-facing BashApprovalPrompt.
 func (a BashApproval) ToPrompt() BashApprovalPrompt {
 	return BashApprovalPrompt{
@@ -368,6 +418,9 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 		Persistent:            a.Payload.Persistent,
 		ServiceAction:         a.Payload.ServiceAction,
 		ServiceName:           a.Payload.ServiceName,
+		FilePath:              cleanFilePath(a.Payload.FilePath),
+		FileAppend:            a.Payload.FileAppend,
+		FileTexts:             fileTexts(a.Payload),
 		CommandSHA256:         a.CommandSHA256,
 		Mode:                  a.Payload.Mode,
 		Reason:                a.Payload.Reason,
@@ -427,13 +480,16 @@ type UpdatePodBashApprovalPolicyResponse struct {
 // TestBashApprovalPolicyRequest is posted to POST /api/pods/{podID}/bash-approval-policy/test.
 type TestBashApprovalPolicyRequest struct {
 	Command      string                 `json:"command"`
+	Tool         string                 `json:"tool,omitempty"` // "" or "bash": Command; "write_file" | "edit_file": Path
+	Path         string                 `json:"path,omitempty"`
 	Policy       *PodBashApprovalPolicy `json:"policy,omitempty"` // optional unsaved draft; nil uses Pod's saved policy
 	HumanStarted *bool                  `json:"human_started,omitempty"`
 }
 
 // ComputeBashApprovalHash returns the canonical SHA-256 hex digest binding a
 // BashApproval's exact execution parameters (pod, bot, tool, command, cwd,
-// background, wait_seconds, notify_on_exit, and monitor options).
+// background, wait_seconds, notify_on_exit, monitor options, and the path and
+// texts of a file write).
 func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string {
 	tool := strings.TrimSpace(p.Tool)
 	if tool == "" {
@@ -455,6 +511,11 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		ServiceName           string `json:"service_name"`
 		ServiceConfigSHA256   string `json:"service_config_sha256,omitempty"`
 		ServiceConfigReadable bool   `json:"service_config_readable,omitempty"`
+		FilePath              string `json:"file_path,omitempty"`
+		FileContent           string `json:"file_content,omitempty"`
+		FileAppend            bool   `json:"file_append,omitempty"`
+		EditTarget            string `json:"edit_target,omitempty"`
+		EditReplacement       string `json:"edit_replacement,omitempty"`
 	}{
 		PodID:                 podID,
 		BotID:                 botID,
@@ -471,6 +532,11 @@ func ComputeBashApprovalHash(podID, botID string, p BashApprovalPayload) string 
 		ServiceName:           p.ServiceName,
 		ServiceConfigSHA256:   p.ServiceConfigSHA256,
 		ServiceConfigReadable: p.ServiceConfigReadable,
+		FilePath:              p.FilePath,
+		FileContent:           p.FileContent,
+		FileAppend:            p.FileAppend,
+		EditTarget:            p.EditTarget,
+		EditReplacement:       p.EditReplacement,
 	}
 	b, _ := json.Marshal(canon)
 	sum := sha256.Sum256(b)

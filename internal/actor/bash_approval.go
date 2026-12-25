@@ -313,7 +313,7 @@ func (e *Engine) podForGate(tc *toolCtx) (model.Pod, error) {
 	return pod, nil
 }
 
-// checkBashApprovalGate evaluates a bash or monitor command against the Pod's
+// checkBashApprovalGate evaluates a bash or monitor command, or a file write, against the Pod's
 // current approval policy. If the command must ask, it persists a durable
 // bash_approvals row, sets tc.approvalOut, and returns the serialized
 // BashApprovalPrompt JSON with gated=true.
@@ -329,6 +329,7 @@ func (e *Engine) checkBashApprovalGate(tc *toolCtx, payload model.BashApprovalPa
 	policy := *pod.BashApprovalPolicy
 	dec, err := e.bashGate().Evaluate(tc.ctx, bashgate.EvalRequest{
 		Command:      payload.Command,
+		Path:         payload.FilePath,
 		Cwd:          payload.Cwd,
 		Tool:         payload.Tool,
 		Background:   payload.Background,
@@ -630,19 +631,30 @@ func (e *Engine) enqueueApprovalRefusalWake(ctx context.Context, pod model.Pod, 
 	}
 }
 
+// approvalNoun is what an approval is for, in what the bot is told.
+func approvalNoun(p model.BashApprovalPayload) string {
+	if model.IsFileWriteTool(p.Tool) {
+		return "file write"
+	}
+	return "command"
+}
+
+func capitalized(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
+
 func formatDenyNotice(apr model.BashApproval, who, reason string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Command approval (%s, tool=%s) was refused by %s and did NOT run.", apr.ID, apr.Payload.Tool, who)
+	fmt.Fprintf(&b, "%s approval (%s, tool=%s) was refused by %s and did NOT run.", capitalized(approvalNoun(apr.Payload)), apr.ID, apr.Payload.Tool, who)
 	if strings.TrimSpace(reason) != "" {
 		fmt.Fprintf(&b, " Reason: %s", strings.TrimSpace(reason))
 	}
-	fmt.Fprintf(&b, "\nRefused command (cwd=%s): %s", apr.Payload.Cwd, apr.Payload.Command)
+	fmt.Fprintf(&b, "\nRefused %s (cwd=%s): %s", approvalNoun(apr.Payload), apr.Payload.Cwd, apr.Payload.Command)
 	return b.String()
 }
 
 func formatExpiryNotice(apr model.BashApproval) string {
-	return fmt.Sprintf("Command approval (%s, tool=%s) timed out, not approved; the command did NOT run.\nExpired command (cwd=%s): %s",
-		apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
+	noun := approvalNoun(apr.Payload)
+	return fmt.Sprintf("%s approval (%s, tool=%s) timed out, not approved; the %s did NOT run.\nExpired %s (cwd=%s): %s",
+		capitalized(noun), apr.ID, apr.Payload.Tool, noun, noun, apr.Payload.Cwd, apr.Payload.Command)
 }
 
 // executePendingApprovedEvents executes any approved EventBashApprovalResponse
@@ -725,6 +737,8 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 				svcCtx = podsvc.WithApprovalTime(turnCtx, *apr.DecidedAt)
 			}
 			output, runErr = e.executeApprovedPodServices(svcCtx, freshPod, apr.Payload)
+		case model.BashApprovalToolWriteFile, model.BashApprovalToolEditFile:
+			output, runErr = e.runFileWrite(turnCtx, freshPod, bot, apr.Payload)
 		default:
 			output, runErr = e.executeApprovedBash(turnCtx, freshPod, bot, apr.Payload)
 		}
@@ -740,7 +754,7 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		}
 
 		var body strings.Builder
-		fmt.Fprintf(&body, "Approved command (%s, tool=%s, cwd=%s) approved by %s:\n", apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
+		fmt.Fprintf(&body, "Approved %s (%s, tool=%s, cwd=%s) approved by %s:\n", approvalNoun(apr.Payload), apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
 		if runErr != nil {
 			fmt.Fprintf(&body, "error: %v", runErr)
 		} else {
@@ -922,6 +936,7 @@ func (e *Engine) planAlwaysAllowInsertion(ctx context.Context, policy model.PodB
 	}
 	evalReq := bashgate.EvalRequest{
 		Command:      payload.Command,
+		Path:         payload.FilePath,
 		Cwd:          payload.Cwd,
 		Tool:         payload.Tool,
 		Background:   payload.Background,
@@ -1099,8 +1114,9 @@ func (e *Engine) recoverRunningBashApprovals(ctx context.Context, podID string) 
 		if berr != nil || e.shouldSkipRecoveryWake(ctx, bot) {
 			continue
 		}
-		notice := fmt.Sprintf("Approved command (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted command: %s",
-			apr.ID, apr.Payload.Tool, apr.Payload.Cwd, apr.Payload.Command)
+		noun := approvalNoun(apr.Payload)
+		notice := fmt.Sprintf("Approved %s (%s, tool=%s, cwd=%s) was interrupted by a Ratchet daemon restart while running; do not assume it completed or re-run without checking.\nInterrupted %s: %s",
+			noun, apr.ID, apr.Payload.Tool, apr.Payload.Cwd, noun, apr.Payload.Command)
 		apr.Status = model.BashApprovalStatusInterrupted
 		apr.DecidedBy = "ratchet"
 		e.enqueueApprovalRefusalWake(ctx, pod, bot, apr, notice, now)
