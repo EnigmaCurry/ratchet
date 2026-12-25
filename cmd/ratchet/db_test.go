@@ -12,6 +12,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
@@ -224,5 +225,51 @@ func TestCleanOrphansRefuses(t *testing.T) {
 	}
 	if _, err := os.Stat(cfg.DBPath); err == nil {
 		t.Error("it made one")
+	}
+}
+
+// TestSealedSecretsNeedNoKeyHere: doctor and clean-orphans neither open nor change the
+// secrets that the server has sealed, and need no key file.
+func TestSealedSecretsNeedNoKeyHere(t *testing.T) {
+	cfg := leftOverDB(t)
+	execDB(t, cfg.DBPath,
+		`INSERT INTO user_settings (user, image_api_key) VALUES ('alice', 'PLAIN')`,
+		`INSERT INTO webhooks (id, slug, pod_id, target_bot_id, secret_value) VALUES ('w', 'w', 'p1', 'p1-bot', 'PLAIN'), ('x', 'x', 'id-plain', 'id-plain-bot', 'PLAIN')`,
+		`INSERT INTO push_devices (id, user, endpoint, p256dh, auth_secret, device_secret_hash) VALUES ('d', 'alice', 'e', 'PLAIN', 'PLAIN', 'h')`)
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sealer, err := secrets.NewFromKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
+	if n, _, err := st.SealStoredSecrets(t.Context()); n != 5 || err != nil {
+		t.Fatal(n, err)
+	}
+	st.Close()
+
+	if got := orphanRowsDoctorChecks(t.Context(), cfg); got[0].Status != "WARN" || !strings.Contains(got[0].Detail, "webhooks: 1 row of 1 deleted Pod") {
+		t.Errorf("doctor: %+v", got)
+	}
+	var out bytes.Buffer
+	if err := cleanOrphans(t.Context(), cfg.DBPath, true, true, nil, false, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := orphanRowsDoctorChecks(t.Context(), cfg); got[0].Status != "PASS" {
+		t.Errorf("doctor after it: %+v", got)
+	}
+	if st, err = store.Open(cfg.DBPath); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.SetSealer(sealer)
+	us, _ := st.GetUserSettings(t.Context(), "alice")
+	dev, _ := st.GetPushDevice(t.Context(), "d")
+	hook, err := st.GetWebhookBySlug(t.Context(), "w")
+	if err != nil || us == nil || us.ImageAPIKey != "PLAIN" || hook.SecretValue != "PLAIN" || dev.P256DH != "PLAIN" || dev.AuthSecret != "PLAIN" {
+		t.Errorf("%+v, %+v, %+v, %v", us, hook, dev, err)
 	}
 }

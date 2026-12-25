@@ -1852,7 +1852,7 @@ func (s *fakeStore) ListLLMGranteeUserIDsForGrantor(ctx context.Context, grantor
 	return nil, nil
 }
 
-func (s *fakeStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
+func (s *fakeStore) HasSealedSecrets(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ep := range s.llmEndpoints {

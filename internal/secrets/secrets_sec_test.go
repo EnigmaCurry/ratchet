@@ -187,3 +187,21 @@ func TestSecRegression_MaskAPIKeyThresholdAndScrubEncodings(t *testing.T) {
 		t.Fatalf("ScrubSecrets failed to redact base64-encoded secret: %q", scrubbed)
 	}
 }
+
+// TestNewKeyFileInUnreadableFolder: a new key file needs a folder that can be written, not
+// one that can be read, although the server then cannot sync its name.
+func TestNewKeyFileInUnreadableFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "auth")
+	if err := os.Mkdir(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	path := filepath.Join(dir, "secrets.key")
+	sealed, err := NewFileSealer(path).Seal("secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewFileSealer(path).Open(sealed, nil); err != nil || got != "secret" {
+		t.Errorf("%q, %v", got, err)
+	}
+}

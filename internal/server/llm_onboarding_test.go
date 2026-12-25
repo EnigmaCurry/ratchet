@@ -198,7 +198,7 @@ func TestUpgradeFromMasterDBWithEnvImportAndWithoutEnv(t *testing.T) {
 		defer st.Close()
 		sealer := secrets.NewFileSealer(filepath.Join(dir, "auth", "secrets.key"))
 		sealer.SetHasSealedDataCheck(func() (bool, error) {
-			return st.HasSealedLLMEndpoints(context.Background())
+			return st.HasSealedSecrets(context.Background())
 		})
 
 		admin, _ := st.CreateUser(ctx, model.User{ID: "u-admin", Username: "admin", Role: model.UserRoleAdmin})

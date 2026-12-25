@@ -1436,20 +1436,6 @@ func (s *SQLiteStore) ListBotsUsingLLMEndpoint(ctx context.Context, ownerUserID,
 	return out, rows.Err()
 }
 
-// HasSealedLLMEndpoints reports whether any llm_endpoints row currently stores
-// a sealed api_key_enc or headers_enc ciphertext. Used to refuse silent
-// re-keying when the server secrets keyfile is missing.
-func (s *SQLiteStore) HasSealedLLMEndpoints(ctx context.Context) (bool, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM llm_endpoints WHERE api_key_enc != '' OR headers_enc != ''`,
-	).Scan(&count)
-	if err != nil {
-		return false, err
-	}
-	return count > 0, nil
-}
-
 // CountLLMEndpointsAndModels returns the total number of configured LLM
 // endpoints and models across the database (used by `ratchet doctor`).
 func (s *SQLiteStore) CountLLMEndpointsAndModels(ctx context.Context) (int, int, error) {

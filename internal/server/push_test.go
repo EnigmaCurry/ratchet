@@ -35,6 +35,7 @@ func newPushStore(t *testing.T) *store.SQLiteStore {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, st)
 	t.Cleanup(func() { st.Close() })
 	return st
 }

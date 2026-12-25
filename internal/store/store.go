@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 
@@ -45,6 +46,7 @@ type SQLiteStore struct {
 
 	krMu    sync.RWMutex
 	keyring model.PodKeyring
+	sealer  *secrets.Sealer // see SetSealer
 }
 
 // Open opens (creating if necessary) the SQLite database at dbPath, applies the

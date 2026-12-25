@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
@@ -22,6 +23,7 @@ func newTestStore(t *testing.T) *SQLiteStore {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	sealWithTestKey(t, s)
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -4225,4 +4227,14 @@ func TestOpenBackfillsPodOwner(t *testing.T) {
 	if n := countRows(t, s, `SELECT count(*) FROM pod_members WHERE pod_id = ? AND user_id = 'admin' AND role = 'owner'`, pod.ID); n != 1 {
 		t.Error("the owner is not a member")
 	}
+}
+
+// sealWithTestKey has st seal its secrets with a key that is in no file.
+func sealWithTestKey(t testing.TB, st *SQLiteStore) {
+	t.Helper()
+	sealer, err := secrets.NewFromKey([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
 }

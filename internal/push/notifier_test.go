@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/google/uuid"
 )
@@ -90,6 +92,7 @@ func newDeviceStore(t *testing.T) *store.SQLiteStore {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	sealWithTestKey(t, s)
 	t.Cleanup(func() { s.Close() })
 	return s
 }
@@ -752,5 +755,64 @@ func TestPushFollowsNoRedirect(t *testing.T) {
 	}
 	if away.count() != 0 {
 		t.Errorf("%d pushes were redirected", away.count())
+	}
+}
+
+// sealWithTestKey has st seal its secrets with a key that is in no file.
+func sealWithTestKey(t testing.TB, st *store.SQLiteStore) {
+	t.Helper()
+	sealer, err := secrets.NewFromKey([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetSealer(sealer)
+}
+
+// TestPushWithSealedKeys: the keys of a device that an older version stored in plain encrypt a
+// push, before and after they are sealed. With keys that cannot be read none is sent.
+func TestPushWithSealedKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ratchet.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	sealWithTestKey(t, s)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+	dev, private, auth := newDevice(t, s, "ryan", srv.URL)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE push_devices SET p256dh = ?, auth_secret = ?`, dev.P256DH, dev.AuthSecret); err != nil {
+		t.Fatal(err)
+	}
+	send := func(when string, want int) {
+		t.Helper()
+		n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, &fakeFocus{focused: map[string]bool{}}, nil)
+		n.NotifyBotEvent(t.Context(), model.PushEvent{Pod: model.Pod{ID: "p"}, Bot: model.Bot{ID: "b"}, Kind: "reply", MessageSeq: 1, Body: when})
+		_ = n.Close()
+		if rec.count() != want {
+			t.Fatalf("%s: %d pushes, want %d", when, rec.count(), want)
+		}
+	}
+	send("plain", 1)
+	if n, _, err := s.SealStoredSecrets(t.Context()); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	send("sealed", 2)
+	if body := decryptRFC8291(t, rec.lastBody(), private, auth); !strings.Contains(string(body), "sealed") {
+		t.Errorf("the device reads %s", body)
+	}
+	if _, err := db.Exec(`UPDATE push_devices SET auth_secret = replace(auth_secret, substr(auth_secret, 12, 8), 'AAAAAAAA')`); err != nil {
+		t.Fatal(err)
+	}
+	send("unreadable", 2)
+	got, err := s.GetPushDevice(t.Context(), dev.ID)
+	if err != nil || got.LastError == "" || strings.Contains(got.LastError, secrets.Prefix) || strings.Contains(got.LastError, dev.P256DH) {
+		t.Errorf("%q, %v", got.LastError, err)
 	}
 }

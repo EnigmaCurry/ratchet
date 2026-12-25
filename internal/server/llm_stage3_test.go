@@ -31,7 +31,7 @@ func newStage3FidoLLMServer(t *testing.T) (*server.Server, *store.SQLiteStore, *
 	keyPath := filepath.Join(dir, "auth", "secrets.key")
 	sealer := secrets.NewFileSealer(keyPath)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 
 	vt := vault.New()

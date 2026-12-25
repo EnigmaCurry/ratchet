@@ -14,7 +14,7 @@ const pushDeviceColumns = `id, user, label, endpoint, p256dh, auth_secret, devic
 
 const pushPairCodeColumns = `code_hash, user, label, expires_at, created_at`
 
-func scanPushDevice(sc rowScanner, d *model.PushDevice) error {
+func (s *SQLiteStore) scanPushDevice(sc rowScanner, d *model.PushDevice) error {
 	var lastSentAt sql.NullInt64
 	var lastEventAt sql.NullString
 	var createdAt, updatedAt int64
@@ -36,6 +36,9 @@ func scanPushDevice(sc rowScanner, d *model.PushDevice) error {
 	}
 	d.CreatedAt = fromNanos(createdAt)
 	d.UpdatedAt = fromNanos(updatedAt)
+	// If the key does not open one, it stays empty, and a send says that it is invalid.
+	s.unseal(&d.P256DH, pushAAD("p256dh", d.User, d.ID))
+	s.unseal(&d.AuthSecret, pushAAD("auth_secret", d.User, d.ID))
 	return nil
 }
 
@@ -137,9 +140,18 @@ func (s *SQLiteStore) CreatePushDevice(ctx context.Context, dev model.PushDevice
 	if dev.UpdatedAt.IsZero() {
 		dev.UpdatedAt = dev.CreatedAt
 	}
+	seal := s.sealing()
+	p256dh, err := seal(dev.P256DH, pushAAD("p256dh", dev.User, dev.ID))
+	if err != nil {
+		return model.PushDevice{}, err
+	}
+	authSecret, err := seal(dev.AuthSecret, pushAAD("auth_secret", dev.User, dev.ID))
+	if err != nil {
+		return model.PushDevice{}, err
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`INSERT INTO push_devices (`+pushDeviceColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		dev.ID, dev.User, dev.Label, dev.Endpoint, dev.P256DH, dev.AuthSecret, dev.DeviceSecretHash,
+		dev.ID, dev.User, dev.Label, dev.Endpoint, p256dh, authSecret, dev.DeviceSecretHash,
 		dev.Status, dev.LastError, nil, dev.LastEventID, nil, dev.LastPayloadJSON,
 		toNanos(dev.CreatedAt), toNanos(dev.UpdatedAt),
 	); err != nil {
@@ -155,7 +167,7 @@ func (s *SQLiteStore) CreatePushDevice(ctx context.Context, dev model.PushDevice
 func (s *SQLiteStore) GetPushDevice(ctx context.Context, id string) (model.PushDevice, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+pushDeviceColumns+` FROM push_devices WHERE id = ?`, id)
 	var dev model.PushDevice
-	if err := scanPushDevice(row, &dev); err != nil {
+	if err := s.scanPushDevice(row, &dev); err != nil {
 		if err == sql.ErrNoRows {
 			return model.PushDevice{}, ErrNotFound
 		}
@@ -174,7 +186,7 @@ func (s *SQLiteStore) ListPushDevicesByUser(ctx context.Context, user string) ([
 	devs := []model.PushDevice{}
 	for rows.Next() {
 		var dev model.PushDevice
-		if err := scanPushDevice(rows, &dev); err != nil {
+		if err := s.scanPushDevice(rows, &dev); err != nil {
 			return nil, err
 		}
 		devs = append(devs, dev)
@@ -194,7 +206,7 @@ func (s *SQLiteStore) ListActivePushDevices(ctx context.Context) ([]model.PushDe
 	devs := []model.PushDevice{}
 	for rows.Next() {
 		var dev model.PushDevice
-		if err := scanPushDevice(rows, &dev); err != nil {
+		if err := s.scanPushDevice(rows, &dev); err != nil {
 			return nil, err
 		}
 		devs = append(devs, dev)
@@ -204,13 +216,14 @@ func (s *SQLiteStore) ListActivePushDevices(ctx context.Context) ([]model.PushDe
 
 // EditPushDevice writes the settings of a device that edit names, as model.Store says.
 func (s *SQLiteStore) EditPushDevice(ctx context.Context, id string, edit func(current model.PushDevice) (model.PushDeviceChange, error)) (before, after model.PushDevice, err error) {
+	seal := s.sealing()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return before, after, err
 	}
 	defer tx.Rollback()
 	read := func(dev *model.PushDevice) error {
-		err := scanPushDevice(tx.QueryRowContext(ctx, `SELECT `+pushDeviceColumns+` FROM push_devices WHERE id = ?`, id), dev)
+		err := s.scanPushDevice(tx.QueryRowContext(ctx, `SELECT `+pushDeviceColumns+` FROM push_devices WHERE id = ?`, id), dev)
 		if err == sql.ErrNoRows {
 			return ErrNotFound
 		}
@@ -227,8 +240,12 @@ func (s *SQLiteStore) EditPushDevice(ctx context.Context, id string, edit func(c
 	var columns columnSet
 	setIf(&columns, "label", c.Label)
 	setIf(&columns, "endpoint", c.Endpoint)
-	setIf(&columns, "p256dh", c.P256DH)
-	setIf(&columns, "auth_secret", c.AuthSecret)
+	if err := sealIf(&columns, "p256dh", c.P256DH, seal, pushAAD("p256dh", before.User, id)); err != nil {
+		return before, after, err
+	}
+	if err := sealIf(&columns, "auth_secret", c.AuthSecret, seal, pushAAD("auth_secret", before.User, id)); err != nil {
+		return before, after, err
+	}
 	if len(columns.names) == 0 {
 		return before, before, tx.Commit()
 	}

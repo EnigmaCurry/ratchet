@@ -35,7 +35,7 @@ func newStage3SecProxyServer(t *testing.T) (*server.Server, *store.SQLiteStore, 
 	keyPath := filepath.Join(dir, "auth", "secrets.key")
 	sealer := secrets.NewFileSealer(keyPath)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
 	cfg := config.Config{
 		AuthMode:             "proxy",

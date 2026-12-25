@@ -36,8 +36,9 @@ func newStage2SecServer(t *testing.T, withActor bool) (*server.Server, *store.SQ
 	keyPath := filepath.Join(dir, "auth", "secrets.key")
 	sealer := secrets.NewFileSealer(keyPath)
 	sealer.SetHasSealedDataCheck(func() (bool, error) {
-		return st.HasSealedLLMEndpoints(context.Background())
+		return st.HasSealedSecrets(context.Background())
 	})
+	st.SetSealer(sealer)
 	cfg := config.Config{
 		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Test-User",
@@ -325,7 +326,7 @@ func TestStage2SecRegression_D3_GranteeAndCompactInfoLeaksBlocked(t *testing.T) 
 	_, _ = st.UpdateLLMEndpoint(ctx, epDis)
 	_ = os.Remove(keyPath)
 	freshSealer := secrets.NewFileSealer(keyPath)
-	freshSealer.SetHasSealedDataCheck(func() (bool, error) { return st.HasSealedLLMEndpoints(context.Background()) })
+	freshSealer.SetHasSealedDataCheck(func() (bool, error) { return st.HasSealedSecrets(context.Background()) })
 	cfg2 := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Test-User", DataDir: filepath.Dir(filepath.Dir(keyPath)), SecretsKeyFile: keyPath, DefaultContextTokens: 131072, CompactHighPct: 80, CompactLowPct: 50}
 	router2 := llm.NewRouter(st, freshSealer, cfg2)
 	defer router2.Close()

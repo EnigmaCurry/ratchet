@@ -474,6 +474,23 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   those you had approved in the old Pod. A backup that does not say its mode (a
   `.7z` you packed yourself, or one with more than 256 MiB of chats and media) and has
   such a file puts a Pod whose mode was never set in mode `all`, and says so.
+- **Upgrade notes, stored secrets**: the first start encrypts image API keys, webhook
+  secrets and the push keys of devices with `<DataDir>/auth/secrets.key`, as the keys of
+  LLM endpoints are already, and then writes the database anew, once, to remove plain
+  copies, also those of secrets that you replaced or deleted before.
+  - Ratchet cannot be reached meanwhile. With 200,000 messages of about 1 KB (a database of
+    541 MiB) the first start took 7.8 seconds, about 6 of them for this.
+  - It needs free space of up to about twice the size of `ratchet.db`, in that example
+    952 MiB (1.8 times) at the peak: 474 MiB in SQLite's folder for temporary files
+    (`SQLITE_TMPDIR`, `TMPDIR`, or else `/var/tmp`) and 478 MiB beside the database. It took
+    45 MiB of memory. Without the space the server starts all the same, with a warning in the
+    log, and the next start tries again.
+  - **Back up `auth/secrets.key` together with the database:** without it the server does not
+    start (see [Lost secrets key](#lost-secrets-key)).
+
+  Older backups still hold the
+  plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
+  them again and pair devices again.
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -801,15 +818,44 @@ Until they are deleted, the text of left-over rows is still in the database file
 messages also in its search index, and some of it can be read by whoever has the
 file:
 
-- **of a plain Pod:** everything, such as messages, system prompts, webhook secrets
-  and the environment values of its bots;
+- **of a plain Pod:** everything, such as messages, system prompts and the
+  environment values of its bots;
 - **of an encrypted Pod:** what Ratchet does not encrypt there either, such as
-  webhook secrets, webhook prompt templates and the system prompts of its bots.
+  webhook prompt templates and the system prompts of its bots.
   Messages and environment values stay encrypted.
+
+Webhook secrets are encrypted with the server's `auth/secrets.key` once a version that
+does so has started, but plain in backups from before.
 
 If doctor reports left-over rows, replace the webhook secrets that deleted Pods and
 bots shared with other services, and the keys and passwords that were in the
 environment of the bots of deleted plain Pods.
+
+## Lost secrets key
+
+Ratchet seals the API keys of LLM endpoints and of image generation, webhook secrets and
+the push keys of devices with one key file, `auth/secrets.key` in the data directory (or the
+file that `RATCHET_SECRETS_KEY_FILE` names). If there are such secrets and the file is
+missing or cannot be used, the server and `ratchet llm` stop with a message that names the
+file and what is wrong with it.
+
+- **You have a backup:** put back the file that was saved with this database, with mode
+  `0600`. Any other key file does not open the secrets.
+- **The file is gone for good:** the secrets that it sealed are lost. With the server
+  stopped, make a new file, as the user that the server runs as:
+
+  ```bash
+  (umask 077; set -C; mkdir -p <DataDir>/auth && head -c 32 /dev/urandom > <DataDir>/auth/secrets.key)
+  ```
+
+  This also makes the folder, with mode `0700`, if that is gone too, and `set -C` keeps it
+  from overwriting a file that is still there. Then start the server, enter
+  the API keys and webhook secrets again and pair push devices again. Everything else,
+  encrypted Pods too, does not depend on this file.
+
+If a sealed value in the database file itself was damaged, Ratchet can take what is left for
+the secret: the webhook then answers `401` to every delivery, without a warning in the log.
+Enter the secret again.
 
 ## Events left by a budget pause
 

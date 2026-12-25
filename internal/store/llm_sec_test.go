@@ -18,7 +18,7 @@ import (
 //     ListAccessibleLLMModels and GetAccessibleLLMModel (Granted=true), while
 //     forged grants (grantor != owner) are ignored and owner-only CRUD remains
 //     strictly isolated (ErrNotFound).
-//  2. HasSealedLLMEndpoints reflects sealed rows accurately.
+//  2. HasSealedSecrets reflects sealed rows accurately.
 //  3. CreateLLMEndpointWithLimit and CreateLLMModelWithLimit enforce caps
 //     atomically inside a transaction under concurrent callers.
 func TestSecRegression_UserLLMGrantsAndAtomicCaps(t *testing.T) {
@@ -29,9 +29,9 @@ func TestSecRegression_UserLLMGrantsAndAtomicCaps(t *testing.T) {
 	}
 	defer st.Close()
 
-	has, err := st.HasSealedLLMEndpoints(ctx)
+	has, err := st.HasSealedSecrets(ctx)
 	if err != nil || has {
-		t.Fatalf("empty DB HasSealedLLMEndpoints = %v, %v; want false, nil", has, err)
+		t.Fatalf("empty DB HasSealedSecrets = %v, %v; want false, nil", has, err)
 	}
 
 	admin, _ := st.CreateUser(ctx, model.User{ID: "admin-1", Username: "admin", Role: model.UserRoleAdmin})
@@ -48,9 +48,9 @@ func TestSecRegression_UserLLMGrantsAndAtomicCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateLLMEndpoint: %v", err)
 	}
-	has, err = st.HasSealedLLMEndpoints(ctx)
+	has, err = st.HasSealedSecrets(ctx)
 	if err != nil || !has {
-		t.Fatalf("expected HasSealedLLMEndpoints = true after creating sealed endpoint, got %v, %v", has, err)
+		t.Fatalf("expected HasSealedSecrets = true after creating sealed endpoint, got %v, %v", has, err)
 	}
 
 	m, err := st.CreateLLMModel(ctx, model.LLMModel{

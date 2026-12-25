@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Prefix tags every ciphertext produced by Sealer.Seal so callers can tell
@@ -50,9 +51,25 @@ func EndpointAAD(ownerUserID, endpointID, field string) []byte {
 	))
 }
 
-// IsSealed reports whether s carries the sealed ciphertext prefix.
+// StoreAAD is EndpointAAD for a secret in another table: column is its table and column, and
+// ids name its row and whom that belongs to.
+func StoreAAD(column string, ids ...string) []byte {
+	aad := fmt.Sprintf("store-secret-v1:%d:%s", len(column), column)
+	for _, id := range ids {
+		aad += fmt.Sprintf(":%d:%s", len(id), id)
+	}
+	return []byte(aad)
+}
+
+// sealedOverhead is the length of the nonce and the tag of AES-256-GCM.
+const sealedOverhead = 12 + 16
+
+// IsSealed reports whether s has the form of what Seal returns: the prefix, and the base64 of
+// at least a nonce and a tag. A secret that only begins with the prefix has not.
 func IsSealed(s string) bool {
-	return strings.HasPrefix(s, Prefix)
+	payload, ok := strings.CutPrefix(s, Prefix)
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	return ok && err == nil && len(raw) >= sealedOverhead && base64.StdEncoding.EncodeToString(raw) == payload
 }
 
 // ResolveKeyPath returns the effective path for the server secrets key file:
@@ -121,7 +138,7 @@ func (s *Sealer) KeyPath() string {
 }
 
 // VerifyKeyIfSealed checks on startup that, if sealed data already exists, the
-// key file is present, readable, properly permissioned, and valid.
+// key file is present, readable, properly permissioned, and valid. The error says what to do.
 func (s *Sealer) VerifyKeyIfSealed() error {
 	if s == nil {
 		return nil
@@ -139,7 +156,19 @@ func (s *Sealer) VerifyKeyIfSealed() error {
 	if !has {
 		return nil
 	}
-	_, err = s.loadExistingKey()
+	if _, err = s.loadExistingKey(); err != nil {
+		err = fmt.Errorf("%w. Secrets in the database are sealed with this file: put it back from the backup that was made with the database. If it is gone for good, those secrets are lost and must be entered again, once there is a new file: see \"Lost secrets key\" in docs/setup.md", err)
+	}
+	return err
+}
+
+// Prepare loads the key, or makes the key file as Seal does, so that a later Seal reads
+// nothing: neither the file nor, for the check before a new key, the database.
+func (s *Sealer) Prepare() error {
+	if s == nil {
+		return fmt.Errorf("%w: sealer is nil", ErrKeyUnavailable)
+	}
+	_, err := s.loadOrCreateKey()
 	return err
 }
 
@@ -329,6 +358,9 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 		if errors.Is(lerr, os.ErrExist) {
 			// Another process atomically published the complete key file first.
 			k, rerr := readKeyFile(s.path)
+			if rerr == nil {
+				rerr = syncKeyDir(dir)
+			}
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -339,9 +371,34 @@ func (s *Sealer) loadOrCreateKey() ([]byte, error) {
 	}
 	_ = os.Remove(tmpPath)
 	cleanupTmp = false
+	if serr := syncKeyDir(dir); serr != nil {
+		return nil, serr
+	}
 
 	s.key = fresh
 	return s.key, nil
+}
+
+// syncKeyDir has the disk keep the name of a new key file in dir, and that of dir, which can
+// be new too, before anything is sealed with it: a power failure must not leave sealed secrets
+// without their key.
+func syncKeyDir(dir string) error {
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		f, err := os.Open(d)
+		if errors.Is(err, os.ErrPermission) { // it need not be readable to hold the file
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: sync key directory: %v", ErrKeyUnavailable, err)
+		}
+		err = f.Sync()
+		_ = f.Close()
+		// Some file systems cannot do this for a directory.
+		if err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, errors.ErrUnsupported) {
+			return fmt.Errorf("%w: sync key directory: %v", ErrKeyUnavailable, err)
+		}
+	}
+	return nil
 }
 
 func readKeyFile(path string) ([]byte, error) {
