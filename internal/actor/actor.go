@@ -166,13 +166,14 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 				if p, perr := e.deps.Store.GetPod(ctx, b.PodID); perr == nil && p.Encrypted {
 					e.mu.Lock()
 					if e.isPodLocked(p) {
-						e.clearRunningLocked(botID)
+						seq := e.clearRunningLocked(botID)
 						e.mu.Unlock()
 						nextState := model.BotStateSleeping
-						if b.State == model.BotStateWaitingInput {
+						// Read now: locking the Pod may just have cancelled its approval.
+						if b, gerr = e.deps.Store.GetBot(ctx, botID); gerr == nil && b.State == model.BotStateWaitingInput {
 							nextState = model.BotStateWaitingInput
 						}
-						e.setState(ctx, p.ID, botID, nextState, "")
+						e.setStateAt(ctx, seq, p.ID, botID, nextState, "")
 						return
 					}
 					e.mu.Unlock()
@@ -199,13 +200,13 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 		if e.hasPendingBashApproval(ctx, botID) {
 			e.mu.Lock()
 			if e.hasPendingBashApproval(ctx, botID) {
-				e.clearRunningLocked(botID)
+				seq := e.clearRunningLocked(botID)
 				e.mu.Unlock()
 				podID := ""
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
 					podID = b.PodID
 				}
-				e.setState(ctx, podID, botID, model.BotStateWaitingInput, "Awaiting bash approval")
+				e.setStateAt(ctx, seq, podID, botID, model.BotStateWaitingInput, "Awaiting bash approval")
 				return
 			}
 			e.mu.Unlock()
@@ -239,43 +240,70 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			e.mu.Lock()
 			ev, _ = e.deps.Store.ClaimNextMailbox(ctx, botID)
 			if ev == nil {
-				e.clearRunningLocked(botID)
+				seq := e.clearRunningLocked(botID)
 				e.mu.Unlock()
-				podID := ""
-				nextState := model.BotStateSleeping
-				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
-					podID = b.PodID
-					if b.State == model.BotStateWaitingInput || e.hasPendingBashApproval(ctx, botID) {
-						// waiting_input is durable: never clobber it with sleeping.
-						nextState = model.BotStateWaitingInput
-					}
-				}
-				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
-					nextState = model.BotStatePausedHops
-				}
-				if _, bpaused := e.isBotBudgetPaused(ctx, botID); bpaused {
-					nextState = model.BotStatePausedBudget
-				}
-				e.setState(ctx, podID, botID, nextState, "")
+				e.setIdleState(ctx, seq, botID)
 				return
 			}
 			e.mu.Unlock()
 		}
 
-		e.runTurn(ctx, botID, ev)
+		if stop := e.runTurn(ctx, botID, ev); stop {
+			e.mu.Lock()
+			seq := e.clearRunningLocked(botID)
+			e.mu.Unlock()
+			e.setIdleState(ctx, seq, botID)
+			e.retryLater(botID)
+			return
+		}
 	}
 }
 
-// runTurn executes a single mailbox event as one LLM/tool turn while holding
-// the Pod VM via BeginTurn/EndTurn.
-func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) {
-	bot, err := e.deps.Store.GetBot(ctx, botID)
-	if err != nil {
-		return
+// setIdleState writes the state of a bot that has nothing to do now, for a loop that has
+// ended at seq (see clearRunningLocked).
+func (e *Engine) setIdleState(ctx context.Context, seq stateSeq, botID string) {
+	podID := ""
+	nextState := model.BotStateSleeping
+	if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+		podID = b.PodID
+		if b.State == model.BotStateWaitingInput || e.hasPendingBashApproval(ctx, botID) {
+			// waiting_input is durable: never clobber it with sleeping.
+			nextState = model.BotStateWaitingInput
+		}
 	}
-	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
+		nextState = model.BotStatePausedHops
+	}
+	if _, bpaused := e.isBotBudgetPaused(ctx, botID); bpaused {
+		nextState = model.BotStatePausedBudget
+	}
+	e.setStateAt(ctx, seq, podID, botID, nextState, "")
+}
+
+// runTurn executes a single mailbox event as one LLM/tool turn while holding
+// the Pod VM via BeginTurn/EndTurn. It returns stop if the store failed and the event is
+// queued again: the bot's loop then ends, not to repeat that without pause, and the next
+// wake or sweep (see retryLater) takes the event up.
+func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) (stop bool) {
+	var bot model.Bot
+	var pod model.Pod
+	err := retryStore(ctx, func(ctx context.Context) (err error) {
+		if bot, err = e.deps.Store.GetBot(ctx, botID); err == nil {
+			pod, err = e.deps.Store.GetPod(ctx, bot.PodID)
+		}
+		return err
+	})
 	if err != nil {
-		return
+		gone := errors.Is(err, model.ErrNotFound)
+		status := model.MailboxPending
+		if gone {
+			status = model.MailboxDone
+		} else {
+			e.recordLog("error", "actor", model.Pod{ID: ev.PodID}, model.Bot{ID: botID}, "Failed to read the bot or its Pod; its events stay queued and are tried again", err.Error())
+		}
+		// If this fails too, the next loop recovers the event.
+		_ = retryStore(ctx, func(ctx context.Context) error { return e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status) })
+		return !gone
 	}
 
 	// A task runs with its parent's live configuration overlaid onto its own
@@ -502,7 +530,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			var unavail *model.BotModelUnavailableError
 			if errors.Is(rerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
+				stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, rerr)
 				measureOnEarlyExit()
 				return
 			} else if errors.As(rerr, &unavail) {
@@ -546,7 +574,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if ok, overflowNotice, budgetErr := e.ensureFitsContextWindow(ctx, turnCtx, pod, bot, target, systemPrefix, &checkpoint, &recent, &promptRecent, &chatMsgs, &turnMedia); !ok {
 					e.clearLiveStream(pod.ID, bot.ID)
 					if budgetErr != nil {
-						e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, "chat", turnEv, budgetErr)
+						stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, "chat", turnEv, budgetErr)
 						return
 					}
 					e.recordLog("warn", "compaction", pod, bot, "Context exceeds model window", overflowNotice)
@@ -798,7 +826,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				continue
 			}
 			if errors.Is(lerr, model.ErrGrantBudgetExceeded) {
-				e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, lerr)
+				stop = e.pauseBotForBudget(ctx, pod, bot, ev, preDrained, iter > 0 || ranApproved, purpose, turnEv, lerr)
 				measureOnEarlyExit()
 				return
 			}
@@ -1251,6 +1279,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		return
 	}
 	e.maybeCompact(compactCtx, pod, bot, systemPrefix, checkpoint)
+	return false
 }
 
 // relocateTurnEventsToTail handles inbound AlreadyAppended events (such as a

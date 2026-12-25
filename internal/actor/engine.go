@@ -8,6 +8,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
@@ -109,7 +110,7 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	executing map[string]bool               // approval ID -> this process runs its command now
+	executing map[string]bool               // approval ID -> this process runs its command, or ran it and has not marked it
 	// holds counts the EndBot (or task close) calls under way per bot; see holdBot.
 	holds map[string]int
 	// ending has the bots among them that EndBot holds.
@@ -144,6 +145,9 @@ type Engine struct {
 	// process handed out and below every seq this one will. See BootSeq.
 	bootSeq uint64
 
+	stateSeqs   atomic.Uint64
+	stateOrders sync.Map // bot ID -> *stateOrder
+
 	// reqMu serializes concurrent deliver() admissions for the same
 	// (botID, requestID) pair so duplicate retries never race AppendMessage.
 	// promotableAdmitting tracks mailbox event IDs whose timeline Message has
@@ -174,6 +178,7 @@ type Engine struct {
 	budgetPauseNoticed    map[string]budgetPauseNoticeKey // botID -> noticed pause episode key
 	budgetReleasePending  map[budgetReleaseKey]struct{}
 	budgetReleaseAll      bool
+	retryBots             map[string]bool // see retryLater
 	// budgetReleaseCh wakes budgetPauseSweepLoop immediately when an in-flight
 	// grant budget reservation settles or cancels (buffered 1, non-blocking).
 	budgetReleaseCh chan struct{}
@@ -274,6 +279,20 @@ func (e *Engine) isAdmittingPromotable(mbID string) bool {
 	ok := e.promotableAdmitting[mbID]
 	e.reqMu.Unlock()
 	return ok
+}
+
+// retryStore calls fn, a store access, up to three times while it fails, each with its own
+// time limit. It does not repeat it for something that is gone or once ctx has ended.
+func retryStore(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 1; ; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, model.StoreWriteTimeout)
+		err := fn(callCtx)
+		cancel()
+		if err == nil || attempt == 3 || ctx.Err() != nil || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrBotArchived) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+	}
 }
 
 // promoteAdmittingToPending transitions an already-materialized MailboxAdmitting
@@ -743,6 +762,9 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 					}
 					e.clearAdmittingPromotable(enqueued.ID)
 					enqueued.Status = model.MailboxPausedBudget
+					if e.resumeIfNotPaused(ctx, bot.ID) {
+						enqueued.Status = model.MailboxPending
+					}
 					enqueued.Deduplicated = false
 					return model.Message{}, enqueued, nil
 				}
@@ -788,6 +810,9 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 			}
 			e.clearAdmittingPromotable(enqueued.ID)
 			enqueued.Status = model.MailboxPausedBudget
+			if e.resumeIfNotPaused(ctx, bot.ID) {
+				enqueued.Status = model.MailboxPending
+			}
 			return saved, enqueued, nil
 		}
 		if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
@@ -837,6 +862,8 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	}
 	if targetStatus != model.MailboxPausedBudget {
 		e.wake(bot.ID)
+	} else if e.resumeIfNotPaused(ctx, bot.ID) {
+		enqueued.Status = model.MailboxPending
 	}
 	return saved, enqueued, nil
 }
@@ -1337,7 +1364,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		bg := context.Background()
 		e.mu.Lock()
 		delete(e.cancels, botID)
-		e.clearRunningLocked(botID)
+		seq := e.clearRunningLocked(botID)
 		e.mu.Unlock()
 
 		// If mailbox work arrived while compacting, wake the actor loop;
@@ -1357,7 +1384,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 			nextState = model.BotStateWaitingInput
 			activity = "Awaiting user answer"
 		}
-		e.setState(bg, pod.ID, botID, nextState, activity)
+		e.setStateAt(bg, seq, pod.ID, botID, nextState, activity)
 	}()
 
 	prefix, err := e.buildSystemPrefix(compactCtx, pod, bot)
@@ -1494,7 +1521,35 @@ func (e *Engine) clearLiveStream(podID, botID string) uint64 {
 	return seq
 }
 
+// stateSeq is a place in the order in which states of bots replace each other.
+type stateSeq uint64
+
+// stateOrder makes the writes of one bot's state wait for each other.
+type stateOrder struct {
+	mu   sync.Mutex
+	last stateSeq // of the state written last
+}
+
+func (e *Engine) nextStateSeq() stateSeq {
+	return stateSeq(e.stateSeqs.Add(1))
+}
+
 func (e *Engine) setState(ctx context.Context, podID, botID, state, activity string) {
+	e.setStateAt(ctx, e.nextStateSeq(), podID, botID, state, activity)
+}
+
+// setStateAt writes a bot's state, unless one of a later place has been written. The writes
+// for one bot wait for each other, so that the latest is also the last in the store. Do not
+// hold e.mu: a write can wait for another process.
+func (e *Engine) setStateAt(ctx context.Context, at stateSeq, podID, botID, state, activity string) {
+	v, _ := e.stateOrders.LoadOrStore(botID, &stateOrder{})
+	order := v.(*stateOrder)
+	order.mu.Lock()
+	if at < order.last {
+		order.mu.Unlock()
+		return
+	}
+	order.last = at
 	_ = e.deps.Store.UpdateBotState(ctx, botID, state)
 
 	e.liveMu.Lock()
@@ -1515,6 +1570,7 @@ func (e *Engine) setState(ctx context.Context, podID, botID, state, activity str
 	entry.content.Reset()
 	entry.reasoning.Reset()
 	e.liveMu.Unlock()
+	order.mu.Unlock()
 
 	e.publish(model.SSEEvent{
 		Type:    "bot_state",
