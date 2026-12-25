@@ -142,3 +142,43 @@ func TestImagesWithSealedKey(t *testing.T) {
 	}
 	images(stubs.key("new", stubs.home))
 }
+
+// TestSavingSecretsWithoutTheKey: a secret that cannot be sealed is refused as the server's
+// fault and not saved. What does not need the key is still saved.
+func TestSavingSecretsWithoutTheKey(t *testing.T) {
+	env := newStaleEnv(t)
+	pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := env.st.CreateBot(t.Context(), model.Bot{PodID: pod.ID, Name: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "one", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.st.SetSealer(nil)
+	hooks := "/api/pods/" + pod.ID + "/webhooks"
+	for _, c := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{http.MethodPost, hooks, `{"slug":"two","target_bot_id":"` + bot.ID + `","secret_value":"secret-new"}`, http.StatusInternalServerError},
+		{http.MethodPut, "/api/webhooks/" + wh.ID, `{"secret_value":"secret-new"}`, http.StatusInternalServerError},
+		{http.MethodPut, imageSettingsPath, `{"image_model":"m","image_api_key":"secret-new"}`, http.StatusInternalServerError},
+		{http.MethodPut, "/api/webhooks/" + wh.ID, `{"enabled":true}`, http.StatusOK},
+		{http.MethodPut, imageSettingsPath, `{"image_model":"m"}`, http.StatusOK},
+		{http.MethodPost, hooks, `{"slug":"one","target_bot_id":"` + bot.ID + `"}`, http.StatusBadRequest},
+	} {
+		rec := env.do(t, c.method, c.path, c.body)
+		if rec.Code != c.want || strings.Contains(rec.Body.String(), "secret-") || c.want == http.StatusInternalServerError && !strings.Contains(rec.Body.String(), "contact administrator") {
+			t.Errorf("%s %s %s: %d %s, want %d", c.method, c.path, c.body, rec.Code, rec.Body, c.want)
+		}
+	}
+	env.st.SetSealer(env.sealer)
+	if hooks, err := env.st.ListWebhooksByPod(t.Context(), pod.ID); err != nil || len(hooks) != 1 || hooks[0].SecretValue != "secret-old" || !hooks[0].Enabled {
+		t.Errorf("%+v, %v", hooks, err)
+	}
+}

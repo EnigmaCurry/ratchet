@@ -5245,6 +5245,10 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		req.SecretMode = "bearer"
 	}
 	created, err := s.deps.Store.CreateWebhook(r.Context(), req)
+	if errors.Is(err, secrets.ErrKeyUnavailable) {
+		s.writeStoreError(w, err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -5323,7 +5327,7 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errChangedMeanwhile):
 		writeError(w, http.StatusConflict, err.Error())
 		return
-	case errors.Is(err, model.ErrNotFound):
+	case errors.Is(err, model.ErrNotFound), errors.Is(err, secrets.ErrKeyUnavailable):
 		s.writeStoreError(w, err)
 		return
 	case err != nil:
