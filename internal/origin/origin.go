@@ -84,10 +84,11 @@ var harmless = map[string]bool{
 // without its secrets, also if it is sent back later: without headers such as Authorization,
 // Cookie, a key by any other name, and Referer, which has the first URL and its query. net/http
 // itself drops only some of them, and not for another port or scheme of the same host.
-func KeepSecrets(httpc *http.Client) *http.Client {
+// Headers named in secret are dropped even if others by that name are harmless.
+func KeepSecrets(httpc *http.Client, secret ...string) *http.Client {
 	return redirects(httpc, func(req *http.Request, _ *url.URL) error {
 		for name := range req.Header {
-			if !harmless[name] {
+			if !harmless[name] || slices.ContainsFunc(secret, func(s string) bool { return strings.EqualFold(s, name) }) {
 				delete(req.Header, name)
 			}
 		}

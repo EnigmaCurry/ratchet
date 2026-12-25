@@ -42,6 +42,18 @@ var clients = []struct {
 		_, err := web.NewSearcher(base, "Cookie: session="+secret, nil).Search(t.Context(), "q", "", "", 1)
 		return err
 	}},
+	{"web_search, Accept", false, func(t *testing.T, base string) error {
+		_, err := web.NewSearcher(base, "accept: "+secret, nil).Search(t.Context(), "q", "", "", 1)
+		return err
+	}},
+	{"web_search, User-Agent", false, func(t *testing.T, base string) error {
+		_, err := web.NewSearcher(base, "USER-AGENT: "+secret, nil).Search(t.Context(), "q", "", "", 1)
+		return err
+	}},
+	{"web_search, Accept-Language", false, func(t *testing.T, base string) error {
+		_, err := web.NewSearcher(base, "Accept-Language: "+secret, nil).Search(t.Context(), "q", "", "", 1)
+		return err
+	}},
 	{"transcribe", false, func(t *testing.T, base string) error {
 		_, err := transcribe.NewClient(base, secret, "", "", "", nil).Transcribe(t.Context(), model.TranscribeRequest{Audio: []byte("x")})
 		return err
@@ -177,11 +189,12 @@ func TestKeepSecretsBySchemeAlone(t *testing.T) {
 	first, _ := http.NewRequest(http.MethodGet, "http://a.example:1/x", nil)
 	for target, kept := range map[string]bool{"http://a.example:1/y": true, "http://A.example:1/y": true, "https://a.example:1/y": false, "http://a.example/y": false} {
 		calls := 0
-		c := origin.KeepSecrets(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { calls++; return http.ErrUseLastResponse }})
+		c := origin.KeepSecrets(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { calls++; return http.ErrUseLastResponse }}, "content-type")
 		req, _ := http.NewRequest(http.MethodGet, target, nil)
 		req.Header.Set("Authorization", secret)
 		req.Header["x-odd"] = []string{secret}
 		req.Header.Set("Accept", "a/b")
+		req.Header.Set("Content-Type", secret)
 		if err := c.CheckRedirect(req, []*http.Request{first}); err != http.ErrUseLastResponse || calls != 1 {
 			t.Errorf("%s: %v, %d calls", target, err, calls)
 		}

@@ -33,7 +33,8 @@ const (
 // Searcher queries a self-hosted SearXNG instance.
 type Searcher struct {
 	searxngURL string
-	authHeader string
+	authName   string // the header that has the key, "" without one
+	authValue  string
 	client     *http.Client
 }
 
@@ -43,10 +44,12 @@ func NewSearcher(searxngURL, authHeader string, httpClient *http.Client) *Search
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	name, value := parseAuthHeader(authHeader)
 	return &Searcher{
 		searxngURL: strings.TrimSpace(searxngURL),
-		authHeader: authHeader,
-		client:     origin.KeepSecrets(httpClient),
+		authName:   name,
+		authValue:  value,
+		client:     origin.KeepSecrets(httpClient, name),
 	}
 }
 
@@ -92,7 +95,9 @@ func (s *Searcher) Search(ctx context.Context, query, categories, timeRange stri
 		return nil, fmt.Errorf("web_search: build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	applyAuthHeader(req, s.authHeader)
+	if s.authName != "" {
+		req.Header.Set(s.authName, s.authValue)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -133,23 +138,22 @@ func (s *Searcher) Search(ctx context.Context, query, categories, timeRange stri
 	return results, nil
 }
 
-// applyAuthHeader interprets an optional auth header string. When it is
-// formatted "Header-Name: value", that exact header is set; otherwise the whole
-// value is sent as a bearer-style Authorization header.
-func applyAuthHeader(req *http.Request, authHeader string) {
+// parseAuthHeader interprets an optional auth header string. When it is
+// formatted "Header-Name: value", it returns that header; otherwise the whole
+// value is that of a bearer-style Authorization header.
+func parseAuthHeader(authHeader string) (name, value string) {
 	authHeader = strings.TrimSpace(authHeader)
 	if authHeader == "" {
-		return
+		return "", ""
 	}
 	if idx := strings.Index(authHeader, ": "); idx > 0 {
 		name := strings.TrimSpace(authHeader[:idx])
 		value := strings.TrimSpace(authHeader[idx+2:])
 		if name != "" {
-			req.Header.Set(name, value)
-			return
+			return name, value
 		}
 	}
-	req.Header.Set("Authorization", authHeader)
+	return "Authorization", authHeader
 }
 
 // Fetcher reads HTTP(S) URLs and extracts clean Markdown/text/raw content,
@@ -165,7 +169,7 @@ type Fetcher struct {
 func NewFetcher(allowPrivate bool) *Fetcher {
 	return &Fetcher{
 		allowPrivate: allowPrivate,
-		client:       newHTTPClient(allowPrivate),
+		client:       origin.KeepSecrets(newHTTPClient(allowPrivate)), // from Referer, a URL can have one
 	}
 }
 
