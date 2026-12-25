@@ -49,7 +49,7 @@ func TestHungSandboxDoesNotPileUp(t *testing.T) {
 			}
 		}
 		for _, p := range []string{"/api/pods", path} {
-			if body := get(p); !strings.Contains(body, pod.ID) {
+			if body := get(p); !strings.Contains(body, pod.ID) || !strings.Contains(body, `"state":"unknown"`) || strings.Contains(body, `"state":"reaped"`) {
 				t.Fatalf("%s: %s", p, body)
 			}
 		}
@@ -79,5 +79,51 @@ func TestHungSandboxDoesNotPileUp(t *testing.T) {
 	defer mu.Unlock()
 	if most != 1 || list[0].QuotaCPUCap != 1.5 {
 		t.Errorf("%d questions at a time, then %v CPUs", most, list[0].QuotaCPUCap)
+	}
+}
+
+// TestStatusWithoutAnswerIsUnknown: a sandbox that gives up when its time is over tells as
+// little as one that hangs. The lock, which the server knows, is told all the same.
+func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
+	defer func(d time.Duration) { actor.PodStatusTimeout = d }(actor.PodStatusTimeout)
+	actor.PodStatusTimeout = 20 * time.Millisecond
+	env := newStaleEnv(t)
+	for _, pod := range []model.Pod{{ID: "plain", Slug: "plain", CreatedBy: "ryan"}, {ID: "enc", Slug: "enc", CreatedBy: "ryan", Encrypted: true}} {
+		if _, err := env.st.CreatePod(t.Context(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when, plain, message string) {
+		t.Helper()
+		var list []model.PodWithDetails
+		if err := json.Unmarshal(env.do(t, http.MethodGet, "/api/pods", "").Body.Bytes(), &list); err != nil || len(list) != 2 {
+			t.Fatal(list, err)
+		}
+		for _, id := range []string{"plain", "enc"} {
+			var one model.PodWithDetails
+			if err := json.Unmarshal(env.do(t, http.MethodGet, "/api/pods/"+id, "").Body.Bytes(), &one); err != nil {
+				t.Fatal(err)
+			}
+			list = append(list, one)
+		}
+		for _, p := range list {
+			want, says, locked := plain, message, false
+			if p.ID == "enc" {
+				want, says, locked = "locked", "", true
+			}
+			if st := p.VMStatus; st.State != want || st.Error != says || st.Locked != locked || st.PodID != p.ID {
+				t.Errorf("%s, %s: %+v, want %s %q", when, p.ID, st, want, says)
+			}
+		}
+	}
+	check("it answers", "reaped", "")
+	env.sb.onStatus = func() { time.Sleep(25 * time.Millisecond) } // then its ctx is over
+	check("it gives up", "unknown", "the sandbox did not answer in time")
+	events := len(env.hub.events())
+	env.put("/api/pods/plain", `{"display_name":"x"}`)
+	for _, ev := range env.hub.events()[events:] {
+		if ev.Type == "pod_vm_status" {
+			t.Errorf("the save tells %+v", ev.Payload)
+		}
 	}
 }

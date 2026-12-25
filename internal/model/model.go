@@ -1104,10 +1104,14 @@ type SkillMeta struct {
 }
 
 // PodVMStatus describes the live container state of a Pod's stateless sandbox.
+// PodStateUnknown is the state of a Pod whose sandbox did not answer in time. Only what the
+// server knows by itself, such as the lock, is in that status; the page keeps the rest that it has.
+const PodStateUnknown = "unknown"
+
 type PodVMStatus struct {
 	PodID            string  `json:"pod_id"`
 	PodSlug          string  `json:"pod_slug"`
-	State            string  `json:"state"` // reaped | booting | active | idle_grace
+	State            string  `json:"state"` // reaped | booting | active | idle_grace | locked | unknown
 	ContainerName    string  `json:"container_name"`
 	ContainerID      string  `json:"container_id,omitempty"`
 	Image            string  `json:"image"`

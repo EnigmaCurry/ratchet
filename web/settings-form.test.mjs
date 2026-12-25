@@ -477,7 +477,7 @@ test("a dialog and the list of Pods do not take an answer that is older than an 
 
   let shown;
   const page = {
-    withEvents, takeRecord, BOT_FIELDS, POD_FIELDS, state: {}, isPodLocked: (x) => Boolean(x.locked), nestedTasks: () => [], fetchMissingPodServices() { shown = structuredClone(page.state.pods); throw new Error("enough"); },
+    withEvents, takeRecord, BOT_FIELDS, POD_FIELDS, state: { pods: [] }, isPodLocked: (x) => Boolean(x.locked), nestedTasks: () => [], fetchMissingPodServices() { shown = structuredClone(page.state.pods); throw new Error("enough"); },
     api: async () => {
       noteEvent(newer);
       for (const id of ["p1", "p2"]) noteEvent({ id, created_at: "x", env: { NEW: "1" } });
@@ -485,7 +485,7 @@ test("a dialog and the list of Pods do not take an answer that is older than an 
     },
   };
   for (const name of ["forgetFilesOfGonePods", "forgetPreviewOfGonePods", "syncPodSettingsHints", "applyBotState", "purgeLockedPodClientState", "rearmParkedFilesTilePreviews", "toast"]) page[name] = () => {};
-  vm.runInNewContext(`${fn("takeListedBots")}\n${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
+  vm.runInNewContext(`${fn("takeVMStatus")}\n${fn("takeListedBots")}\n${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
   await page.refresh();
   assert.deepEqual(shown.map((x) => x.env), [{ NEW: "1" }, {}], "a locked Pod shows nothing");
   assert.deepEqual(shown[0].bots, [{ ...newer, state: "thinking" }]);

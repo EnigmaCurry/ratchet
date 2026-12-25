@@ -1116,8 +1116,8 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 }
 
 // podVMStatusSoon is podVMStatus for a request that has more to do: it does not wait long
-// for a sandbox that hangs, or for a Pod that starts. Without an answer in time the status
-// is that of a sandbox that failed.
+// for a sandbox that hangs, or for a Pod that starts. Without an answer in time the state is
+// PodStateUnknown.
 func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool) {
 	if s.deps.Sandbox == nil {
 		return s.podVMStatusFrom(pod, st, errors.ErrUnsupported), true
@@ -1126,7 +1126,8 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 	if !answered {
 		err = context.DeadlineExceeded
 	}
-	return s.podVMStatusFrom(pod, st, err), answered
+	st = s.podVMStatusFrom(pod, st, err)
+	return st, st.State != model.PodStateUnknown
 }
 
 // podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
@@ -1159,8 +1160,14 @@ func (s *Server) podVMStatusFrom(pod model.Pod, st model.PodVMStatus, err error)
 	if errors.Is(err, sandbox.ErrForeignInstance) {
 		st.Error = err.Error()
 	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		st.State, st.Error = model.PodStateUnknown, "the sandbox did not answer in time"
+	}
 	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined
 	s.overlayVaultLockState(pod, &st)
+	if st.Locked && st.State == model.PodStateUnknown { // nothing runs in it
+		st.State, st.Error = "locked", ""
+	}
 	return st
 }
 

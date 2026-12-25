@@ -3569,7 +3569,7 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 	ttsPronJS := sliceSection("const DEFAULT_TTS_PRONUNCIATIONS =", "async function handleFormSubmit(form)")
 	logsModalJS := sliceSection("async function openLogsModal()", "async function clearLogs()")
 	destroyTmuxJS := sliceSection("function openDestroyPodTerminalModal(pod)", "async function stopPodTerminal(pod)")
-	recreateWorkspaceJS := sliceSection("async function recreatePodWorkspace(id)", "async function setBotArchived(botId, archived, opts = {})")
+	recreateWorkspaceJS := sliceSection("// takeVMStatus makes", "function handleCheckpointCreated(ev)") + sliceSection("async function recreatePodWorkspace(id)", "async function setBotArchived(botId, archived, opts = {})")
 
 	script := `
 const assert = require("node:assert/strict");

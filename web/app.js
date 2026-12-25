@@ -3950,7 +3950,7 @@ function isPodLocked(pod) {
   if (!pod || !pod.encrypted) return false;
   const vm = pod.vm_status || {};
   if (vm.state === "locked" || vm.locked === true) return true;
-  if (vm.locked === false && (vm.state === "reaped" || vm.state === "active" || vm.state === "idle_grace" || vm.state === "booting")) {
+  if (vm.locked === false && (vm.state === "reaped" || vm.state === "active" || vm.state === "idle_grace" || vm.state === "booting" || vm.state === "unknown")) {
     return false;
   }
   return Boolean(pod.locked);
@@ -4275,6 +4275,9 @@ function vmPill(vm, pod) {
     return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
   }
   if (s === "reaped") return "";
+  if (s === "unknown") {
+    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="Not known whether this Pod runs: the sandbox does not answer" aria-label="Pod state unknown — open live top">\u2753</button></span>`;
+  }
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
   const cname = (vm && vm.container_name) || "—";
@@ -4282,7 +4285,7 @@ function vmPill(vm, pod) {
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
-  const tip = `Container: ${cname}\nState: ${s}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const tip = `Container: ${cname}\nState: ${s}${vm.stale ? " (last known: the sandbox does not answer)" : ""}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
   return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button></span>`;
 }
@@ -4296,10 +4299,13 @@ function podTerminalButton(pod) {
   const vm = pod.vm_status || null;
   if (isPodLocked(pod) || (vm && vm.state === "locked")) return "";
   const running = Boolean(vm && vm.tmux_active);
+  const unknown = !running && Boolean(vm && vm.state === "unknown");
   const tip = running
     ? "Pod terminal: running (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one"
+    : unknown
+    ? "Pod terminal: not known whether it runs — click to open a terminal tile, Shift+click for a new one"
     : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
-  const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
+  const label = running ? "Open Pod terminal (running)" : unknown ? "Open Pod terminal (state unknown)" : "Open Pod terminal (not running)";
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
 }
 
@@ -24829,7 +24835,7 @@ function applyUnlockedPodState(podId, res) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) {
     pod.locked = false;
-    if (res && res.vm_status) pod.vm_status = res.vm_status;
+    if (res && res.vm_status) takeVMStatus(pod, res.vm_status);
     else if (pod.vm_status) {
       pod.vm_status.locked = false;
       if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
@@ -24959,7 +24965,7 @@ async function lockPod(podId) {
   try {
     const st = await api(`/api/pods/${encodeURIComponent(podId)}/lock`, { method: "POST" });
     pod.locked = true;
-    if (st) pod.vm_status = st;
+    if (st) takeVMStatus(pod, st);
     purgeLockedPodClientState(podId);
     const ws = state.workspaceByPod.get(podId);
     if (ws) {
@@ -26216,8 +26222,14 @@ async function refreshPods() {
     const { answer: data, events } = await withEvents(() => api("/api/pods"));
     if (nth < state.podListShown) return; // an older list, with Pods that are gone
     state.podListShown = nth;
+    const had = new Map(state.pods.map((p) => [p.id, p]));
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     for (const p of state.pods) {
+      const old = had.get(p.id);
+      if (old && p.vm_status && p.vm_status.state === "unknown") {
+        for (const name of ["quota_cpu_cap", "quota_memory_cap_mb"]) p[name] = old[name];
+      }
+      takeVMStatus(p, p.vm_status, old && old.vm_status);
       if (isPodLocked(p)) continue;
       if (events.has(p.id)) takeRecord(p, events.get(p.id), POD_FIELDS);
       takeListedBots(p, events);
@@ -27070,7 +27082,7 @@ async function resetVM(podId) {
     const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
     const pod = state.pods.find((x) => x.id === podId);
     if (pod && st) {
-      pod.vm_status = st;
+      takeVMStatus(pod, st);
       renderSidebar();
     }
     if (podTop.podId === podId && st) {
@@ -27299,7 +27311,7 @@ async function purgePodHistoryClientState(id, opts = {}) {
 
   // Pod-level server-truth: fresh vm_status, and each parent bot starts over
   // with zero child tasks and a clean checkpoint/sequence.
-  if (vmStatus) pod.vm_status = vmStatus;
+  if (vmStatus) takeVMStatus(pod, vmStatus);
   for (const b of pod.bots || []) {
     b.tasks = [];
     b.state = "sleeping";
@@ -38659,6 +38671,7 @@ function isPodPreviewMobileDevice(preset) {
 }
 
 function isPodPreviewPodSleeping(pod) {
+  if (pod && pod.vm_status && pod.vm_status.stale) return false; // it was, and nobody knows now
   const st =
     pod && pod.vm_status && typeof pod.vm_status.state === "string"
       ? pod.vm_status.state.trim().toLowerCase()
@@ -42422,7 +42435,7 @@ function handlePodVMStatus(ev) {
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
-    pod.vm_status = p;
+    takeVMStatus(pod, p);
     syncPodSettingsHints();
     // The Pod's image went from awaiting approval to approved (or reset): a
     // reopen parked on it retries. Only on that transition, never on any
@@ -42486,6 +42499,34 @@ function handlePodVMStatus(ev) {
     const nowTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux);
   }
+}
+
+// takeVMStatus makes vm the status of pod. If the sandbox did not answer the server, the page
+// keeps the last known one (was), but for what the server knows by itself, and asks again.
+function takeVMStatus(pod, vm, was = pod.vm_status) {
+  pod.vm_status = vm;
+  if (!vm || vm.state !== "unknown") return;
+  if (was && was.state !== "unknown" && was.state !== "locked") {
+    const { encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined } = vm;
+    pod.vm_status = { ...was, encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined, stale: true };
+  }
+  askForVMStatusLater();
+}
+
+const vmStatusUnknown = (pod) => Boolean(pod && pod.vm_status && (pod.vm_status.stale || pod.vm_status.state === "unknown"));
+
+let vmStatusTimer = 0;
+function askForVMStatusLater() {
+  if (vmStatusTimer) return;
+  vmStatusTimer = setTimeout(async () => {
+    const list = state.pods.some(vmStatusUnknown) ? await api("/api/pods").catch(() => []) : [];
+    vmStatusTimer = 0;
+    for (const { id, vm_status: vm } of Array.isArray(list) ? list : []) {
+      // An event can have told it meanwhile.
+      if (vm && vm.state !== "unknown" && vmStatusUnknown(state.pods.find((p) => p.id === id))) handlePodVMStatus({ pod_id: id, payload: vm });
+    }
+    if (state.pods.some(vmStatusUnknown)) askForVMStatusLater();
+  }, 10000);
 }
 
 function handleCheckpointCreated(ev) {
