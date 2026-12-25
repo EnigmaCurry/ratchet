@@ -361,6 +361,13 @@ test("tabs reach over exactly the sides of a dialog, also on a narrow screen", (
   assert.match(css, /^\.tabs \{[^}]*margin: 0 calc\(-1 \* var\(--modal-pad, 18px\)\) 16px;/m);
 });
 
+test("a long error without a space breaks inside a dialog, and widens no column of it", () => {
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(css, /^\.modal-body \{[^}]*overflow-wrap: break-word;/m);
+  // break-word leaves the least width of a grid column or a flex item as wide as the text.
+  assert.match(css, /^\.field \.hint, #llm-draft-test-status, \.ws-error \{ min-width: 0; overflow-wrap: anywhere; \}/m);
+});
+
 test("the pronunciation guide has no fixed columns wider than a narrow dialog", () => {
   const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   const narrow = /@media \(max-width: ?480px\) \{\s*\.tts-pron[\s\S]*?\n\}/.exec(css);
