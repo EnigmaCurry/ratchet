@@ -869,6 +869,7 @@ test("the card of a file write shows the file and the change, and says what it l
   assert.match(cut, /The new content is longer than this box: 1 line, 9000 characters\. The last 1000 characters are NOT shown/);
   assert.match(card({ file_texts: [{ kind: "content", text: "a\u202eb", chars: 3, lines: 1 }] }), /Contains hidden characters.*\\u202E/s);
   assert.match(card({ opaque: true, can_always_allow: false, file_texts: [] }), /no rule can allow this write/);
+  assert.match(card({ mode: "all", can_always_allow: false, file_texts: [] }), /rules do not count then\. Approve writes it once/);
 });
 
 test("a rule for a file tool says whether it counts", () => {

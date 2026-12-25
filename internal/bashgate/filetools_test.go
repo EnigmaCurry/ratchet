@@ -58,8 +58,13 @@ func TestFileToolsAskForControlFiles(t *testing.T) {
 			for _, mode := range []string{"off", "all", "rules"} {
 				for _, p := range protectedFiles {
 					d := judgeFile(t, fileWrite{tool: tool, path: p, human: human, mode: mode})
-					if want := mode == "rules"; (d.Action == ActionAsk) != want {
+					if want := mode != "off"; (d.Action == ActionAsk) != want {
 						t.Errorf("%s %s in mode %s: %s", tool, p, mode, d.Action)
+					} else if mode == "all" {
+						ruled := judgeFile(t, fileWrite{tool: tool, path: p, human: human, mode: mode, rules: allowEach("*", FileWriteCommand(tool, p))})
+						if d.Opaque || d.CanAlwaysAllow || d.SuggestedAllowPattern != "" || d.Reason == "" || ruled.Action != ActionAsk {
+							t.Errorf("%s %s in mode all: %+v, with a rule %s", tool, p, d, ruled.Action)
+						}
 					} else if want && (d.Opaque || !d.CanAlwaysAllow || !d.AllowPatternExactOnly || d.Reason == "" || strings.Contains(d.Reason, "No rule")) {
 						t.Errorf("%s %s: %+v", tool, p, d)
 					}
@@ -147,8 +152,10 @@ func sameAsRedirection(t *testing.T, p, cwd string, pod, bot map[string]string) 
 	}
 	for _, tool := range fileTools {
 		for _, human := range []bool{true, false} {
-			if d := judgeFile(t, fileWrite{tool: tool, path: p, cwd: cwd, pod: pod, bot: bot, human: human}); d.Action != shell.Action {
-				t.Errorf("%s %q in %q: %s, but a redirection: %s (%s)", tool, p, cwd, d.Action, shell.Action, shell.Reason)
+			for _, mode := range []string{"rules", "all"} {
+				if d := judgeFile(t, fileWrite{tool: tool, path: p, cwd: cwd, pod: pod, bot: bot, human: human, mode: mode}); d.Action != shell.Action {
+					t.Errorf("%s %q in %q in mode %s: %s, but a redirection: %s (%s)", tool, p, cwd, mode, d.Action, shell.Action, shell.Reason)
+				}
 			}
 		}
 	}
@@ -234,6 +241,10 @@ func TestFileToolsAskWithAFlaggedValue(t *testing.T) {
 				if d := judgeFile(t, w); d.Action != ActionAsk || !d.Opaque || d.CanAlwaysAllow || d.SuggestedAllowPattern != "" {
 					t.Errorf("%s %s with %q: %+v", tool, p, v, d)
 				}
+				w.mode = "all"
+				if d := judgeFile(t, w); d.Action != ActionAsk || !d.Opaque || d.CanAlwaysAllow {
+					t.Errorf("%s %s in mode all with %q: %+v", tool, p, v, d)
+				}
 			}
 		}
 		shell := judgeAllowed(t, "echo x > /workspace/main.go", env, nil).Reason
@@ -293,5 +304,14 @@ func TestFileRuleNotes(t *testing.T) {
 	t.Logf("%d of %d rules count", counts, len(patterns))
 	if counts < 500 {
 		t.Error("too few rules count")
+	}
+}
+
+// TestLinksCanBeMade holds what design.md says of links: ln asks, a checkout does not.
+func TestLinksCanBeMade(t *testing.T) {
+	for cmd, want := range map[string]Action{"ln -s /workspace/home/.ssh/config notes.txt": ActionAsk, "git checkout topic": ActionAllow, "git pull": ActionAllow, "python3 f.py": ActionAllow, "make": ActionAllow} {
+		if d := presetAction(cmd, ""); d.Action != want {
+			t.Errorf("%s: %s %s", cmd, d.Action, d.Reason)
+		}
 	}
 }

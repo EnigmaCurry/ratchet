@@ -253,14 +253,30 @@ func TestFileApprovalAlwaysAllow(t *testing.T) {
 	g.resolve(t, model.BashApprovalActionRequest{Decision: "deny"})
 }
 
-// TestFileApprovalModes: off and all do not ask for a file tool, as before.
+// TestFileApprovalModes: off asks for nothing, and all for control files whatever the rules are.
 func TestFileApprovalModes(t *testing.T) {
-	for _, mode := range []string{model.BashApprovalModeOff, model.BashApprovalModeAll} {
-		g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: mode}}, nil)
-		g.say(t, model.BotStateSleeping, writeCall(sshConfig, "Host a\n", false), editCall(sshConfig, "a", "b"))
-		if s, _ := g.file(sshConfig); s != "Host b\n" {
-			t.Errorf("mode %s: %q", mode, s)
-		}
+	g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff}}, map[string]string{"GIT_SSH_COMMAND": "ssh -F $X"})
+	g.say(t, model.BotStateSleeping, writeCall(sshConfig, "Host a\n", false), editCall(sshConfig, "a", "b"))
+	if s, _ := g.file(sshConfig); s != "Host b\n" {
+		t.Errorf("mode off: %q", s)
+	}
+
+	g = newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeAll, Rules: []model.BashApprovalRule{{Action: "allow", Pattern: "write_file " + sshConfig}}}}, nil)
+	g.say(t, model.BotStateSleeping, writeCall("/workspace/main.go", "a", false), editCall("/workspace/main.go", "a", "b"))
+	if s, _ := g.file("/workspace/main.go"); s != "b" {
+		t.Errorf("an ordinary file in mode all: %q", s)
+	}
+	g.say(t, model.BotStateWaitingInput, writeCall(sshConfig, "Host a\n", false))
+	apr := g.one(t)
+	if apr.Payload.Mode != "all" || apr.Payload.CanAlwaysAllow {
+		t.Errorf("the card: %+v", apr.Payload)
+	}
+	if _, err := g.engine.ResolveBashApproval(context.Background(), g.bot.ID, apr.ID, "alice", model.BashApprovalActionRequest{Decision: "approve", AlwaysAllow: true, AlwaysAllowPattern: "write_file " + sshConfig}, true); !errors.Is(err, ErrBashApprovalPolicyInvalid) {
+		t.Errorf("always allow: %v", err)
+	}
+	g.resolve(t, model.BashApprovalActionRequest{Decision: "approve"})
+	if s, _ := g.file(sshConfig); s != "Host a\n" {
+		t.Errorf("approved in mode all: %q", s)
 	}
 }
 

@@ -9,9 +9,10 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// evaluateFileWrite judges a write of write_file or edit_file. In rules mode it asks for
-// the files for which `echo x > PATH` asks, by the same code (checkWritten), and for no
-// other, whoever started the turn. Mode all is about commands and does not ask here.
+// evaluateFileWrite judges a write of write_file or edit_file. In the modes rules and all
+// it asks for the files for which `echo x > PATH` asks in rules mode, by the same code
+// (checkWritten), and for no other, whoever started the turn. Only in rules mode do allow
+// rules count, as for commands.
 func evaluateFileWrite(req EvalRequest) Decision {
 	mode := req.Policy.EffectiveMode()
 	d := Decision{Action: ActionAllow, Mode: mode, MatchedRuleIndex: -1}
@@ -19,10 +20,7 @@ func evaluateFileWrite(req EvalRequest) Decision {
 	case model.BashApprovalModeOff:
 		d.why = say("Approval gate is off.")
 		return d
-	case model.BashApprovalModeAll:
-		d.why = say("This mode asks for commands; it does not ask for what write_file and edit_file write.")
-		return d
-	case model.BashApprovalModeRules:
+	case model.BashApprovalModeRules, model.BashApprovalModeAll:
 	default:
 		d.Action, d.Opaque = ActionAsk, true
 		d.OpaqueReason = say("unknown approval gate mode %s", word(mode)).String()
@@ -37,6 +35,13 @@ func evaluateFileWrite(req EvalRequest) Decision {
 	}
 	d.Action = ActionAsk
 	d.TriggerCommands = []string{FileWriteCommand(req.Tool, req.Path)}
+	if mode == model.BashApprovalModeAll {
+		d.Opaque, d.why = !p.controlFile || p.paths().anyFile, p.opaqueReason.Sentence()
+		if d.Opaque {
+			d.OpaqueReason = p.opaqueReason.String()
+		}
+		return d
+	}
 	d.AllowPatternExactOnly = true
 	if p.controlFile && !p.paths().anyFile {
 		d.SuggestedAllowPattern = proposeFileRule(req.Tool, req.Path)

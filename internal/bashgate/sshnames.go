@@ -253,7 +253,7 @@ func SSHWriteNote(env map[string]string) string {
 		case c.inText:
 			advice = "write the name or number itself: double quotes do not help inside of a command that is in quotes already"
 		}
-		add("In Rules mode, every command that the gate sees writing a file asks, and so does every write_file and edit_file, whatever the allow rules are, because %s %s. To stop the asking, %s.", sshVariable, why, advice)
+		add("In Rules mode, every command that the gate sees writing a file asks, and so does every write_file and edit_file (also in All commands mode), whatever the allow rules are, because %s %s. To stop the asking, %s.", sshVariable, why, advice)
 	}
 	sets := ""
 	if c.readsAny {
