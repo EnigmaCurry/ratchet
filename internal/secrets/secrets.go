@@ -60,9 +60,15 @@ func StoreAAD(column string, ids ...string) []byte {
 	return []byte(aad)
 }
 
-// IsSealed reports whether s carries the sealed ciphertext prefix.
+// sealedOverhead is the length of the nonce and the tag of AES-256-GCM.
+const sealedOverhead = 12 + 16
+
+// IsSealed reports whether s has the form of what Seal returns: the prefix, and the base64 of
+// at least a nonce and a tag. A secret that only begins with the prefix has not.
 func IsSealed(s string) bool {
-	return strings.HasPrefix(s, Prefix)
+	payload, ok := strings.CutPrefix(s, Prefix)
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	return ok && err == nil && len(raw) >= sealedOverhead && base64.StdEncoding.EncodeToString(raw) == payload
 }
 
 // ResolveKeyPath returns the effective path for the server secrets key file:

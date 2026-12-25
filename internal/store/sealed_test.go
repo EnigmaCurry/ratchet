@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -364,4 +365,65 @@ func TestSealingSurvivesKill(t *testing.T) {
 		cut[fmt.Sprintf("%d left to seal, scrub left %v", sealed, done)]++
 	}
 	t.Log(cut)
+}
+
+// TestSecretsThatLookSealed: a plain secret that begins as a sealed one does is a plain one:
+// without a key file the server starts, reads it and seals it. One that has the whole form of
+// a sealed one is never taken for the secret, and not sealed again.
+func TestSecretsThatLookSealed(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "r.db")
+	oldDatabase(t, path)
+	short := secrets.Prefix + base64.StdEncoding.EncodeToString(make([]byte, 27))
+	form := secrets.Prefix + base64.StdEncoding.EncodeToString(make([]byte, 28))
+	s, sealer := keyed(t, path)
+	set := func(value string) {
+		t.Helper()
+		for _, q := range []string{`UPDATE user_settings SET image_api_key = ?`, `UPDATE webhooks SET secret_value = ?`, `UPDATE push_devices SET p256dh = ?1, auth_secret = ?1`} {
+			if _, err := s.db.Exec(q, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	plain := []string{secrets.Prefix, secrets.Prefix + "my-secret", short, form + "=", form + "\n", secrets.Prefix + strings.TrimRight(strings.TrimPrefix(form, secrets.Prefix), "=")}
+	for i, want := range plain {
+		set(want)
+		if i == 0 {
+			if err := sealer.VerifyKeyIfSealed(); err != nil {
+				t.Errorf("start without a key file: %v", err)
+			}
+		}
+		for _, state := range []string{"plain", "sealed"} {
+			us, err := s.GetUserSettings(ctx, "id0001")
+			hook, herr := s.GetWebhookBySlug(ctx, "id0001")
+			dev, derr := s.GetPushDevice(ctx, "id0001")
+			if err != nil || herr != nil || derr != nil || us.ImageAPIKey != want || hook.SecretValue != want || dev.P256DH != want || dev.AuthSecret != want {
+				t.Fatalf("%q, %s: %+v, %+v, %+v, %v", want, state, us, hook, dev, errors.Join(err, herr, derr))
+			}
+			if state == "plain" {
+				if sealed, unreadable, err := s.SealStoredSecrets(ctx); sealed != 4*oldRows || unreadable != 0 || err != nil {
+					t.Fatalf("%q: sealed %d, unreadable %d, %v", want, sealed, unreadable, err)
+				}
+			}
+		}
+	}
+
+	set(form)
+	if sealed, unreadable, err := s.SealStoredSecrets(ctx); sealed != 0 || unreadable != 4*oldRows || err != nil {
+		t.Errorf("sealed %d, unreadable %d, %v", sealed, unreadable, err)
+	}
+	us, err := s.GetUserSettings(ctx, "id0001")
+	if err != nil || us.ImageAPIKey != "" || !us.ImageAPIKeyUnreadable {
+		t.Errorf("%+v, %v", us, err)
+	}
+	if _, err := s.GetWebhookBySlug(ctx, "id0001"); !errors.Is(err, secrets.ErrKeyUnavailable) {
+		t.Errorf("a delivery: %v", err)
+	}
+	if dev, err := s.GetPushDevice(ctx, "id0001"); err != nil || dev.P256DH != "" || dev.AuthSecret != "" {
+		t.Errorf("%+v, %v", dev, err)
+	}
+	var stored string
+	if err := s.db.QueryRow(`SELECT secret_value FROM webhooks WHERE id = 'id0001'`).Scan(&stored); err != nil || stored != form {
+		t.Errorf("stored %q, %v", stored, err)
+	}
 }

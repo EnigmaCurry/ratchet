@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 )
@@ -187,13 +188,30 @@ func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err er
 // HasSealedSecrets reports whether anything in the database is sealed with the key file, so
 // that no new key is made when that is missing.
 func (s *SQLiteStore) HasSealedSecrets(ctx context.Context) (bool, error) {
-	query := `SELECT EXISTS (SELECT 1 FROM llm_endpoints WHERE api_key_enc != '' OR headers_enc != '')`
+	var has bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM llm_endpoints WHERE api_key_enc != '' OR headers_enc != '')`).Scan(&has)
+	if err != nil || has {
+		return has, err
+	}
+	var query []string
 	for _, t := range sealedTables {
 		for _, column := range t.columns {
-			query += ` OR EXISTS (SELECT 1 FROM ` + t.table + ` WHERE substr(` + column + `, 1, ` + strconv.Itoa(len(secrets.Prefix)) + `) = '` + secrets.Prefix + `')`
+			query = append(query, `SELECT `+column+` FROM `+t.table+` WHERE substr(`+column+`, 1, `+strconv.Itoa(len(secrets.Prefix))+`) = '`+secrets.Prefix+`'`)
 		}
 	}
-	var has bool
-	err := s.db.QueryRowContext(ctx, query).Scan(&has)
-	return has, err
+	rows, err := s.db.QueryContext(ctx, strings.Join(query, ` UNION ALL `))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return false, err
+		}
+		if secrets.IsSealed(value) { // and not a plain one that begins like it
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

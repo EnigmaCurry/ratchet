@@ -807,7 +807,7 @@ func TestPushWithSealedKeys(t *testing.T) {
 	if body := decryptRFC8291(t, rec.lastBody(), private, auth); !strings.Contains(string(body), "sealed") {
 		t.Errorf("the device reads %s", body)
 	}
-	if _, err := db.Exec(`UPDATE push_devices SET auth_secret = auth_secret || 'A'`); err != nil {
+	if _, err := db.Exec(`UPDATE push_devices SET auth_secret = replace(auth_secret, substr(auth_secret, 12, 8), 'AAAAAAAA')`); err != nil {
 		t.Fatal(err)
 	}
 	send("unreadable", 2)

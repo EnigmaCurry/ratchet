@@ -85,7 +85,7 @@ func TestWebhooksWithSealedSecrets(t *testing.T) {
 		t.Fatal(n, err)
 	}
 	check("sealed", works)
-	inDatabase(t, env, `UPDATE webhooks SET secret_value = secret_value || 'A'`)
+	inDatabase(t, env, `UPDATE webhooks SET secret_value = replace(secret_value, substr(secret_value, 12, 8), 'AAAAAAAA')`)
 	check("unreadable", map[string]int{"right": http.StatusInternalServerError, "wrong": http.StatusInternalServerError, "empty": http.StatusInternalServerError})
 }
 
@@ -121,7 +121,7 @@ func TestImagesWithSealedKey(t *testing.T) {
 	}
 	images(own)
 
-	inDatabase(t, env, `UPDATE user_settings SET image_api_key = image_api_key || 'A'`)
+	inDatabase(t, env, `UPDATE user_settings SET image_api_key = replace(image_api_key, substr(image_api_key, 12, 8), 'AAAAAAAA')`)
 	clear(stubs.got)
 	for _, rec := range append(env.makeImages(t, bot), env.do(t, http.MethodPost, imageSettingsPath+"/models", `{}`), env.put(imageSettingsPath, `{"image_model":""}`)) {
 		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusOK {
