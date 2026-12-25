@@ -403,7 +403,7 @@ func TestWebhookSavesTogether(t *testing.T) {
 		}
 	}
 	start := model.WebhookChange{Slug: new("hook"), TargetBotID: new("b1"), SecretMode: new("bearer"), SecretValue: new("secret-1"), PromptTemplate: new("p"), Enabled: new(true)}
-	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: "b1"})
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: "b1", SecretValue: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestWebhookDeletedMeanwhile(t *testing.T) {
 	}
 	var ids []string
 	for _, slug := range []string{"one", "two"} {
-		wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: slug, PodID: pod.ID, TargetBotID: bot.ID})
+		wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: slug, PodID: pod.ID, TargetBotID: bot.ID, SecretValue: "s"})
 		if err != nil {
 			t.Fatal(err)
 		}

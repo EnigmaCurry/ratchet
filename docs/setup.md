@@ -491,6 +491,8 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   Older backups still hold the
   plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
   them again and pair devices again.
+- **Upgrade notes, webhooks**: a webhook now needs a secret. Those that were created
+  without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret).
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -830,6 +832,28 @@ does so has started, but plain in backups from before.
 If doctor reports left-over rows, replace the webhook secrets that deleted Pods and
 bots shared with other services, and the keys and passwords that were in the
 environment of the bots of deleted plain Pods.
+
+## Webhooks without a secret
+
+Until 2026-12-25 a webhook could be created without a secret. The form in the web UI said
+that one would be generated if the field was empty, but none was. In mode HMAC-SHA256 anyone
+who knew the address could then sign a request and give the bot a prompt; in mode bearer
+token no delivery was accepted.
+
+Now every delivery to such a webhook gets `401`, and no new one can be made. The log of each
+start and `ratchet doctor` name them if they are enabled:
+
+```text
+[WARN] webhook-secrets        1 webhook without a secret, so every delivery is refused: "github" (id 6f1c..., Pod 0b7e...). ...
+```
+
+For each of them:
+
+- Look at what the bot did after its webhook messages, if others could know the address.
+- Delete the webhook in the **Webhooks** tab of the Pod and create it again with a secret, or
+  keep it and send one: `PUT /api/webhooks/<id>` with `{"secret_value": "..."}`. A good one
+  is the output of `openssl rand -hex 32`.
+- Enter the same secret at the service that sends the deliveries.
 
 ## Lost secrets key
 

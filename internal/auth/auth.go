@@ -116,6 +116,10 @@ func VerifyWebhook(wh model.Webhook, headers http.Header, body []byte) error {
 	if !wh.Enabled {
 		return errors.New("webhook is disabled")
 	}
+	// Anyone can sign with an empty key. None is stored now, but an older version did.
+	if model.NoWebhookSecret(wh.SecretValue) {
+		return errors.New("webhook: it has no secret, so no delivery is accepted")
+	}
 
 	switch wh.SecretMode {
 	case "bearer":

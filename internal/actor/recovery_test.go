@@ -1531,11 +1531,13 @@ func TestMidStreamIdempotentWebhookDuringNonToolReplyAndPostRecoveryDedup(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealWithTestKey(t, h.st)
 	wh, err := h.st.CreateWebhook(ctx, model.Webhook{
 		ID:             "wh-mid-1",
 		Slug:           "gh-hook",
 		PodID:          pod.ID,
 		TargetBotID:    bot.ID,
+		SecretValue:    "s",
 		PromptTemplate: "Deploy webhook payload: {{payload}}",
 		Enabled:        true,
 	})

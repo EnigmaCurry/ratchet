@@ -238,8 +238,9 @@ func TestActorBudgetPauseFastFailNoLoopAndResumeOnRaiseOrRollover(t *testing.T) 
 		t.Fatalf("one-shot schedule should defer to reset_at while paused: %+v", onceAfter)
 	}
 
+	sealWithTestKey(t, f.st)
 	wh, _ := f.st.CreateWebhook(ctx, model.Webhook{
-		PodID: f.pod.ID, TargetBotID: f.bot.ID, Slug: "wh1", PromptTemplate: "hook: {{body}}",
+		PodID: f.pod.ID, TargetBotID: f.bot.ID, Slug: "wh1", SecretValue: "s", PromptTemplate: "hook: {{body}}",
 	})
 	if _, err := f.eng.DeliverWebhook(ctx, wh, nil, `{"a":1}`, "wh-req-1"); err != nil {
 		t.Fatalf("DeliverWebhook while paused: %v", err)

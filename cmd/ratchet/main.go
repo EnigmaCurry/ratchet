@@ -149,6 +149,11 @@ func main() {
 	} else if done {
 		log.Printf("ratchet: the database is rewritten")
 	}
+	if hooks, herr := st.EnabledWebhooksWithoutSecret(context.Background()); herr != nil {
+		log.Printf("ratchet [WARN] looking for webhooks without a secret: %v", herr)
+	} else if len(hooks) > 0 {
+		log.Printf("ratchet [WARN] %s", webhooksWithoutSecret(hooks))
+	}
 
 	vt := vault.New()
 	sb, err := newSandbox(cfg, st, vt)

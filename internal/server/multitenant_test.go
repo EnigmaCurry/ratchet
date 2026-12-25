@@ -626,11 +626,13 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 	var aliceBot model.Bot
 	decodeJSONBody(t, rr, &aliceBot)
 
+	sealWithTestKey(t, st.(*store.SQLiteStore))
 	adminWebhook, err := st.CreateWebhook(context.Background(), model.Webhook{
 		Slug:        "admin-wh",
 		PodID:       adminPod.ID,
 		TargetBotID: adminBot.ID,
 		SecretMode:  "bearer",
+		SecretValue: "s",
 	})
 	if err != nil {
 		t.Fatalf("CreateWebhook(admin): %v", err)
@@ -640,6 +642,7 @@ func TestNonMemberAndNonexistentPodAndBotReturnIdentical404(t *testing.T) {
 		PodID:       alicePod.ID,
 		TargetBotID: aliceBot.ID,
 		SecretMode:  "bearer",
+		SecretValue: "s",
 	})
 	if err != nil {
 		t.Fatalf("CreateWebhook(alice): %v", err)
