@@ -648,6 +648,19 @@ func TestSweepOfTmp(t *testing.T) {
 			plant("ratchet-write-123-0123456789ABCDEF", 2*time.Hour),
 			plant("x.ratchet-write-123-"+nonce, 2*time.Hour),
 		}
+		// Below the two folders nothing is swept, whatever its name is.
+		for _, below := range []string{filepath.Join(tmp, "sub"), filepath.Join(ws, "sub"), filepath.Join(ws, "sub", ".git")} {
+			if err := os.Mkdir(below, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"ratchet-write-123-", ".new.txt.ratchet-tmp-123-", ".ratchet-tmp-123-"} {
+				p := filepath.Join(below, name+nonce)
+				if err := os.Rename(plant("moved", 2*time.Hour), p); err != nil {
+					t.Fatal(err)
+				}
+				keep = append(keep, p)
+			}
+		}
 		for _, links := range []string{pathFollow, pathExact} {
 			stale := plant("ratchet-write-123-"+nonce, 2*time.Hour)
 			ec := writeFileExec(filepath.Join(ws, "new.txt"), 1, links)
@@ -662,7 +675,58 @@ func TestSweepOfTmp(t *testing.T) {
 		}
 		for _, k := range keep {
 			if _, err := os.Lstat(k); err != nil {
-				t.Errorf("removed %s: %v", filepath.Base(k), err)
+				t.Errorf("removed %s: %v", k, err)
+			}
+		}
+	})
+}
+
+// TestSweepOfOwnFilesOnly: the files of another user stay, and all files if it is not known
+// who we are. The files are ours here; a stand-in for stat says that we are someone else.
+func TestSweepOfOwnFilesOnly(t *testing.T) {
+	eachRunner(t, "owner", func(t *testing.T, runner func(cmd []string)) {
+		tmp, ws := t.TempDir(), t.TempDir()
+		var stale []string
+		for _, p := range []string{filepath.Join(tmp, "ratchet-write-"), filepath.Join(ws, ".f.ratchet-tmp-"), filepath.Join(ws, ".ratchet-tmp-")} {
+			p += "123-0123456789abcdef"
+			at := time.Now().Add(-2 * time.Hour)
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+			stale = append(stale, p)
+		}
+		for _, tc := range []struct {
+			who, says string
+			stay      bool
+		}{
+			{"someone else", fmt.Sprintf("echo %d; exit 0", os.Getuid()+1), true},
+			{"nobody known", "exit 1", true},
+			{"us", fmt.Sprintf("echo %d; exit 0", os.Getuid()), false},
+		} {
+			bin := t.TempDir()
+			asked := filepath.Join(bin, "asked")
+			shim := "#!/bin/sh\nPATH=${PATH#*:}\ncase \"$*\" in '-L -c %u /proc/self') : > '" + asked + "'; " + tc.says + " ;; esac\nexec stat \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "stat"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, links := range []string{pathFollow, pathExact} {
+				ec := writeFileExec(filepath.Join(ws, "f"), 1, links)
+				runner(ec.Cmd)
+				ec.Cmd[2] = strings.Replace(ec.Cmd[2], "PATH=", "PATH="+bin+":", 1)
+				if out, err := runAtomicWriteCmd(nil, ec, withTMPDIR(ec.Cmd, tmp), "n"); err != nil {
+					t.Fatalf("%s: %v: %s", tc.who, err, out)
+				}
+				if err := os.Remove(asked); err != nil {
+					t.Fatalf("the script asks in another way who we are: %v", err)
+				}
+				for _, p := range stale {
+					if _, err := os.Lstat(p); (err == nil) != tc.stay {
+						t.Errorf("we are %s, links %q: %s: stays %v, want %v", tc.who, links, filepath.Base(p), err == nil, tc.stay)
+					}
+				}
 			}
 		}
 	})
@@ -674,8 +738,9 @@ func TestSweepCost(t *testing.T) {
 	eachRunner(t, "cost", func(t *testing.T, runner func(cmd []string)) {
 		bin, tmp, ws := t.TempDir(), t.TempDir(), t.TempDir()
 		started := filepath.Join(t.TempDir(), "started")
+		// The shims stay first in PATH, so that what find starts is counted too.
 		for _, tool := range []string{"cat", "chmod", "dirname", "find", "mkdir", "mv", "readlink", "rm", "stat", "wc"} {
-			shim := "#!/bin/sh\necho " + tool + " >> '" + started + "'\nPATH=${PATH#*:}\nexec " + tool + " \"$@\"\n"
+			shim := "#!/bin/sh\necho " + tool + " >> '" + started + "'\nexec \"$(PATH=${PATH#*:}; command -v " + tool + ")\" \"$@\"\n"
 			if err := os.WriteFile(filepath.Join(bin, tool), []byte(shim), 0o755); err != nil {
 				t.Fatal(err)
 			}
