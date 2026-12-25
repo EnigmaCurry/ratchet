@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
@@ -77,7 +78,7 @@ type Client struct {
 // host's 127.0.0.1:remotePort over SSH (default remotePort 8892, base path
 // /v1). httpc may be nil to use a default client.
 func NewClient(baseURL, apiKey, defaultVoice string, httpc *http.Client) *Client {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	baseURL = sshconn.TrimURL(baseURL)
 	apiKey = normalizeBearer(apiKey)
 	c := &Client{
 		baseURL:      baseURL,
@@ -88,6 +89,7 @@ func NewClient(baseURL, apiKey, defaultVoice string, httpc *http.Client) *Client
 	if c.httpc == nil {
 		c.httpc = &http.Client{}
 	}
+	c.httpc = origin.KeepSecrets(c.httpc)
 
 	if strings.HasPrefix(baseURL, "ssh://") {
 		target, remotePort, basePath, err := parseSSHURL(baseURL)
@@ -444,16 +446,9 @@ func parseSSHURLDefaultPort(raw, defaultPort string) (target, remotePort, basePa
 		}
 	}
 
-	if err := sshconn.CheckAddress(hostPort); err != nil {
+	target, remotePort, err = sshconn.ParseAddress(hostPort, defaultPort)
+	if err != nil {
 		return "", "", "", fmt.Errorf("tts: %w", err)
-	}
-	target = hostPort
-	remotePort = defaultPort
-	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
-		if p := hostPort[i+1:]; p != "" {
-			target = hostPort[:i]
-			remotePort = p
-		}
 	}
 	return target, remotePort, basePath, nil
 }

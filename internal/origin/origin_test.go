@@ -1,4 +1,4 @@
-package llm
+package origin
 
 import (
 	"context"
@@ -43,9 +43,9 @@ func (w *wire) names(t *testing.T, u *url.URL) (addr, header string) {
 	return w.addr, header
 }
 
-// TestSameOriginIsWhatIsSent: two URLs are of one origin only if net/http connects to one
+// TestSameIsWhatIsSent: two URLs are of one origin only if net/http connects to one
 // address for both, and sends one Host header.
-func TestSameOriginIsWhatIsSent(t *testing.T) {
+func TestSameIsWhatIsSent(t *testing.T) {
 	w := newWire()
 	for _, c := range []struct {
 		a, b string
@@ -103,7 +103,7 @@ func TestSameOriginIsWhatIsSent(t *testing.T) {
 		{"http://[fe80::1%25eth0]", "http://[fe80::1%25ETH0]", false},
 		{"http://[fe80::1%25eth0]", "http://[fe80::1]", false},
 	} {
-		if SameOrigin(c.a, c.b) != c.same || SameOrigin(c.b, c.a) != c.same {
+		if Same(c.a, c.b) != c.same || Same(c.b, c.a) != c.same {
 			t.Errorf("%q and %q: want %v", c.a, c.b, c.same)
 		}
 		if !c.same {

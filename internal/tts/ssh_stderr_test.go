@@ -90,7 +90,8 @@ func TestSSHArguments(t *testing.T) {
 	for address, want := range map[string]string{ // with DEFAULT for each client's own port
 		"ssh://me@host:9/v1":               before + "[127.0.0.1:9][--][me@host]",
 		"ssh://host":                       before + "[127.0.0.1:DEFAULT][--][host]",
-		"ssh://-oProxyCommand=x@host:9/v1": "", "ssh://-Ffile": "", "ssh://me@-Ffile/v1": "", "ssh://ho st": "", "ssh:///v1": "",
+		"ssh://me@[::1]/v1":                before + "[127.0.0.1:DEFAULT][--][me@::1]",
+		"ssh://-oProxyCommand=x@host:9/v1": "", "ssh://-Ffile": "", "ssh://me@-Ffile/v1": "", "ssh://ho st": "", "ssh://": "", "ssh://host:-L1": "", "ssh:///v1": "",
 	} {
 		phonon, caramel := NewClient(address, "", "", nil), NewCaramelClient(CaramelOptions{BaseURL: address}, nil)
 		for port, c := range map[string]struct {

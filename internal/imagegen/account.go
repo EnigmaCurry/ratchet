@@ -3,11 +3,11 @@ package imagegen
 import (
 	"cmp"
 	"errors"
-	"net/http"
+	"net/url"
 	"strings"
 
-	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 // SameServer reports whether two base URLs reach the same image server, so that a key for
@@ -20,26 +20,7 @@ func SameServer(a, b string) bool {
 		targetB, portB, _, errB := parseSSHURL(b)
 		return errA == nil && errB == nil && targetA == targetB && portA == portB
 	}
-	return llm.SameOrigin(a, b)
-}
-
-// keyStaysHome returns httpc, but a redirect to another server gets no key. net/http itself
-// leaves the key out only if the host name differs, not the port or the scheme.
-func keyStaysHome(httpc *http.Client) *http.Client {
-	c := *httpc
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !SameServer(req.URL.String(), via[0].URL.String()) {
-			req.Header.Del("Authorization")
-		}
-		if httpc.CheckRedirect != nil {
-			return httpc.CheckRedirect(req, via)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
-	return &c
+	return origin.Same(a, b)
 }
 
 // AdminsOnly says why an ssh:// address is refused, or not used although it is saved.
@@ -57,7 +38,8 @@ func CheckURL(baseURL string) error {
 		_, _, _, err := parseSSHURL(baseURL)
 		return err
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" || !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		return errors.New("image_base_url must be empty or an http://, https://, or ssh:// URL")
 	}
 	return nil
@@ -70,7 +52,11 @@ func SSHHost(baseURL string) string {
 	if err != nil {
 		return ""
 	}
-	return "ssh://" + target[strings.LastIndex(target, "@")+1:]
+	host := target[strings.LastIndex(target, "@")+1:]
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "ssh://" + host
 }
 
 // Account completes the image settings of an account (nil: none) with those of the server.

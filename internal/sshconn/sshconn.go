@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,23 +54,86 @@ type conn struct {
 	closeOnce  sync.Once
 }
 
-// CheckAddress returns an error if hostPort, the [user@]host[:port] of an ssh:// URL, must not
-// be given to ssh: a user or host that starts with "-" would be an option. Callers put "--"
-// before the destination as well.
-func CheckAddress(hostPort string) error {
+// ParseAddress takes the [user@]host[:port] of an ssh:// URL apart: into the destination for
+// ssh, and the port at that host, or defaultPort. It refuses what must not be given to ssh:
+// a user or host that starts with "-" would be an option. Callers put "--" before the
+// destination as well.
+func ParseAddress(hostPort, defaultPort string) (target, port string, err error) {
 	at := strings.LastIndex(hostPort, "@")
-	host, _, _ := strings.Cut(hostPort[at+1:], ":")
+	user, host := hostPort[:at+1], hostPort[at+1:]
+	if inner, rest, ok := strings.Cut(strings.TrimPrefix(host, "["), "]"); ok && strings.HasPrefix(host, "[") {
+		if ip, err := netip.ParseAddr(inner); err != nil || !ip.Is6() || rest != "" && rest[0] != ':' {
+			return "", "", errors.New("an ssh:// address with brackets must have an IPv6 address in them")
+		}
+		host, port = inner, strings.TrimPrefix(rest, ":") // ssh takes the address without brackets
+	} else {
+		host, port, _ = strings.Cut(host, ":")
+	}
 	switch {
 	case host == "" || at == 0:
-		return errors.New("ssh:// address without a host, or with an empty user name")
-	case strings.HasPrefix(host, "-") || strings.HasPrefix(hostPort, "-"):
-		return errors.New(`the user and the host of an ssh:// address must not start with "-"`)
-	case strings.Contains(hostPort[:at+1], ":"):
-		return errors.New("an ssh:// address cannot have a password")
+		return "", "", errors.New("ssh:// address without a host, or with an empty user name")
+	case strings.HasPrefix(host, "-") || strings.HasPrefix(user, "-"):
+		return "", "", errors.New(`the user and the host of an ssh:// address must not start with "-"`)
+	case strings.Contains(user, ":"):
+		return "", "", errors.New("an ssh:// address cannot have a password")
 	case strings.ContainsFunc(hostPort, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }):
-		return errors.New("an ssh:// address must not have spaces or control characters")
+		return "", "", errors.New("an ssh:// address must not have spaces or control characters")
+	case port == "":
+		return user + host, defaultPort, nil
 	}
-	return nil
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", "", errors.New("the port of an ssh:// address must be a number from 1 to 65535, and an IPv6 address needs brackets")
+	}
+	return user + host, strconv.FormatUint(n, 10), nil
+}
+
+// TrimURL returns raw without space around it and slashes at its end. One that is only ssh://
+// stays that, to be refused as an ssh:// address.
+func TrimURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	trimmed := strings.TrimRight(raw, "/")
+	if scheme := trimmed + "//"; strings.HasSuffix(scheme, "://") && strings.Count(scheme, ":") == 1 && strings.HasPrefix(raw, scheme) {
+		return scheme
+	}
+	return trimmed
+}
+
+// sshError is err of a connection with what ssh said, which can name its user and host.
+type sshError struct {
+	text string
+	err  error
+}
+
+func (e *sshError) Error() string { return e.text + " (" + e.err.Error() + ")" }
+func (e *sshError) Unwrap() error { return e.err }
+
+// PublicError returns err, of a request to baseURL, as someone may read it who must not know
+// more of an ssh:// address of the server's than its host: an error of the tunnel, or of the
+// request itself, is only logged, and an answer that has the path of the address loses it.
+func PublicError(baseURL string, err error) error {
+	address, ok := strings.CutPrefix(TrimURL(baseURL), "ssh://")
+	if err == nil || !ok {
+		return err
+	}
+	var ofSSH *sshError
+	var ofRequest *url.Error // has the URL, and all that ssh said
+	if errors.As(err, &ofSSH) || errors.As(err, &ofRequest) {
+		log.Printf("ratchet [ERROR] a request through an ssh tunnel failed: %v", err)
+		return errors.New("the server's connection to this service failed; an administrator finds the reason in the server's log")
+	}
+	text := err.Error()
+	if i := strings.Index(address, "/"); i >= 0 {
+		for _, path := range []string{address[i:], strings.TrimSuffix(address[i:], "/v1")} { // Caramel's is without /v1
+			if path != "" && path != "/v1" {
+				text = strings.ReplaceAll(text, path, "/…")
+			}
+		}
+	}
+	if text == err.Error() {
+		return err
+	}
+	return errors.New(text)
 }
 
 // Dial starts ssh with args and returns a connection over its stdin and stdout.
@@ -152,7 +219,7 @@ func (c *conn) explain(err error, wait bool) error {
 	if len(text) > maxStderrText {
 		text = "..." + strings.ToValidUTF8(text[len(text)-maxStderrText:], "")
 	}
-	return fmt.Errorf("%s ssh: %s (%w)", c.label, text, err)
+	return &sshError{c.label + " ssh: " + text, err}
 }
 
 // settle waits until stderr has been read to its end, for a bounded time.

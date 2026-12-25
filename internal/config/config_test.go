@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -428,5 +429,20 @@ func TestCompactionDefaults(t *testing.T) {
 	t.Setenv("RATCHET_DEFAULT_CONTEXT_WINDOW", "131072")
 	if got := config.FromEnv().DefaultContextTokens; got != 131072 {
 		t.Fatalf("override = %d", got)
+	}
+}
+
+// TestSSHAddressWithoutHostIsKept: ssh:// alone is not cut to ssh:, which is no address at
+// all, so that its client can say what is wrong.
+func TestSSHAddressWithoutHostIsKept(t *testing.T) {
+	names := []string{"RATCHET_IMAGE_BASE_URL", "RATCHET_STT_BASE_URL", "RATCHET_TTS_BASE_URL", "RATCHET_CARAMEL_BASE_URL"}
+	for in, want := range map[string]string{"ssh://": "ssh://", "ssh://h:9/v1/": "ssh://h:9/v1", "http://h/": "http://h"} {
+		for _, name := range names {
+			t.Setenv(name, in)
+		}
+		cfg := config.FromEnv()
+		if got := []string{cfg.ImageBaseURL, cfg.STTBaseURL, cfg.TTSBaseURL, cfg.CaramelBaseURL}; !slices.Equal(got, []string{want, want, want, want}) {
+			t.Errorf("%q: %q", in, got)
+		}
 	}
 }

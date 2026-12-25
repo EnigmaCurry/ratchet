@@ -21,17 +21,17 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/syncbuf"
 )
 
-type speechTestTTS struct{ fail bool }
+type speechTestTTS struct{ fail error }
 
 func (speechTestTTS) Enabled() bool                 { return true }
 func (speechTestTTS) DefaultVoice() string          { return "Harper" }
 func (speechTestTTS) SampleRateForVoice(string) int { return 24000 }
-func (speechTestTTS) ListVoices(context.Context) ([]string, error) {
-	return []string{"Harper", "Milo"}, nil
+func (t speechTestTTS) ListVoices(context.Context) ([]string, error) {
+	return []string{"Harper", "Milo"}, t.fail
 }
 func (t speechTestTTS) StreamSpeech(_ context.Context, req model.SpeechRequest, dst io.Writer) error {
-	if t.fail {
-		return errors.New("upstream is down")
+	if t.fail != nil {
+		return t.fail
 	}
 	_, err := dst.Write([]byte("PCM:" + req.Voice + ":" + req.Tone + ":" + req.Text))
 	return err
@@ -67,10 +67,19 @@ func TestPodSpeechRespond(t *testing.T) {
 			t.Errorf("%s: %d %s, want %d", name, status, out, tc.want)
 		}
 	}
-	down := &Server{deps: Deps{TTS: speechTestTTS{fail: true}}}
+	down := &Server{deps: Deps{TTS: speechTestTTS{fail: errors.New("upstream is down")}}}
 	if status, _, _, out := down.podSpeechRespond(ctx, "POST", "/v1/audio/speech", []byte(`{"input":"Hi"}`)); status != 502 || !strings.Contains(string(out), "upstream is down") {
 		t.Fatalf("failure = %d %s", status, out)
+	} // A program in a Pod learns nothing of the path of an ssh:// address.
+	for _, cfg := range []config.Config{{TTSBaseURL: "ssh://me@home/is"}, {CaramelBaseURL: "ssh://me@home/is"}} {
+		tunnel := &Server{deps: Deps{Cfg: cfg, TTS: speechTestTTS{fail: errors.New("no /is/x")}}}
+		for path, method := range map[string]string{"/v1/audio/speech": "POST", "/v1/voices": "GET"} {
+			if status, _, _, out := tunnel.podSpeechRespond(ctx, method, path, []byte(`{"input":"Hi"}`)); status != 502 || strings.Contains(string(out), "/is") {
+				t.Errorf("%s: %d %s", path, status, out)
+			}
+		}
 	}
+
 	if status, _, _, _ := (&Server{}).podSpeechRespond(ctx, "GET", "/v1/voices", nil); status != 503 {
 		t.Fatalf("no TTS = %d, want 503", status)
 	}

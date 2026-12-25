@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -191,6 +192,10 @@ func TestErrorsDoNotShowTheKey(t *testing.T) {
 		"other JSON":    func(k string) string { return `{"detail":"bad header ` + strings.ReplaceAll(k, "/", `\/`) + `"}` },
 		"at the cut":    func(k string) string { return "bad header " + strings.Repeat(".", 4096-11-10) + k },
 		"after the cut": func(k string) string { return "bad header " + strings.Repeat(k, 1000) },
+		"JSON at the cut": func(k string) string {
+			return `{"error":{"message":"bad header ` + strings.Repeat(".", 4096-11-10) + k + `"}}`
+		},
+		"long JSON": func(k string) string { return `{"error":{"message":"bad header ` + strings.Repeat("ü", 1<<20) + `"}}` },
 	} {
 		write = f
 		_, _, lerr := c.ListModels(t.Context(), "", "")
@@ -198,7 +203,17 @@ func TestErrorsDoNotShowTheKey(t *testing.T) {
 		for _, err := range []error{lerr, gerr} {
 			if err == nil || strings.Contains(err.Error(), "server") || strings.Contains(err.Error(), "key") || !strings.Contains(err.Error(), "bad header") {
 				t.Errorf("%s: %.200v", name, err)
+			} else if n := len(err.Error()); n > 4096+100 || !utf8.ValidString(err.Error()) {
+				t.Errorf("%s: an error of %d bytes, ending in %q", name, n, err.Error()[n-3:])
 			}
+		}
+	}
+}
+
+func TestSSHHost(t *testing.T) {
+	for in, want := range map[string]string{"ssh://me@h:9/p": "ssh://h", " ssh://h/": "ssh://h", "ssh://me@[::1]:9/p": "ssh://[::1]", "ssh://": "", "ssh://h:-L1": "", "http://h": ""} {
+		if got := imagegen.SSHHost(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
 		}
 	}
 }

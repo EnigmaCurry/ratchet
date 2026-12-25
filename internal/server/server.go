@@ -37,6 +37,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -583,12 +584,24 @@ func (s *Server) serverImageURL(admin bool) string {
 	return imagegen.SSHHost(u)
 }
 
-// parseImageURL returns the image_base_url of a request without space and slashes at its end.
+// publicError returns err, of a request to one of baseURLs, which are the server's if they are
+// ssh:// addresses, as user may read it; an empty user is a program or a device.
+func (s *Server) publicError(ctx context.Context, user string, err error, baseURLs ...string) error {
+	if s.resolveUserReadOnly(ctx, user).IsAdmin() {
+		return err
+	}
+	for _, u := range baseURLs {
+		err = sshconn.PublicError(u, err)
+	}
+	return err
+}
+
+// parseImageURL returns the image_base_url of a request, trimmed.
 func parseImageURL(raw string) (string, error) {
 	if raw = strings.TrimSpace(raw); raw == "" {
 		return "", nil
 	}
-	raw = strings.TrimRight(raw, "/")
+	raw = sshconn.TrimURL(raw)
 	return raw, imagegen.CheckURL(raw)
 }
 
@@ -599,7 +612,7 @@ func (s *Server) ownImageURL(ctx context.Context, user, baseURL string) (string,
 	if !imagegen.IsSSH(baseURL) || s.resolveUserReadOnly(ctx, user).IsAdmin() {
 		return baseURL, nil
 	}
-	if baseURL == strings.TrimRight(strings.TrimSpace(s.deps.Cfg.ImageBaseURL), "/") || baseURL == s.serverImageURL(false) {
+	if baseURL == sshconn.TrimURL(s.deps.Cfg.ImageBaseURL) || baseURL == s.serverImageURL(false) {
 		return "", nil
 	}
 	return "", errors.New(imagegen.AdminsOnly)
@@ -690,9 +703,9 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		found = *existing
 	}
 	// Clearing the key leaves the saved address, also one that could not be saved now.
-	ownURL := strings.TrimSpace(req.ImageBaseURL)
-	if !clearKey || ownURL != found.ImageBaseURL {
-		if ownURL, err = parseImageURL(ownURL); err != nil {
+	ownURL := found.ImageBaseURL
+	if !clearKey || sshconn.TrimURL(req.ImageBaseURL) != sshconn.TrimURL(ownURL) {
+		if ownURL, err = parseImageURL(req.ImageBaseURL); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -825,7 +838,7 @@ func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Req
 	baseURL, apiKey, _, _ = s.imageAccount(r.Context(), user, &model.UserSettings{ImageBaseURL: baseURL, ImageAPIKey: apiKey})
 	models, rec, err := s.listImageModels(r.Context(), baseURL, apiKey)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), user, err, baseURL).Error())
 		return
 	}
 	if models == nil {
@@ -973,7 +986,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 				Details: err.Error(),
 			})
 		}
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, s.deps.Cfg.STTBaseURL).Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -3167,7 +3180,7 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		InputFidelity:  "high",
 	})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, baseURL).Error())
 		return
 	}
 
@@ -3289,7 +3302,7 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 		InputFidelity:  "high",
 	})
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, s.publicError(r.Context(), s.deps.UserFromContext(r.Context()), err, baseURL).Error())
 		return
 	}
 

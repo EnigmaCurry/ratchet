@@ -1,11 +1,21 @@
 package sshconn
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"testing"
+)
 
-func TestCheckAddress(t *testing.T) {
-	for _, ok := range []string{"host", "host:9", "me@host", "me@host:9", "me@corp@host", "[::1]:9", "a-b", "me-x@h-1", "host:"} {
-		if err := CheckAddress(ok); err != nil {
-			t.Errorf("%q: %v", ok, err)
+func TestParseAddress(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"host": {"host", "7"}, "host:9": {"host", "9"}, "host:": {"host", "7"}, "host:09": {"host", "9"}, "host:65535": {"host", "65535"},
+		"me@host": {"me@host", "7"}, "me@host:9": {"me@host", "9"}, "me@corp@host": {"me@corp@host", "7"}, "me-x@h-1": {"me-x@h-1", "7"},
+		"[::1]": {"::1", "7"}, "[::1]:": {"::1", "7"}, "[::1]:9": {"::1", "9"}, "me@[fe80::1%eth0]:9": {"me@fe80::1%eth0", "9"},
+	} {
+		if target, port, err := ParseAddress(in, "7"); err != nil || target != want[0] || port != want[1] {
+			t.Errorf("%q: %q, %q, %v", in, target, port, err)
 		}
 	}
 	for _, bad := range []string{
@@ -13,9 +23,55 @@ func TestCheckAddress(t *testing.T) {
 		"-oProxyCommand=x@host:9", "-Ffile", "-Ffile:9", "me@-Ffile", "me@-Ffile:9", "-", "a@-oX=y@-host",
 		"me@ho st", " host", "host ", "me @host", "host:9 ", "ho\tst", "host\n", "ho\x00st", "ho\x7fst", "ho\u00a0st", "ho\u0085st",
 		"me:pw@host", "me:pw@host:9",
+		"host:-L1", "host:0", "host:65536", "host:+9", "host:9x", "host:ssh", "host:９", "host:9:9",
+		"::1", "::1:9", "[::1", "[::1]9", "[::1]:-L1", "[]", "[]:9", "[host]", "[-oX]:9", "[127.0.0.1]", "[::1]]:9", "x[::1]", "[fe80::1% x]",
 	} {
-		if CheckAddress(bad) == nil {
-			t.Errorf("%q is accepted", bad)
+		if target, port, err := ParseAddress(bad, "7"); err == nil {
+			t.Errorf("%q is accepted: %q, %q", bad, target, port)
 		}
+	}
+}
+
+func TestTrimURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "", " ": "", "/": "", " ssh://h/v1// ": "ssh://h/v1", "ssh://h/": "ssh://h", "ssh://": "ssh://", "ssh:///": "ssh://", " https://// ": "https://",
+		"http://h:/": "http://h:", "http://h://": "http://h:", "ssh:": "ssh:", "ssh:/": "ssh:", "http://h/a:/": "http://h/a:",
+	} {
+		if got := TrimURL(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPublicError(t *testing.T) {
+	const address = "ssh://me@home:9/secret/v1/"
+	request := &url.Error{Op: "Get", URL: "http://ssh-x/secret/v1/models", Err: io.EOF}
+	said := &sshError{"x ssh: me@home: Permission denied", io.ErrUnexpectedEOF}
+	for _, c := range []struct {
+		baseURL string
+		err     error
+		want    string // "" is the general message
+	}{
+		{address, request, ""},
+		{" " + address, fmt.Errorf("x: %w", request), ""},
+		{address, said, ""},
+		{address, errors.Join(errors.New("other"), fmt.Errorf("x: %w", said)), ""},
+		{address, errors.New("400: no /secret/v1/models or /secret/x"), "400: no /…/models or /…/x"},
+		{address, errors.New("400: bad prompt"), "400: bad prompt"},
+		{"ssh://home/v1", errors.New("404: no /v1/models"), "404: no /v1/models"},
+		{"ssh://home", errors.New("404: no /v1/models"), "404: no /v1/models"},
+		{"http://home/secret", request, request.Error()},
+		{"", request, request.Error()},
+	} {
+		got := PublicError(c.baseURL, c.err)
+		if want := c.want; want == "" && got.Error() != PublicError(address, request).Error() || want != "" && got.Error() != want {
+			t.Errorf("%q, %v: %v", c.baseURL, c.err, got)
+		}
+	}
+	if PublicError(address, nil) != nil {
+		t.Error("an error out of none")
+	}
+	if text := PublicError(address, said).Error(); text == said.Error() || !errors.Is(said, io.ErrUnexpectedEOF) {
+		t.Errorf("%q", text)
 	}
 }

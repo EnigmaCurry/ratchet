@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
 
 // Config holds daemon-level settings loaded from environment variables.
@@ -158,7 +159,7 @@ func FromEnv() Config {
 		[]string{"RATCHET_LLM_API_KEY_FILE", "RATCHET_BIFROST_TOKEN_FILE"},
 	)
 
-	sttBaseURL := strings.TrimRight(envStr("RATCHET_STT_BASE_URL", os.Getenv("RATCHET_TRANSCRIBE_URL")), "/")
+	sttBaseURL := sshconn.TrimURL(envStr("RATCHET_STT_BASE_URL", os.Getenv("RATCHET_TRANSCRIBE_URL")))
 	sttAPIKey := loadTokenEnv(
 		[]string{"RATCHET_STT_API_KEY", "RATCHET_TRANSCRIBE_API_KEY"},
 		[]string{"RATCHET_STT_API_KEY_FILE", "RATCHET_TRANSCRIBE_API_KEY_FILE"},
@@ -173,7 +174,7 @@ func FromEnv() Config {
 		sttMode = "clean"
 	}
 
-	ttsBaseURL := strings.TrimRight(envStr("RATCHET_TTS_BASE_URL", os.Getenv("RATCHET_PHONON_BASE_URL")), "/")
+	ttsBaseURL := sshconn.TrimURL(envStr("RATCHET_TTS_BASE_URL", os.Getenv("RATCHET_PHONON_BASE_URL")))
 	ttsAPIKey := loadTokenEnv(
 		[]string{"RATCHET_TTS_API_KEY", "RATCHET_PHONON_API_KEY"},
 		[]string{"RATCHET_TTS_API_KEY_FILE", "RATCHET_PHONON_API_KEY_FILE"},
@@ -185,7 +186,7 @@ func FromEnv() Config {
 	}
 	ttsDefaultVoice := strings.TrimSpace(envStr("RATCHET_TTS_DEFAULT_VOICE", "default"))
 
-	caramelBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_CARAMEL_BASE_URL")), "/")
+	caramelBaseURL := sshconn.TrimURL(os.Getenv("RATCHET_CARAMEL_BASE_URL"))
 	caramelAPIKey := loadTokenEnv(
 		[]string{"RATCHET_CARAMEL_API_KEY"},
 		[]string{"RATCHET_CARAMEL_API_KEY_FILE"},
@@ -195,7 +196,7 @@ func FromEnv() Config {
 	caramelGain := parseCaramelGain(os.Getenv("RATCHET_CARAMEL_GAIN"), caramelStream)
 	caramelSteps := parseCaramelSteps(os.Getenv("RATCHET_CARAMEL_STEPS"))
 
-	imageBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_IMAGE_BASE_URL")), "/")
+	imageBaseURL := sshconn.TrimURL(os.Getenv("RATCHET_IMAGE_BASE_URL"))
 	imageAPIKey := loadTokenEnv(
 		[]string{"RATCHET_IMAGE_API_KEY"},
 		[]string{"RATCHET_IMAGE_API_KEY_FILE"},

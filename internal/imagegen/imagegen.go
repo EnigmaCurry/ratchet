@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 )
@@ -54,7 +55,7 @@ type Client struct {
 // /v1). httpClient may be nil to use a 180s-timeout default client.
 func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *http.Client) *Client {
 	c := &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/"),
+		baseURL: sshconn.TrimURL(defaultBaseURL),
 		apiKey:  normalizeBearer(defaultAPIKey),
 		model:   strings.TrimSpace(defaultModel),
 		httpc:   httpClient,
@@ -63,7 +64,7 @@ func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *h
 	if c.httpc == nil {
 		c.httpc = &http.Client{Timeout: c.timeout}
 	}
-	c.httpc = keyStaysHome(c.httpc)
+	c.httpc = origin.KeepSecrets(c.httpc)
 	if strings.HasPrefix(c.baseURL, "ssh://") {
 		if _, _, _, err := parseSSHURL(c.baseURL); err != nil {
 			c.sshErr = err
@@ -97,7 +98,7 @@ func (c *Client) Generate(ctx context.Context, req model.ImageGenRequest) (model
 		return model.ImageGenResult{}, c.sshErr
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	baseURL := sshconn.TrimURL(req.BaseURL)
 	if baseURL == "" {
 		baseURL = c.baseURL
 	}
@@ -326,7 +327,7 @@ func (c *Client) fetchURL(ctx context.Context, rawURL string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: c.timeout}).Do(req)
+	resp, err := origin.KeepSecrets(&http.Client{Timeout: c.timeout}).Do(req) // the URL can be a signed one
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +396,7 @@ func (c *Client) ListModels(ctx context.Context, reqBaseURL, reqAPIKey string) (
 	if c.sshErr != nil && reqBaseURL == "" {
 		return nil, "", c.sshErr
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(reqBaseURL), "/")
+	baseURL := sshconn.TrimURL(reqBaseURL)
 	if baseURL == "" {
 		baseURL = c.baseURL
 	}
@@ -580,12 +581,13 @@ func extractUpstreamError(raw []byte, status, apiKey string) string {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
+	text := string(raw)
 	if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Error.Message) != "" {
-		return "imagegen: upstream " + status + ": " + secrets.ScrubSecrets(parsed.Error.Message, apiKey)
+		text = parsed.Error.Message
 	}
-	snippet := strings.TrimSpace(secrets.ScrubSecrets(string(raw), apiKey))
+	snippet := strings.TrimSpace(secrets.ScrubSecrets(text, apiKey))
 	if len(snippet) > 4096 {
-		snippet = snippet[:4096]
+		snippet = strings.ToValidUTF8(snippet[:4096], "")
 	}
 	if snippet == "" {
 		return "imagegen: upstream " + status
@@ -625,16 +627,9 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 		}
 	}
 
-	if err := sshconn.CheckAddress(hostPort); err != nil {
+	target, remotePort, err = sshconn.ParseAddress(hostPort, "8091")
+	if err != nil {
 		return "", "", "", fmt.Errorf("imagegen: %w", err)
-	}
-	target = hostPort
-	remotePort = "8091"
-	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
-		if p := hostPort[i+1:]; p != "" {
-			target = hostPort[:i]
-			remotePort = p
-		}
 	}
 	return target, remotePort, basePath, nil
 }

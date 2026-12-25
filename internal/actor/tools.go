@@ -20,6 +20,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
+	"github.com/EnigmaCurry/ratchet/internal/sshconn"
 	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 )
@@ -596,12 +597,16 @@ func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (bas
 			settings = us
 		}
 	}
-	admin := false
-	if settings != nil && imagegen.IsSSH(settings.ImageBaseURL) {
-		u, err := e.deps.Store.GetUser(ctx, pod.CreatedBy)
-		admin = err == nil && u.IsAdmin()
-	}
+	admin := settings != nil && imagegen.IsSSH(settings.ImageBaseURL) && e.isAdmin(ctx, pod.CreatedBy)
 	return imagegen.Account(settings, admin, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
+}
+
+func (e *Engine) isAdmin(ctx context.Context, user string) bool {
+	if e.deps.Store == nil {
+		return false
+	}
+	u, err := e.deps.Store.GetUser(ctx, user)
+	return err == nil && u.IsAdmin()
 }
 
 // goldeneyeAlignOptions builds the Goldeneye texture-alignment options, wiring
@@ -789,6 +794,9 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		InputFidelity:  inputFidelity,
 	})
 	if err != nil {
+		if !e.isAdmin(tc.ctx, tc.pod.CreatedBy) {
+			err = sshconn.PublicError(baseURL, err)
+		}
 		return "", err
 	}
 	if len(res.Data) == 0 {

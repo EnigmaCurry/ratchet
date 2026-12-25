@@ -13,9 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
-	"golang.org/x/net/idna"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 )
 
 // ErrSSRFBlocked is returned whenever a user-supplied LLM endpoint URL or a
@@ -268,42 +267,6 @@ func defaultLookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-// SameOrigin reports whether two URL strings share the exact same origin: the
-// scheme, the same effective port, and a host spelled the same or the same to wireHost.
-func SameOrigin(rawA, rawB string) bool {
-	uA, errA := url.Parse(strings.TrimSpace(rawA))
-	uB, errB := url.Parse(strings.TrimSpace(rawB))
-	if errA != nil || errB != nil || uA == nil || uB == nil {
-		return false
-	}
-	if !strings.EqualFold(uA.Scheme, uB.Scheme) {
-		return false
-	}
-	return sameOriginHostPort(uA, uB)
-}
-
-// wireHost returns the host of u by its name on the wire, in lower case. Folding the case of
-// Unicode instead takes names for one that are two in DNS, such as "İ" and "i". For a host
-// that is not ASCII net/http makes two names: one to connect to (idna.Lookup), and one for
-// the Host header (idna.Punycode), by which a front end of many sites chooses. ok is false
-// if they differ, if there is none, and for no host. Two spellings of an IP address, or a
-// name with and without a dot at its end, are two names.
-func wireHost(u *url.URL) (host string, ok bool) {
-	host = u.Hostname()
-	if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) {
-		dialed, err := idna.Lookup.ToASCII(host)
-		header, herr := idna.Punycode.ToASCII(host)
-		if err != nil || herr != nil || dialed != strings.ToLower(header) || !utf8.ValidString(host) {
-			return "", false
-		}
-		host = dialed
-	}
-	if !strings.Contains(host, "%") { // the zone of an IPv6 address has a case
-		host = strings.ToLower(host)
-	}
-	return host, host != ""
-}
-
 // IsPrivateEndpointURL reports whether rawURL targets a non-public/local host
 // (used to pick default max_concurrent: 1 for local/LAN GPU servers, 4 for
 // public HTTPS providers).
@@ -358,7 +321,7 @@ func newHTTPClient(policy URLPolicy, timeout time.Duration, disableKeepAlives bo
 				return fmt.Errorf("%w: too many redirects", ErrSSRFBlocked)
 			}
 			orig := via[0].URL
-			if !sameOriginHostPort(orig, req.URL) {
+			if !origin.SameHostPort(orig, req.URL) {
 				if !policy.AllowPrivate {
 					return fmt.Errorf("%w: cross-host redirect is not allowed", ErrSSRFBlocked)
 				}
@@ -373,28 +336,6 @@ func newHTTPClient(policy URLPolicy, timeout time.Duration, disableKeepAlives bo
 			return nil
 		},
 	}
-}
-
-func sameOriginHostPort(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	if h := a.Hostname(); h != "" && h == b.Hostname() { // sent the same, whatever that is
-		return effectivePort(a) == effectivePort(b)
-	}
-	hA, okA := wireHost(a)
-	hB, okB := wireHost(b)
-	return okA && okB && hA == hB && effectivePort(a) == effectivePort(b)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
 }
 
 // policyDialContext enforces policy against the actual resolved IP right

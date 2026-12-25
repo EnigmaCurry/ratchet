@@ -76,10 +76,13 @@ func NewNotifier(cfg config.Config, store model.Store, focus PresenceChecker, is
 		store:       store,
 		focus:       focus,
 		isPodLocked: isPodLocked,
-		client:      &http.Client{},
-		queue:       make(chan pushJob, queueSize),
-		closed:      make(chan struct{}),
-		backoff:     defaultBackoff,
+		// The endpoint, which was checked, is itself the secret: no redirect is followed.
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		queue:   make(chan pushJob, queueSize),
+		closed:  make(chan struct{}),
+		backoff: defaultBackoff,
 	}
 	n.wg.Add(1)
 	go n.run()

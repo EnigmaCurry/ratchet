@@ -14,6 +14,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/origin"
 	"github.com/EnigmaCurry/ratchet/internal/secrets"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/google/uuid"
@@ -1175,12 +1176,12 @@ var errOriginNeedsCredentials = errors.New("changing endpoint base_url origin re
 // origin than the one it was stored for, whichever requests brought the two.
 func checkEndpointOrigin(found, cur model.LLMEndpoint, change model.LLMEndpointChange) error {
 	if change.BaseURL != nil {
-		if !llm.SameOrigin(*change.BaseURL, cur.BaseURL) && (cur.APIKeyEnc != "" && change.APIKey == nil || cur.HeadersEnc != "" && change.Headers == nil) {
+		if !origin.Same(*change.BaseURL, cur.BaseURL) && (cur.APIKeyEnc != "" && change.APIKey == nil || cur.HeadersEnc != "" && change.Headers == nil) {
 			return errOriginNeedsCredentials
 		}
 		return nil
 	}
-	if (change.APIKey != nil && change.APIKey.Enc != "" || change.Headers != nil && change.Headers.Enc != "") && !llm.SameOrigin(found.BaseURL, cur.BaseURL) {
+	if (change.APIKey != nil && change.APIKey.Enc != "" || change.Headers != nil && change.Headers.Enc != "") && !origin.Same(found.BaseURL, cur.BaseURL) {
 		return errChangedMeanwhile // the key or header is for the origin that was found
 	}
 	return nil
@@ -1365,7 +1366,7 @@ func (s *Server) resolveDraftProbeConfig(ctx context.Context, u model.User, req 
 		// credentials explicitly in the draft request.
 		wantKey := !req.ClearAPIKey && cfg.APIKey == ""
 		wantHeaders := !req.ClearHeaders && len(cfg.Headers) == 0
-		if (wantKey || wantHeaders) && llm.SameOrigin(cfg.BaseURL, ep.BaseURL) {
+		if (wantKey || wantHeaders) && origin.Same(cfg.BaseURL, ep.BaseURL) {
 			storedKey, storedHeaders, err := s.openEndpointSecrets(ep)
 			if err != nil {
 				return llm.ProbeEndpointConfig{}, err
