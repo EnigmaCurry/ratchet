@@ -165,3 +165,25 @@ func TestVerifyWebhookUnknownMode(t *testing.T) {
 		t.Fatal("expected error for unknown mode")
 	}
 }
+
+// TestVerifyWebhookWithoutSecret: a webhook without a secret accepts nothing, also not what
+// is signed with an empty key, or with one that HMAC takes for the same.
+func TestVerifyWebhookWithoutSecret(t *testing.T) {
+	body := []byte("{}")
+	for _, secret := range []string{"", " ", "\t\n", "\x00", "\x00 \x00"} {
+		for _, key := range []string{"", secret} {
+			mac := hmac.New(sha256.New, []byte(key))
+			mac.Write(body)
+			headers := http.Header{
+				"X-Hub-Signature-256": {"sha256=" + hex.EncodeToString(mac.Sum(nil))},
+				"Authorization":       {"Bearer " + key},
+				"X-Ratchet-Token":     {key},
+			}
+			for _, mode := range []string{"hmac_sha256", "bearer", ""} {
+				if err := VerifyWebhook(model.Webhook{Enabled: true, SecretMode: mode, SecretValue: secret}, headers, body); err == nil {
+					t.Errorf("%q with secret %q accepts key %q", mode, secret, key)
+				}
+			}
+		}
+	}
+}
