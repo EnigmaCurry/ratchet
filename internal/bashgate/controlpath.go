@@ -568,8 +568,8 @@ func (p *astExtractor) noteCd(words []parsedWord) {
 	}
 }
 
-// noteWrite judges the file of an output redirection, which is always fixed
-// text (checkRedirect). In a loop it is judged once more at the end: the next
+// noteWrite judges the file of an output redirection or of a file tool, which is
+// always fixed text (checkWritten). In a loop it is judged once more at the end: the next
 // pass starts in the folders the last one went to.
 func (p *astExtractor) noteWrite(w parsedWord) {
 	target, relative, ok := p.fixedPath(w)
@@ -601,6 +601,7 @@ func (p *astExtractor) noteWrite(w parsedWord) {
 		for _, d := range dirs {
 			full := path.Join(d, target)
 			if p.decidesPrograms(full) {
+				p.controlFile = !p.opaque
 				p.failOpaque(controlWriteReason(file))
 				return
 			}

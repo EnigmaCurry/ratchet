@@ -44,6 +44,9 @@ func (r *RuleEngine) Evaluate(ctx context.Context, req EvalRequest) (Decision, e
 }
 
 func (r *RuleEngine) evaluate(_ context.Context, req EvalRequest) (Decision, error) {
+	if model.IsFileWriteTool(req.Tool) {
+		return evaluateFileWrite(req), nil
+	}
 	mode := req.Policy.EffectiveMode()
 	switch mode {
 	case model.BashApprovalModeOff:
@@ -249,7 +252,7 @@ func evaluateSimpleCommand(cmd SimpleCommand, rules []model.BashApprovalRule, hu
 	// rules additionally match GNU long-option prefix abbreviations (Ruling C).
 	for idx, rule := range rules {
 		if rule.Action == model.BashApprovalActionAllow {
-			if !IsLegacyAlwaysAllowRule(rule) && allowRuleMatches(cmd, rule.Pattern) && (cmd.writes == none || single && !hasRuleWildcard(rule.Pattern)) {
+			if !IsLegacyAlwaysAllowRule(rule) && !isFileRule(rule.Pattern) && allowRuleMatches(cmd, rule.Pattern) && (cmd.writes == none || single && !hasRuleWildcard(rule.Pattern)) {
 				return CommandEvaluation{
 					Command:            cmd,
 					Action:             ActionAllow,
@@ -486,6 +489,8 @@ type astExtractor struct {
 	redirWords    []parsedWord // operators and files of the statements around, for ask rules
 	redirOpen     bool
 	loopItemsOpen bool // set by checkWordIter
+
+	controlFile bool // what made it opaque is the file that is written: its place is known and it is a control file
 
 	bareVars bool // the script sets variables outside of one command: X=1, export, for
 }
@@ -960,11 +965,7 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		if p.opaque {
 			return false, false
 		}
-		if isSensitiveControlPath(w.text) {
-			p.failOpaque(say("redirects output to sensitive control file %s", word(w.text)))
-			return false, false
-		}
-		p.noteWrite(w)
+		p.checkWritten(w, cardtext.New("redirects output to sensitive control file %s"))
 		if p.opaque {
 			return false, false
 		}
@@ -1031,6 +1032,16 @@ func (p *astExtractor) checkRedirect(rd *syntax.Redirect) (isStdin bool, isDynam
 		p.failOpaque(say("uses an unsupported redirection operator"))
 		return false, false
 	}
+}
+
+// checkWritten judges the file of an output redirection, or of write_file and edit_file.
+func (p *astExtractor) checkWritten(w parsedWord, sensitive cardtext.Format) {
+	if isSensitiveControlPath(w.text) {
+		p.controlFile = true
+		p.failOpaque(sensitive.With(word(w.text)))
+		return
+	}
+	p.noteWrite(w)
 }
 
 func isDigit(s string) bool { return len(s) == 1 && s[0] >= '0' && s[0] <= '9' }

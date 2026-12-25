@@ -54,7 +54,14 @@ const (
 	BashApprovalToolBash        = "bash"
 	BashApprovalToolMonitor     = "monitor"
 	BashApprovalToolPodServices = "pod_services"
+	BashApprovalToolWriteFile   = "write_file"
+	BashApprovalToolEditFile    = "edit_file"
 )
+
+// IsFileWriteTool reports whether tool is judged by the file that it writes, not by a command.
+func IsFileWriteTool(tool string) bool {
+	return tool == BashApprovalToolWriteFile || tool == BashApprovalToolEditFile
+}
 
 // Sentinel errors returned by bash approval transitions.
 var (

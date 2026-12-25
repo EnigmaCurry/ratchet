@@ -47,12 +47,13 @@ type ParsedCommand struct {
 	single       bool            // one command and nothing else
 }
 
-// EvalRequest is passed to a Judge to decide whether a command may execute
-// immediately or must suspend for operator approval.
+// EvalRequest is passed to a Judge to decide whether a command, or a write of
+// write_file or edit_file, may execute immediately or must suspend for operator approval.
 type EvalRequest struct {
 	Command      string
+	Path         string // the file of write_file and edit_file, for which Command does not count
 	Cwd          string
-	Tool         string // "bash" | "monitor"
+	Tool         string // "bash" | "monitor" | "write_file" | "edit_file"
 	Background   bool
 	HumanStarted bool
 	Policy       model.PodBashApprovalPolicy
