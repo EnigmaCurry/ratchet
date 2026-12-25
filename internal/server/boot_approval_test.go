@@ -46,6 +46,12 @@ type bootFakeSandbox struct {
 	listed     bool  // ListWorkspaceDir was called
 	importErr  error // when set, the import fails with it at once
 	lateErr    error // when set, it does so after the extraction
+	removals   int   // RemovePodResources was called
+}
+
+func (f *bootFakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, volume bool) error {
+	f.removals++
+	return f.fakeSandbox.RemovePodResources(ctx, pod, volume)
 }
 
 func (f *bootFakeSandbox) KeepBootUnrun(context.Context, model.Pod) {

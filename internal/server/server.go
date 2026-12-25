@@ -4639,20 +4639,23 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	// One who has lost the Pod does not delete it, whatever the import failed of.
+	// One who has lost the Pod does not delete it, whatever the import failed of. Nor is it
+	// deleted when that cannot be checked.
 	var lost *accessLostError
-	leave := errors.As(err, &lost)
-	if rollbackOnErr && !leave && !errors.Is(err, model.ErrPodDeleted) {
+	var leave error // why it stays
+	if errors.As(err, &lost) {
+		leave = lost
+	}
+	if rollbackOnErr && leave == nil && !errors.Is(err, model.ErrPodDeleted) {
 		cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		var since *accessLostError
-		leave = errors.As(archive.stillOwner(cctx), &since)
+		leave = archive.stillOwner(cctx)
 		cancel()
-		if leave { // since the check above, perhaps
+		if leave != nil { // since the check above, perhaps
 			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
 		}
 	}
 	removed := false
-	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && !leave && held == turn {
+	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && leave == nil && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
 		removed = s.deletePodAndResources(dctx, pod) == nil
 		cancel()
@@ -4666,8 +4669,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	kept := archive.kept()
-	if rollbackOnErr && leave {
-		kept = " (The Pod was not removed: who began the restore may not do that any more.)" + kept
+	if rollbackOnErr && leave != nil {
+		why := "who began the restore may not do that any more"
+		if !errors.As(leave, new(*accessLostError)) {
+			why = "whether who began the restore may still do that could not be checked: " + leave.Error()
+		}
+		kept = " (The Pod was not removed: " + why + ".)" + kept
 	}
 	if errors.Is(err, model.ErrPodDeleted) {
 		kept = ""

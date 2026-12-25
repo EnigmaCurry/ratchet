@@ -1153,7 +1153,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   setting its owner saves meanwhile counts. An import that fails later leaves the
   settings in place, and its error names those it stored (not with
   `rollback_on_error`, which deletes the Pod, unless who began the import does not own
-  it any more: then it stays, and its owner is told so and what was stored). When the image with the packages
+  it any more, or that cannot be checked: then it stays, and its owner is told so and what was stored). When the image with the packages
   cannot be built, the files are restored but no restored script or service runs:
   the next start builds the image again and runs them. The answer says so in
   `warnings`, with the build error. The resource limits (CPU, memory) are applied
@@ -1216,7 +1216,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   also names the step.
 - **Pod deleted meanwhile:** the import answers `409`, at whatever step it was.
 - **Over the quota:** if the owner's quota does not let the Pod run, the import answers `429` and says so, and
-  `rollback_on_error` removes the Pod as after any other failure.
+  `rollback_on_error` removes the Pod as after any other failure of an import whose
+  requester still owns it.
 - **Parent-first restore:** real bots are recreated first (in `sort_order`),
   building the old→new `parent_bot_id` map; tasks restore second, remapping
   `parent_bot_id` through it.
