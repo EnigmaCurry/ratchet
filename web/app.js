@@ -35,6 +35,7 @@ import {
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
   leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, isFollowedName, dropFollowedName,
+  noteEvent, withEvents, latestAnswer,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -19204,12 +19205,12 @@ function syncPodSettingsHints() {
 
 // latestThen fetches a record from the server and then opens its dialog, so that it does not
 // show what this page happened to know. A record that is locked opens as it is known.
-async function latestThen(url, take, open) {
+async function latestThen(id, fields, url, take, open) {
   const root = $("#modal-root");
   const before = root && root.firstElementChild;
   const nth = (state.settingsAsked = (state.settingsAsked || 0) + 1);
   try {
-    take(await api(url));
+    take(await latestAnswer(id, fields, () => api(url)));
   } catch (e) {
     if (e.status !== 423) {
       toast(`The settings could not be loaded: ${e.message}`, "error");
@@ -19222,12 +19223,12 @@ async function latestThen(url, take, open) {
 
 function openPodSettings(pod, opts = {}) {
   const known = () => state.pods.find((x) => x.id === pod.id) || pod;
-  return latestThen(`/api/pods/${encodeURIComponent(pod.id)}`, (sent) => takeRecord(known(), sent, POD_FIELDS), () => openPodModal(known(), opts));
+  return latestThen(pod.id, POD_FIELDS, `/api/pods/${encodeURIComponent(pod.id)}`, (sent) => takeRecord(known(), sent, POD_FIELDS), () => openPodModal(known(), opts));
 }
 
 function openBotSettings(bot, podId, opts = {}) {
   const known = () => findBot(bot.id) || bot;
-  return latestThen(`/api/bots/${encodeURIComponent(bot.id)}`, (sent) => takeRecord(known(), sent, BOT_FIELDS), () => openBotModal(known(), podId, opts));
+  return latestThen(bot.id, BOT_FIELDS, `/api/bots/${encodeURIComponent(bot.id)}`, (sent) => takeRecord(known(), sent, BOT_FIELDS), () => openBotModal(known(), podId, opts));
 }
 
 // followOpenPodDialog shows in an open Pod dialog what the page knows of the Pod by now, but
@@ -22617,12 +22618,13 @@ async function togglePodSkill(podId, cb) {
   state.podSkillSaves = new Promise((resolve) => (done = resolve));
   try {
     await before;
-    const latest = await api(`/api/pods/${encodeURIComponent(podId)}`);
+    const url = `/api/pods/${encodeURIComponent(podId)}`;
+    const latest = await latestAnswer(podId, POD_FIELDS, () => api(url));
     const disabled = new Set(latest.disabled_skills || []);
     if (on) disabled.delete(name);
     else disabled.add(name);
-    await api(`/api/pods/${podId}`, { method: "PUT", body: { disabled_skills: [...disabled] } });
-    pod.disabled_skills = [...disabled];
+    const updated = await latestAnswer(podId, POD_FIELDS, () => api(url, { method: "PUT", body: { disabled_skills: [...disabled] } }), () => api(url));
+    pod.disabled_skills = (updated && updated.disabled_skills) || [...disabled];
     cb._shown = on;
     toast(on ? `Enabled ${name}` : `Disabled ${name}`, "ok");
   } catch (e) {
@@ -26095,10 +26097,15 @@ function clearBotHash() {
 async function refreshPods() {
   const nth = (state.podListsAsked = (state.podListsAsked || 0) + 1);
   try {
-    const data = await api("/api/pods");
+    const { answer: data, events } = await withEvents(() => api("/api/pods"));
     if (nth < state.podListShown) return; // an older list, with Pods that are gone
     state.podListShown = nth;
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
+    for (const p of state.pods) {
+      if (isPodLocked(p)) continue;
+      if (events.has(p.id)) takeRecord(p, events.get(p.id), POD_FIELDS);
+      for (const b of p.bots || []) if (events.has(b.id)) takeRecord(b, events.get(b.id), BOT_FIELDS);
+    }
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
     syncPodSettingsHints();
@@ -27232,10 +27239,8 @@ async function setBotArchived(botId, archived, opts = {}) {
   if (!bot) return;
   let updated = null;
   try {
-    updated = await api(`/api/bots/${encodeURIComponent(botId)}/archive`, {
-      method: "POST",
-      body: { archived: Boolean(archived) },
-    });
+    const url = `/api/bots/${encodeURIComponent(botId)}`;
+    updated = await latestAnswer(botId, BOT_FIELDS, () => api(`${url}/archive`, { method: "POST", body: { archived: Boolean(archived) } }), () => api(url));
   } catch (e) {
     toast(e.message, "error");
     return;
@@ -27583,7 +27588,8 @@ async function savePod(form) {
   try {
     if (podId) {
       delete body.slug;
-      const updated = await api(`/api/pods/${encodeURIComponent(podId)}`, { method: "PUT", body });
+      const url = `/api/pods/${encodeURIComponent(podId)}`;
+      const updated = await latestAnswer(podId, POD_FIELDS, () => api(url, { method: "PUT", body }), () => api(url));
       if (form && form.dataset) {
         delete form.dataset.fwApplyPending;
       }
@@ -27909,7 +27915,7 @@ async function onLatestBot(st, body) {
   if (!("disabled_skills" in body || "avatar_config" in body || followed)) return;
   const chosen = touched(st.form).some((el) => el.dataset.ratColor || /^(ge_|rat_|phosphor_)/.test(el.name) || el.id === "bot-rat-chest-svg");
   const known = st.form._botRecord;
-  const latest = await api(`/api/bots/${encodeURIComponent(st.botId)}`);
+  const latest = await latestAnswer(st.botId, BOT_FIELDS, () => api(`/api/bots/${encodeURIComponent(st.botId)}`));
   if ("disabled_skills" in body) body.disabled_skills = disabledSkills(st.form, latest.disabled_skills);
   if ("avatar_config" in body && (latest.avatar_config || "") !== (known.avatar_config || "")) {
     const [stored, was, shown, now] = [latest.avatar_config, known.avatar_config, st.saved.avatar_config, body.avatar_config].map(parseAvatarConfigObject);
@@ -27946,15 +27952,16 @@ async function runBotAutosave(st) {
   try {
     await onLatestBot(st, body);
     let updated;
+    const save = (sent) => latestAnswer(st.botId, BOT_FIELDS, () => api(`/api/bots/${st.botId}`, { method: "PUT", body: sent }), () => api(`/api/bots/${st.botId}`));
     try {
-      updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
+      updated = await save(body);
     } catch (e) {
       if (e && e.status === 409 && e.code === "cross_endpoint_confirmation_required") {
         const msg = now.task_share_parent_context
           ? "This encrypted Pod will send task prompts, MEMORY.md, and parent conversation history (snapshots and read_parent_history) to a different model endpoint.\n\nConfirm this change?"
           : "This encrypted Pod will send task prompts and MEMORY.md to a different model endpoint than this bot.\n\nConfirm this change?";
         if (confirm(msg)) {
-          updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body: { ...body, confirm_cross_endpoint: true } });
+          updated = await save({ ...body, confirm_cross_endpoint: true });
         } else {
           resetBotModelFields(st);
           if (botAutosave === st) setBotAutosaveStatus("Change cancelled");
@@ -30545,7 +30552,8 @@ async function resetBotModelToDefault(botId, purpose, btn) {
     } catch { /* fall back to local cache if GET fails */ }
     if (!currentBot) throw new Error("Bot not found");
     const body = buildResetBotModelPayload(currentBot, purpose);
-    const updated = await api(`/api/bots/${encodeURIComponent(botId)}`, { method: "PUT", body });
+    const url = `/api/bots/${encodeURIComponent(botId)}`;
+    const updated = await latestAnswer(botId, BOT_FIELDS, () => api(url, { method: "PUT", body }), () => api(url));
     const bot = findBot(botId);
     if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
     toast("Bot switched to Account Default model", "ok");
@@ -41622,6 +41630,7 @@ function handleSSEEvent(data) {
   } catch {
     return;
   }
+  if (ev && ["bot_created", "bot_updated", "pod_updated"].includes(ev.type)) noteEvent(ev.payload);
   switch (ev && ev.type) {
     case "connected":
       handleSSEConnected(ev);

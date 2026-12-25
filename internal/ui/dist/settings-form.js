@@ -32,6 +32,43 @@ export function takeRecord(record, sent, fields) {
   return record;
 }
 
+// The records of the events that came while an answer of the server was awaited, by id, for
+// each such wait. Without one nothing is kept: a Pod can be locked by then.
+const waits = new Set();
+
+// noteEvent is told of each event with a whole record. A part of one says nothing here.
+export function noteEvent(record) {
+  if (record && record.id && "created_at" in record) for (const events of waits) events.set(record.id, record);
+}
+
+// withEvents returns the answer of ask() and the last event of each record that came
+// meanwhile. The answer can be older than those: they come another way.
+export async function withEvents(ask) {
+  const events = new Map();
+  waits.add(events);
+  try {
+    return { answer: await ask(), events };
+  } finally {
+    waits.delete(events);
+  }
+}
+
+// latestAnswer returns the record id as ask() has it, a save or a fetch, or as it is by now
+// if someone else saved it meanwhile. Of an event that is not the same as the answer nobody
+// can tell whether it is older, so fetch() asks once more. An event that comes during a
+// fetch wins: if it was the older one, the event of the newer one is still to come.
+export async function latestAnswer(id, fields, ask, fetch = null) {
+  const { answer, events } = await withEvents(ask);
+  const event = events.get(id);
+  if (!event || !answer || settingsJSON(event, fields) === settingsJSON(answer, fields)) return answer;
+  if (!fetch) return event;
+  try {
+    return await latestAnswer(id, fields, fetch);
+  } catch {
+    return event; // the save itself went well
+  }
+}
+
 // settingsJSON is a record without what is no setting, to see whether one changed.
 export function settingsJSON(record, fields) {
   const skip = [...fields.live, ...fields.kept, "active_schedule_count", "sort_order"];

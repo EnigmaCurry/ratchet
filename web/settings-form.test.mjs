@@ -7,7 +7,7 @@ import vm from "node:vm";
 import * as settingsForm from "./settings-form.js";
 import { syncBashWritesNote } from "./bash-approval.js";
 
-const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug } = settingsForm;
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, noteEvent, withEvents, latestAnswer } = settingsForm;
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
@@ -367,9 +367,124 @@ test("what others save while a save is under way is shown when it has ended, als
   }
 });
 
+// late answers a save of this tab only after another tab saved more, with the events of both
+// in the order of saved (#252). It returns the requests.
+function late(p, theirs, saved = ["mine", "theirs"]) {
+  const asked = [];
+  const stored = { ...structuredClone(p.bot), created_at: "x" };
+  const store = (values) => { Object.assign(stored, values); return structuredClone(stored); };
+  p.api = async (_url, { body } = {}) => {
+    asked.push(body ? structuredClone(JSON.parse(JSON.stringify(body))) : "GET");
+    if (!body) return structuredClone(stored);
+    let answer;
+    for (const who of saved) {
+      const record = store(who === "mine" ? body : theirs);
+      if (who === "mine") answer = record;
+      noteEvent(record);
+      takeRecord(p.bot, record, BOT_FIELDS);
+      p.follow();
+    }
+    return answer;
+  };
+  return asked;
+}
+
+test("an answer that comes after a newer save of another tab does not hide that (#252)", async () => {
+  const p = tab({ ...EMPTY });
+  const asked = late(p, { env: { THEIRS: "1" } });
+  p.form.get("description").value = "mine";
+  await p.save();
+  assert.equal(p.form.get("env").value, "THEIRS=1");
+  assert.equal(p.form.get("description").value, "mine");
+  assert.deepEqual(p.bot.env, { THEIRS: "1" });
+  assert.deepEqual(asked, [{ description: "mine" }, "GET"]);
+  p.form.get("env").value += "\nMINE=1";
+  late(p, {}, ["mine"]);
+  await p.save();
+  assert.deepEqual(p.bot.env, { THEIRS: "1", MINE: "1" }, "nothing of theirs is lost");
+});
+
+test("the same field, saved by the other tab last, shows what is stored", async () => {
+  const p = tab({ ...EMPTY });
+  late(p, { description: "theirs" });
+  p.form.get("description").value = "mine";
+  await p.save();
+  assert.equal(p.form.get("description").value, "theirs");
+  await p.save();
+  assert.equal(p.bot.description, "theirs", "nor is it sent back");
+});
+
+test("a save that came last is shown at once, without another question", async () => {
+  for (const saved of [["mine"], ["theirs", "mine"]]) {
+    const p = tab({ ...EMPTY });
+    const asked = late(p, { env: { THEIRS: "1" } }, saved);
+    p.form.get("description").value = "mine";
+    await p.save();
+    assert.deepEqual(asked, [{ description: "mine" }]);
+    assert.equal(p.form.get("description").value, "mine");
+    assert.equal(p.form.get("env").value, saved.length > 1 ? "THEIRS=1" : "");
+  }
+});
+
+test("an answer is compared with the events that came while it was awaited", async () => {
+  const at = (v, more) => ({ id: "p1", created_at: "x", env: { V: v }, ...more });
+  const ask = (answer, ...events) => async () => { events.forEach(noteEvent); if (answer instanceof Error) throw answer; return answer; };
+  const latest = async (...asks) => (await latestAnswer("p1", POD_FIELDS, ...asks)).env.V;
+  noteEvent(at("before"));
+  assert.equal(await latest(ask(at("1")), ask(at("not asked"))), "1");
+  assert.equal(await latest(ask(at("1"), { id: "p1", env: {} }, at("other", { id: "p2" }))), "1", "a part of a record, another record");
+  assert.equal(await latest(ask(at("1"), at("1", { quota_cpu_cap: 2 })), ask(at("not asked"))), "1");
+  assert.equal(await latest(ask(at("1"), at("2")), ask(at("3"))), "3");
+  assert.equal(await latest(ask(at("1"), at("2")), ask(at("3"), at("4"))), "4", "saved again meanwhile");
+  assert.equal(await latest(ask(at("1"), at("2")), ask(new Error("offline"))), "2");
+  await assert.rejects(latest(ask(new Error("refused"), at("2")), ask(at("3"))), /refused/);
+  const { events } = await withEvents(ask(null, at("5")));
+  noteEvent(at("after"));
+  assert.equal(events.get("p1").env.V, "5", "nothing is kept once nobody waits");
+});
+
+test("a dialog and the list of Pods do not take an answer that is older than an event", async () => {
+  const newer = { id: "b1", created_at: "x", env: { NEW: "1" } };
+  const p = opener(async () => { noteEvent(newer); return { id: "b1", created_at: "x", env: {} }; });
+  await p.open();
+  assert.deepEqual(p.opened, [newer]);
+
+  let shown;
+  const page = {
+    withEvents, takeRecord, BOT_FIELDS, POD_FIELDS, state: {}, isPodLocked: (x) => Boolean(x.locked), nestedTasks: () => [], fetchMissingPodServices() { shown = structuredClone(page.state.pods); throw new Error("enough"); },
+    api: async () => {
+      noteEvent(newer);
+      for (const id of ["p1", "p2"]) noteEvent({ id, created_at: "x", env: { NEW: "1" } });
+      return [{ id: "p1", created_at: "x", env: {}, bots: [{ id: "b1", created_at: "x", env: {}, state: "thinking" }] }, { id: "p2", created_at: "x", env: {}, locked: true }];
+    },
+  };
+  for (const name of ["forgetFilesOfGonePods", "forgetPreviewOfGonePods", "syncPodSettingsHints", "applyBotState", "purgeLockedPodClientState", "rearmParkedFilesTilePreviews", "toast"]) page[name] = () => {};
+  vm.runInNewContext(`${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
+  await page.refresh();
+  assert.deepEqual(shown.map((x) => x.env), [{ NEW: "1" }, {}], "a locked Pod shows nothing");
+  assert.deepEqual(shown[0].bots, [{ ...newer, state: "thinking" }]);
+});
+
+test("a saved skill of a Pod does not hide what another tab saved after it", async () => {
+  const pod = { id: "p1", disabled_skills: [] };
+  let stored = { id: "p1", created_at: "x", disabled_skills: [] };
+  const p = {
+    latestAnswer, POD_FIELDS, state: { pods: [pod] }, toast() {}, api: async (_url, opts) => {
+      if (!opts) return stored;
+      const answer = { ...stored, disabled_skills: [...opts.body.disabled_skills] };
+      noteEvent(answer);
+      noteEvent(stored = { ...answer, disabled_skills: [...answer.disabled_skills, "theirs"] });
+      return answer;
+    },
+  };
+  vm.runInNewContext(`${fn("togglePodSkill")}\nglobalThis.toggle = togglePodSkill;`, p);
+  await p.toggle("p1", { value: "b", checked: false });
+  assert.deepEqual(pod.disabled_skills, ["b", "theirs"]);
+});
+
 // opener is a page whose dialogs open on what api answers.
 function opener(api) {
-  const p = { toasts: [], opened: [], state: {}, root: { firstElementChild: null }, $: () => p.root, api, toast: (m) => p.toasts.push(m), takeRecord, BOT_FIELDS, POD_FIELDS, bot: { id: "b1", env: {} }, findBot: () => p.bot, openBotModal: (b) => p.opened.push(structuredClone(b)) };
+  const p = { toasts: [], opened: [], state: {}, root: { firstElementChild: null }, $: () => p.root, api, toast: (m) => p.toasts.push(m), takeRecord, latestAnswer, BOT_FIELDS, POD_FIELDS, bot: { id: "b1", env: {} }, findBot: () => p.bot, openBotModal: (b) => p.opened.push(structuredClone(b)) };
   vm.runInNewContext(`${fn("latestThen")}\n${fn("openBotSettings")}\nglobalThis.open = () => openBotSettings(bot, "p1");`, p);
   return p;
 }
@@ -406,13 +521,14 @@ test("the settings of a bot or a Pod that exists are opened only that way", () =
   const calls = [...app.matchAll(/^.*\bopen(?:Bot|Pod)Modal\((?!null).*$/gm)].map((m) => m[0]).filter((line) => !/^function |htmlOnly: true/.test(line));
   assert.equal(calls.length, 2, calls.join("\n"));
   for (const line of calls) assert.match(line, /^  return latestThen\(/);
+  assert.match(fn("handleSSEEvent"), /"bot_updated", "pod_updated"\]\.includes\(ev\.type\)\) noteEvent\(ev\.payload\)/);
 });
 
 test("a click on a Pod's skill starts from the list of the server", async () => {
   let stored = ["a"];
   const sent = [];
   const p = {
-    state: { pods: [{ id: "p1", disabled_skills: [] }] }, toast() {}, api: async (_url, opts) => {
+    latestAnswer, POD_FIELDS, state: { pods: [{ id: "p1", disabled_skills: [] }] }, toast() {}, api: async (_url, opts) => {
       if (!opts) return { disabled_skills: [...stored] };
       sent.push(stored = [...opts.body.disabled_skills]);
       return {};

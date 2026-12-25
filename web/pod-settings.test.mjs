@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import { bashApprovalPolicyToSave } from "./bash-approval.js";
-import { leaveOutUnchanged } from "./settings-form.js";
+import { leaveOutUnchanged, latestAnswer, noteEvent, POD_FIELDS } from "./settings-form.js";
 import { sandboxImageRequestValue } from "./sandboximage.js";
 
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
@@ -35,7 +35,7 @@ function dialog(pod = POD) {
   const page = {
     sent: [], fail: null, form, policies, state: { pods: [structuredClone(pod)] },
     FormData: class { get(name) { return fields[name] ? fields[name].value ?? null : null; } },
-    $: () => null, isAdmin: () => true, isPodLocked: () => false, isPodOwner: () => true, sandboxImageRequestValue, bashApprovalPolicyToSave, leaveOutUnchanged,
+    $: () => null, isAdmin: () => true, isPodLocked: () => false, isPodOwner: () => true, sandboxImageRequestValue, bashApprovalPolicyToSave, leaveOutUnchanged, latestAnswer, POD_FIELDS,
     kvToObj: (v) => Object.fromEntries(v.split("\n").filter(Boolean).map((l) => l.split("="))),
     collectPodFirewallDraftFromDOM: () => ({ mode: policies["#pod-firewall-mode-select"].value }), validatePodFirewallDraft: (policy) => ({ ok: true, policy }),
     canonicalizePodEgressPolicyForDiff: (p) => p,
@@ -117,6 +117,23 @@ test("a setting whose save failed is sent again, also when it is as it was", asy
   d.form.fields.cpu_limit.value = "2";
   d.policies["#pod-ba-mode-select"].value = POD.bash_approval_policy;
   assert.deepEqual(await d.saved(), { cpu_limit: 2, bash_approval_policy: POD.bash_approval_policy });
+});
+
+test("an answer that comes after a newer save of another window does not hide that (#252)", async () => {
+  const d = dialog();
+  const theirs = { mode: "off", timeout_hours: 1, rules: [] };
+  let stored = { ...POD, created_at: "x" };
+  d.api = async (_url, opts) => {
+    if (!opts) return stored;
+    const answer = { ...stored, ...opts.body };
+    noteEvent(answer);
+    noteEvent(stored = { ...answer, bash_approval_policy: theirs });
+    return answer;
+  };
+  d.policies["#pod-firewall-mode-select"].value = "offline";
+  await d.save();
+  assert.deepEqual(d.state.pods[0].bash_approval_policy, theirs);
+  assert.deepEqual(d.state.pods[0].egress_policy, { mode: "offline" });
 });
 
 test("a firewall policy that was not applied is sent again, and the Pods are read again", async () => {
