@@ -163,6 +163,23 @@ func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err er
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM store_migrations WHERE name = ?)`, migrationScrub).Scan(&scrubbed); err != nil || scrubbed {
 		return false, err
 	}
+	// Before it as well as after it, and also if it failed: on a full disk its log otherwise
+	// keeps the space that it took, for as long as the server runs or longer. That log can only
+	// be emptied while the database file has room for what is new in it, so none may be left
+	// to add when the rewrite takes the last space.
+	emptyLog := func() error {
+		var busy, frames, copied int
+		if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied); err != nil {
+			return fmt.Errorf("store: empty the log of the database: %w", err)
+		}
+		if busy != 0 {
+			return errors.New("store: another process uses the database, so its log is not emptied")
+		}
+		return nil
+	}
+	if err := emptyLog(); err != nil {
+		return false, err
+	}
 	log.Printf("ratchet: rewriting the database once, to remove old copies of secrets that were stored in plain")
 	rows, err := conn.QueryContext(ctx, `VACUUM`) // as a query, or the log calls it a write that waits
 	if err == nil {
@@ -170,18 +187,16 @@ func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err er
 		err = rows.Err()
 		rows.Close()
 	}
-	// Also if that failed: on a full disk the log otherwise keeps the space that it took,
-	// about the size of the database, for as long as the server runs.
-	var busy, frames, copied int
-	cerr := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied)
 	if err != nil {
-		return false, fmt.Errorf("store: rewrite the database: %w", err)
+		err = fmt.Errorf("store: rewrite the database: %w", err)
 	}
-	if cerr != nil {
-		return false, fmt.Errorf("store: empty the log of the database: %w", cerr)
+	if lerr := emptyLog(); err == nil {
+		err = lerr
+	} else if lerr != nil {
+		err = fmt.Errorf("%w; %w", err, lerr)
 	}
-	if busy != 0 {
-		return false, errors.New("store: another process uses the database, so its log is not emptied")
+	if err != nil {
+		return false, err
 	}
 	_, err = conn.ExecContext(ctx, `INSERT INTO store_migrations (name, applied_at) VALUES (?, ?)`, migrationScrub, toNanos(nowUTC()))
 	return err == nil, err
