@@ -839,7 +839,7 @@ environment of the bots of deleted plain Pods.
 
 ## Webhooks without a secret
 
-Until 2026-12-25 a webhook could be created without a secret. The form in the web UI said
+In older versions a webhook could be created without a secret. The form in the web UI said
 that one would be generated if the field was empty, but none was. In mode HMAC-SHA256 anyone
 who knew the address could then sign a request and give the bot a prompt; in mode bearer
 token no delivery was accepted.
@@ -860,7 +860,7 @@ For each of them:
 
 ## Webhooks with an unknown mode
 
-Until 2026-12-25 the API stored any `secret_mode`. A webhook with another one than `bearer` or
+In older versions the API stored any `secret_mode`. A webhook with another one than `bearer` or
 `hmac_sha256` never accepted a delivery, and still answers `401` to each. Now such a mode is
 refused with `400`, and the log of each start and `ratchet doctor` name the enabled webhooks
 that have one. Choose the mode that the sender uses: **Edit** in the **Webhooks** tab of the
@@ -868,7 +868,7 @@ Pod, or `PUT /api/webhooks/<id>` with `{"secret_mode": "hmac_sha256"}`.
 
 ## Webhooks with a short secret
 
-Until 2026-12-25 a secret could have any length. Now a new or changed one needs at least 16
+In older versions a secret could have any length. Now a new or changed one needs at least 16
 characters, or it is refused with `400`. Each letter, digit or sign counts as one, also one
 such as `é` (Unicode code points, not bytes). Spaces and invisible characters at the start
 and the end do not count, so a secret of only those is refused too.
