@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -487,8 +488,23 @@ func TestLoopsCarryTheFolderOver(t *testing.T) {
 	}
 }
 
+// cpuTime is what this process has used: unlike the clock, it does not go on while other
+// programs have the CPU.
+func cpuTime(t *testing.T) time.Duration {
+	t.Helper()
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
 // TestManyFoldersAreReadFast: folders, passes and redirections multiply.
 func TestManyFoldersAreReadFast(t *testing.T) {
+	limit := 2 * time.Second
+	if raceDetector {
+		limit *= 5 // which makes this code about that much slower
+	}
 	cds := ""
 	for i := range 64 {
 		cds += fmt.Sprintf("cd /w%d; ", i)
@@ -498,11 +514,11 @@ func TestManyFoldersAreReadFast(t *testing.T) {
 		"for i in 1; do " + strings.Repeat("cd a; ", 300) + strings.Repeat("echo x > /a/b; ", 300) + " done; git status",
 		"for i in 1; do " + cds + strings.Repeat("cd a/b/c/../..; ", 400) + "echo x > config; done; git status",
 	} {
-		at := time.Now()
-		if d := judgeIn(t, cmd, "", nil, nil); time.Since(at) > 2*time.Second {
-			t.Errorf("%s after %s: %.80q", d.Action, time.Since(at), cmd)
+		at := cpuTime(t)
+		if d, took := judgeIn(t, cmd, "", nil, nil), cpuTime(t)-at; took > limit {
+			t.Errorf("%s after %s of CPU time: %.80q", d.Action, took, cmd)
 		} else {
-			t.Logf("%s after %s: %s", d.Action, time.Since(at), d.Reason)
+			t.Logf("%s after %s of CPU time: %s", d.Action, took, d.Reason)
 		}
 	}
 }
