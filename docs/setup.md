@@ -476,10 +476,19 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   such a file puts a Pod whose mode was never set in mode `all`, and says so.
 - **Upgrade notes, stored secrets**: the first start encrypts image API keys, webhook
   secrets and the push keys of devices with `<DataDir>/auth/secrets.key`, as the keys of
-  LLM endpoints are already, and then writes the database anew to remove the plain copies.
-  That needs free space of up to about twice the size of `ratchet.db`; without it, the log
-  has a warning and the next start tries again. **Back up `auth/secrets.key` together with
-  the database:** without it the server does not start. Older backups still hold the
+  LLM endpoints are already, and then writes the database anew, once, to remove plain
+  copies, also those of secrets that you replaced or deleted before.
+  - Ratchet cannot be reached meanwhile. With 200,000 messages of about 1 KB (a database of
+    541 MiB) the first start took 7.8 seconds, about 6 of them for this.
+  - It needs free space of up to about twice the size of `ratchet.db`, in that example
+    952 MiB (1.8 times) at the peak: 474 MiB in SQLite's folder for temporary files
+    (`SQLITE_TMPDIR`, `TMPDIR`, or else `/var/tmp`) and 478 MiB beside the database. It took
+    45 MiB of memory. Without the space the server starts all the same, with a warning in the
+    log, and the next start tries again.
+  - **Back up `auth/secrets.key` together with the database:** without it the server does not
+    start (see [Lost secrets key](#lost-secrets-key)).
+
+  Older backups still hold the
   plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
   them again and pair devices again.
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own

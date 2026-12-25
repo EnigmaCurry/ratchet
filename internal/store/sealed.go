@@ -82,9 +82,9 @@ func (s *SQLiteStore) unseal(value *string, aad []byte) bool {
 	return err == nil
 }
 
-// migrationScrub is in store_migrations from when plain secrets are sealed until
-// ScrubSealedSecrets has removed what is left of them.
-const migrationScrub = "scrub_sealed_secrets_pending"
+// migrationScrub is in store_migrations once ScrubSealedSecrets has removed what is left of
+// plain secrets, until SealStoredSecrets finds another one.
+const migrationScrub = "scrub_plain_secrets"
 
 // SealStoredSecrets seals the secrets that an older version has stored in plain, each table
 // in a transaction: cut at any point, a row has its secret either way, and the next start
@@ -134,7 +134,7 @@ func (s *SQLiteStore) SealStoredSecrets(ctx context.Context) (sealed, unreadable
 				}
 			}
 			if len(changes) > 0 {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO store_migrations (name, applied_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING`, migrationScrub, toNanos(nowUTC())); err != nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM store_migrations WHERE name = ?`, migrationScrub); err != nil {
 					return err
 				}
 			}
@@ -149,19 +149,21 @@ func (s *SQLiteStore) SealStoredSecrets(ctx context.Context) (sealed, unreadable
 }
 
 // ScrubSealedSecrets removes what is left in the database file and its log of secrets that
-// SealStoredSecrets has sealed: SQLite only marks as free where a value was. It writes the
-// database anew, which needs free space of up to twice its size, and does nothing if there is
-// nothing left to do. If it fails, the next start tries again.
+// were stored in plain: SQLite only marks as free where a value was. As that is so too of
+// those that an older version has replaced or deleted, it does it once for every database, and
+// again after SealStoredSecrets has sealed any. It writes the database anew, which needs free
+// space of up to twice its size. If it fails, the next start tries again.
 func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
-	var pending int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM store_migrations WHERE name = ?`, migrationScrub).Scan(&pending); err != nil || pending == 0 {
+	var scrubbed bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM store_migrations WHERE name = ?)`, migrationScrub).Scan(&scrubbed); err != nil || scrubbed {
 		return false, err
 	}
+	log.Printf("ratchet: rewriting the database once, to remove old copies of secrets that were stored in plain")
 	rows, err := conn.QueryContext(ctx, `VACUUM`) // as a query, or the log calls it a write that waits
 	if err == nil {
 		rows.Next()
@@ -181,7 +183,7 @@ func (s *SQLiteStore) ScrubSealedSecrets(ctx context.Context) (done bool, err er
 	if busy != 0 {
 		return false, errors.New("store: another process uses the database, so its log is not emptied")
 	}
-	_, err = conn.ExecContext(ctx, `DELETE FROM store_migrations WHERE name = ?`, migrationScrub)
+	_, err = conn.ExecContext(ctx, `INSERT INTO store_migrations (name, applied_at) VALUES (?, ?)`, migrationScrub, toNanos(nowUTC()))
 	return err == nil, err
 }
 

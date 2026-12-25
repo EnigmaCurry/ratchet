@@ -20,10 +20,12 @@ func TestScrubOnFullDisk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(exe, "-test.v", "-test.run=^TestScrubOnFullDisk$")
-		cmd.Env = append(os.Environ(), "RATCHET_TEST_FULL_DISK="+filepath.Join(t.TempDir(), "r.db"))
-		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS") {
-			t.Fatalf("%v\n%s", err, out)
+		for _, name := range []string{"seal.db", "forget.db"} {
+			cmd := exec.Command(exe, "-test.v", "-test.run=^TestScrubOnFullDisk$")
+			cmd.Env = append(os.Environ(), "RATCHET_TEST_FULL_DISK="+filepath.Join(t.TempDir(), name))
+			if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS") {
+				t.Errorf("%s: %v\n%s", name, err, out)
+			}
 		}
 		return
 	}
@@ -39,6 +41,11 @@ func TestScrubOnFullDisk(t *testing.T) {
 	s, _ := keyed(t, path)
 	if _, err := s.db.Exec(`CREATE TABLE filler AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 4000) SELECT randomblob(2000) FROM n`); err != nil {
 		t.Fatal(err)
+	}
+	check := func() { checkOldRows(t, s) }
+	if filepath.Base(path) == "forget.db" { // nothing to seal, but something to remove
+		forgetOldRows(t, s)
+		check = func() {}
 	}
 	if _, _, err := s.SealStoredSecrets(t.Context()); err != nil {
 		t.Fatal(err)
@@ -68,14 +75,14 @@ func TestScrubOnFullDisk(t *testing.T) {
 	if n := size(path + "-wal"); n != 0 {
 		t.Errorf("the log keeps %d bytes", n)
 	}
-	checkOldRows(t, s)
+	check()
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatal(err)
 	}
 	if done, err := s.ScrubSealedSecrets(t.Context()); !done || err != nil {
 		t.Errorf("with room again: %v, %v", done, err)
 	}
-	checkOldRows(t, s)
+	check()
 	if n := plainIn(t, path); n != 0 {
 		t.Errorf("%d plain secrets are left", n)
 	}

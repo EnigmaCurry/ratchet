@@ -3,7 +3,6 @@ package store
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -75,6 +74,16 @@ func oldDatabase(t testing.TB, path string) {
 	}
 	for _, q := range []string{`DELETE FROM user_settings WHERE user >= ?`, `DELETE FROM webhooks WHERE id >= ?`, `DELETE FROM push_devices WHERE id >= ?`} {
 		run(q, fmt.Sprintf("id%04d", oldRows))
+	}
+}
+
+// forgetOldRows deletes or replaces the secrets of oldDatabase, as an older version does.
+func forgetOldRows(t testing.TB, s *SQLiteStore) {
+	t.Helper()
+	for _, q := range []string{`UPDATE user_settings SET image_api_key = ''`, `DELETE FROM webhooks`, `DELETE FROM push_devices`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -292,9 +301,6 @@ func TestSealStoredSecrets(t *testing.T) {
 		t.Fatalf("%d plain secrets in the old database", n)
 	}
 	s, _ := keyed(t, path)
-	if err := s.db.QueryRow(`SELECT 1 FROM store_migrations WHERE name = ?`, migrationScrub).Scan(new(int)); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
 	checkOldRows(t, s) // plain ones can be read as well
 	if sealed, unreadable, err := s.SealStoredSecrets(ctx); sealed != 4*oldRows || unreadable != 0 || err != nil {
 		t.Fatalf("sealed %d, unreadable %d, %v", sealed, unreadable, err)
@@ -335,6 +341,33 @@ func TestSealStoredSecrets(t *testing.T) {
 		t.Errorf("read-only: %+v, %v", us, err)
 	}
 	ro.Close()
+}
+
+// TestScrubOfReplacedSecrets: what is left of plain secrets that were replaced or deleted
+// before the first start of this version is removed as well, although none is left to seal,
+// and that is done once.
+func TestScrubOfReplacedSecrets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "r.db")
+	oldDatabase(t, path)
+	s, _ := keyed(t, path)
+	forgetOldRows(t, s)
+	s.Close()
+	if plainIn(t, path) == 0 {
+		t.Fatal("nothing is left of the plain secrets")
+	}
+	for start := range 3 {
+		s, _ := keyed(t, path)
+		if sealed, _, err := s.SealStoredSecrets(t.Context()); sealed != 0 || err != nil {
+			t.Errorf("start %d: sealed %d, %v", start, sealed, err)
+		}
+		if done, err := s.ScrubSealedSecrets(t.Context()); done != (start == 0) || err != nil {
+			t.Errorf("start %d: %v, %v", start, done, err)
+		}
+		if n := plainIn(t, path); n != 0 {
+			t.Errorf("start %d: %d plain secrets are left in the files", start, n)
+		}
+		s.Close()
+	}
 }
 
 // TestSealingSurvivesKill: a server that is killed while it seals loses no secret, and the

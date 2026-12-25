@@ -138,16 +138,16 @@ func main() {
 		log.Fatalf("ratchet: %v", serr)
 	default:
 		if n > 0 {
-			log.Printf("ratchet: sealed %d stored secret(s) with the secrets key file; rewriting the database to remove their old copies", n)
+			log.Printf("ratchet: sealed %d stored secret(s) with the secrets key file", n)
 		}
 		if unreadable > 0 {
 			log.Printf("ratchet [WARN] %d stored image API key(s), webhook secret(s) or push key(s) do not open with the secrets key file: restore the right file, or enter them again", unreadable)
 		}
 	}
 	if done, serr := st.ScrubSealedSecrets(context.Background()); serr != nil {
-		log.Printf("ratchet [WARN] old copies of secrets that are sealed now can remain in the database file; the next start tries again: %v", serr)
+		log.Printf("ratchet [WARN] old copies of secrets that were stored in plain can remain in the database file; the next start tries again: %v", serr)
 	} else if done {
-		log.Printf("ratchet: removed the old copies of sealed secrets from the database file")
+		log.Printf("ratchet: the database is rewritten")
 	}
 
 	vt := vault.New()
