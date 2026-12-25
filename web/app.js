@@ -19238,7 +19238,13 @@ function followOpenPodDialog() {
   const pod = form && form._podSeen && state.pods.find((x) => x.id === form.dataset.podId);
   if (!pod) return;
   showDialogName(form, "Pod", pod.display_name || pod.slug);
-  if (isPodLocked(pod) || isPodLocked(form._podSeen)) return;
+  if (isPodLocked(pod) || isPodLocked(form._podSeen)) {
+    // Of a locked Pod only the name is known.
+    const name = form.querySelector('[name="display_name"]');
+    const now = pod.display_name || "";
+    if (name && name.value !== now && name !== document.activeElement && !touched(form).includes(name)) name.value = name.defaultValue = name._shown = now;
+    return;
+  }
   if (!form._podWaits && settingsJSON(pod, POD_FIELDS) === settingsJSON(form._podSeen, POD_FIELDS)) return;
   const fresh = document.createElement("template");
   fresh.innerHTML = openPodModal(pod, { htmlOnly: true });

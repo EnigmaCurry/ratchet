@@ -285,13 +285,30 @@ test("nor is it sent again from a dialog that was closed", async () => {
   assert.deepEqual(p.sent, [{ disabled_skills: ["unlisted", "more", "s1"] }]);
 });
 
-test("the heading of a Pod's dialog follows its name, also of a locked Pod", () => {
-  const form = formOf();
+test("the heading and the name field of a Pod's dialog follow its name, also of a locked Pod", () => {
+  const form = formOf(text("display_name", "Look"));
+  noteShown(form);
   form.dataset.podId = "p1";
   form._podSeen = {};
-  const p = { ...settingsForm, $: () => ({ querySelector: () => form }), state: { pods: [{ id: "p1", slug: "look", display_name: "A & <b>" }] }, isPodLocked: () => true };
-  vm.runInNewContext(`${fn("showDialogName")}\n${fn("followOpenPodDialog")}\nfollowOpenPodDialog();`, p);
+  const pod = { id: "p1", slug: "look", display_name: "A & <b>" };
+  const p = { ...settingsForm, document: { activeElement: null }, $: () => ({ querySelector: () => form }), state: { pods: [pod] }, isPodLocked: () => true };
+  vm.runInNewContext(`${fn("showDialogName")}\n${fn("followOpenPodDialog")}\nglobalThis.follow = followOpenPodDialog;`, p);
+  const name = form.get("display_name");
+  p.follow();
   assert.equal(form.title.textContent, "Pod · A & <b>");
+  assert.equal(name.value, "A & <b>");
+  assert.deepEqual(touched(form), []);
+  p.document.activeElement = name;
+  pod.display_name = "B";
+  p.follow();
+  assert.equal(name.value, "A & <b>", "the caret is in it");
+  p.document.activeElement = null;
+  p.follow();
+  assert.equal(name.value, "B");
+  name.value = "mine";
+  pod.display_name = "C";
+  p.follow();
+  assert.equal(name.value, "mine");
   assert.doesNotMatch(app, /openModal\([^\n]*`(?:Pod|Bot) · \$\{esc\(/, "openModal escapes the title itself");
 });
 
