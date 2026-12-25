@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -194,39 +195,77 @@ func (s *SQLiteStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID s
 	return out, rows.Err()
 }
 
-// UpdateLLMEndpoint updates mutable fields of an endpoint owned by ep.OwnerUserID.
-func (s *SQLiteStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
-	ep.ID = strings.TrimSpace(ep.ID)
-	ep.OwnerUserID = strings.TrimSpace(ep.OwnerUserID)
-	ep.Name = strings.TrimSpace(ep.Name)
-	ep.BaseURL = strings.TrimRight(strings.TrimSpace(ep.BaseURL), "/")
-	if ep.ID == "" || ep.OwnerUserID == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint id and owner_user_id must not be empty")
-	}
-	if ep.Name == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint name must not be empty")
-	}
-	if ep.BaseURL == "" {
-		return model.LLMEndpoint{}, fmt.Errorf("store: endpoint base_url must not be empty")
-	}
-	if strings.TrimSpace(ep.APIType) == "" {
-		ep.APIType = model.LLMAPITypeOpenAIChat
-	}
-	ep.UpdatedAt = nowUTC()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_endpoints SET name=?, api_type=?, base_url=?, api_key_enc=?, api_key_hint=?, headers_enc=?, header_names_json=?, max_concurrent=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
-		ep.Name, ep.APIType, ep.BaseURL, ep.APIKeyEnc, ep.APIKeyHint,
-		ep.HeadersEnc, marshalStringSlice(ep.HeaderNames),
-		ep.MaxConcurrent, boolInt(ep.Enabled), toNanos(ep.UpdatedAt),
-		ep.ID, ep.OwnerUserID,
-	)
+// EditLLMEndpoint writes the settings of an endpoint that edit names, as model.Store says.
+func (s *SQLiteStore) EditLLMEndpoint(ctx context.Context, ownerUserID, id string, edit func(current model.LLMEndpoint) (model.LLMEndpointChange, error)) (before, after model.LLMEndpoint, err error) {
+	ownerUserID, id = strings.TrimSpace(ownerUserID), strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return model.LLMEndpoint{}, err
+		return before, after, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.LLMEndpoint{}, ErrNotFound
+	defer tx.Rollback()
+	read := func(ep *model.LLMEndpoint) error {
+		err := scanLLMEndpoint(tx.QueryRowContext(ctx, `SELECT `+llmEndpointColumns+` FROM llm_endpoints WHERE id = ? AND owner_user_id = ?`, id, ownerUserID), ep)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
 	}
-	return s.GetLLMEndpointForOwner(ctx, ep.OwnerUserID, ep.ID)
+	if err := read(&before); err != nil {
+		return before, after, err
+	}
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	if c.Name != nil {
+		name := strings.TrimSpace(*c.Name)
+		if name == "" {
+			return before, after, fmt.Errorf("store: endpoint name must not be empty")
+		}
+		columns.set("name", name)
+	}
+	if c.APIType != nil {
+		columns.set("api_type", cmp.Or(strings.TrimSpace(*c.APIType), model.LLMAPITypeOpenAIChat))
+	}
+	if c.BaseURL != nil {
+		baseURL := strings.TrimRight(strings.TrimSpace(*c.BaseURL), "/")
+		if baseURL == "" {
+			return before, after, fmt.Errorf("store: endpoint base_url must not be empty")
+		}
+		columns.set("base_url", baseURL)
+	}
+	if c.APIKey != nil {
+		columns.set("api_key_enc", c.APIKey.Enc)
+		columns.set("api_key_hint", c.APIKey.Hint)
+	}
+	if c.Headers != nil {
+		columns.set("headers_enc", c.Headers.Enc)
+		columns.set("header_names_json", marshalStringSlice(c.Headers.Names))
+	}
+	setIf(&columns, "max_concurrent", c.MaxConcurrent)
+	setBoolIf(&columns, "enabled", c.Enabled)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	columns.set("updated_at", toNanos(nowUTC()))
+	if err := columns.update(ctx, tx, "llm_endpoints", id); err != nil {
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
+}
+
+// UpdateLLMEndpoint writes all settings of an endpoint. For tests; see EditLLMEndpoint.
+func (s *SQLiteStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
+	_, ep, err := s.EditLLMEndpoint(ctx, ep.OwnerUserID, ep.ID, func(model.LLMEndpoint) (model.LLMEndpointChange, error) {
+		return model.LLMEndpointChange{Name: &ep.Name, APIType: &ep.APIType, BaseURL: &ep.BaseURL, APIKey: &model.SealedAPIKey{Enc: ep.APIKeyEnc, Hint: ep.APIKeyHint},
+			Headers: &model.SealedHeaders{Enc: ep.HeadersEnc, Names: ep.HeaderNames}, MaxConcurrent: &ep.MaxConcurrent, Enabled: &ep.Enabled}, nil
+	})
+	return ep, err
 }
 
 // UpdateLLMEndpointTestResult records the outcome of the latest endpoint test.

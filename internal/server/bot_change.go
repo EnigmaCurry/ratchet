@@ -55,6 +55,11 @@ func named[T comparable](change **T, found, want T) {
 	}
 }
 
+// errChangedMeanwhile: of two settings that belong together, such as an address and its key,
+// a request changes one, and someone else has stored another value of the other since the
+// request found it. Together they would be a pair that nobody asked for.
+var errChangedMeanwhile = errors.New("the settings were changed meanwhile; load them again and retry")
+
 // botModels are the settings of a bot that evaluateCrossEndpointPolicy judges together.
 type botModels struct {
 	llm, task string

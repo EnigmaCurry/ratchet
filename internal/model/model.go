@@ -1873,7 +1873,8 @@ type Store interface {
 	GetLLMEndpoint(ctx context.Context, id string) (LLMEndpoint, error)
 	GetLLMEndpointForOwner(ctx context.Context, ownerUserID, id string) (LLMEndpoint, error)
 	ListLLMEndpointsByOwner(ctx context.Context, ownerUserID string) ([]LLMEndpoint, error)
-	UpdateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)
+	// EditLLMEndpoint writes the settings that edit names, and no others, as EditPod does.
+	EditLLMEndpoint(ctx context.Context, ownerUserID, id string, edit func(current LLMEndpoint) (LLMEndpointChange, error)) (before, after LLMEndpoint, err error)
 	UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error
 	DeleteLLMEndpoint(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	CreateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)

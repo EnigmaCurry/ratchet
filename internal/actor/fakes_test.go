@@ -1617,16 +1617,8 @@ func (s *fakeStore) ListLLMEndpointsByOwner(ctx context.Context, ownerUserID str
 	return out, nil
 }
 
-func (s *fakeStore) UpdateLLMEndpoint(ctx context.Context, ep model.LLMEndpoint) (model.LLMEndpoint, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.llmEndpoints[ep.ID]
-	if !ok || cur.OwnerUserID != ep.OwnerUserID {
-		return model.LLMEndpoint{}, errFakeNotFound
-	}
-	ep.HasAPIKey = ep.APIKeyEnc != ""
-	s.llmEndpoints[ep.ID] = ep
-	return ep, nil
+func (s *fakeStore) EditLLMEndpoint(context.Context, string, string, func(model.LLMEndpoint) (model.LLMEndpointChange, error)) (before, after model.LLMEndpoint, err error) {
+	return before, after, errFakeNotFound
 }
 
 func (s *fakeStore) UpdateLLMEndpointTestResult(ctx context.Context, id, status, errMsg string, at time.Time) error {
