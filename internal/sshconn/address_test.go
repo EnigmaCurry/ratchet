@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAddress(t *testing.T) {
@@ -56,8 +58,14 @@ func TestPublicError(t *testing.T) {
 		{" " + address, fmt.Errorf("x: %w", request), ""},
 		{address, said, ""},
 		{address, errors.Join(errors.New("other"), fmt.Errorf("x: %w", said)), ""},
-		{address, errors.New("400: no /secret/v1/models or /secret/x"), "400: no /…/models or /…/x"},
+		{address, errors.New("400: no /secret/v1/models or /secret/x"), "400: no /…/v1/models or /…/x"},
 		{address, errors.New("400: bad prompt"), "400: bad prompt"},
+		{"ssh://hidden@home:9/secretpath/v1", errors.New(`no {"p":"\/secretpath\/v1"} for hidden@home, %2Fsecretpath%2fv1, %252FSecretPath, secretpath, /home/HIDDEN/x`),
+			`no {"p":"/…\/v1"} for …@home, /…%2fv1, /…, …, /home/…/x`},
+		{"ssh://al@home/a/b%20c/é", errors.New(`also /a/b c/é, %2Fa%2Fb%20c%2F%C3%A9, b%20c or \u00e9 of AL, not a car`), `also /…, /…, … or … of …, not … car`},
+		{"ssh://hid@home/hidden", errors.New("no hidden for hid"), "no … for …"},
+		{"ssh://home/a", errors.New(`/api /a %2Fa %2Fapi`), `/api /… /… %2Fapi`},
+		{"ssh://al@home", errors.New(`al al, also %61l, %2Fhome%2Fal%2Fx \nal \u002fal real`), `… …, also …, %2Fhome%2F…%2Fx \n… \u002f… real`},
 		{"ssh://home/v1", errors.New("404: no /v1/models"), "404: no /v1/models"},
 		{"ssh://home", errors.New("404: no /v1/models"), "404: no /v1/models"},
 		{"http://home/secret", request, request.Error()},
@@ -73,5 +81,39 @@ func TestPublicError(t *testing.T) {
 	}
 	if text := PublicError(address, said).Error(); text == said.Error() || !errors.Is(said, io.ErrUnexpectedEOF) {
 		t.Errorf("%q", text)
+	}
+}
+
+// TestPublicErrorIsBounded: an address or an answer of any length ends no process and takes no
+// long time. What is too long to be searched is not shown.
+func TestPublicErrorIsBounded(t *testing.T) {
+	general := errNoDetails.Error()
+	long := func(address string) string { return address + strings.Repeat("x", MaxURL-len(address)) }
+	parts := "me@home/" + strings.Repeat("ab%/", MaxURL)[:MaxURL-len("me@home/")-1] + "z"
+	answer := func(text string, size int) string { return strings.Repeat(text, size/len(text)+1)[:size] }
+	for name, c := range map[string]struct {
+		address, answer string
+		general         bool
+	}{
+		"longest address":           {long("me@home/"), "414: /" + long("me@home/")[len("me@home/"):], false},
+		"longer address":            {long("me@home/") + "x", "414", true},
+		"address for no expression": {"me@home/" + strings.Repeat("🙂", 125000), "414", true},
+		"longest answer":            {"me@home/secret", answer("secret me ", maxAnswer), false},
+		"longer answer":             {"me@home/secret", answer("secret me ", maxAnswer+1), true},
+		"huge answer":               {"me@home/" + strings.Repeat("h", 200), answer("h", 10<<20), true},
+		"both, one word":            {long("me@home/"), answer("x", maxAnswer), false},
+		"both, percent signs":       {long("me@home/"), answer("%25", maxAnswer), false},
+		"both, many parts":          {parts, answer("/ab%25", maxAnswer), false},
+	} {
+		began := time.Now()
+		got := PublicError("ssh://"+c.address, errors.New(c.answer)).Error()
+		took := time.Since(began)
+		t.Logf("%s: %v", name, took)
+		if (got == general) != c.general || strings.Contains(got, "secret") || took > 10*time.Second {
+			t.Errorf("%s: %v, %.80q", name, took, got)
+		}
+	}
+	if text, err := hideAddress("me@home/"+strings.Repeat("🙂", 125000), "414"); err == nil {
+		t.Errorf("%.80q", text)
 	}
 }

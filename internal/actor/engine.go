@@ -110,7 +110,11 @@ type Engine struct {
 	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
 	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
 	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	executing map[string]bool               // approval ID -> this process runs its command, or stores its output
+	// cancelMu is held for each change of cancels, together with mu, and alone by StopBot:
+	// a loop that ends holds mu while it reads the database, and that can be the wait that
+	// Stop is to end.
+	cancelMu  sync.Mutex
+	executing map[string]bool // approval ID -> this process runs its command, or stores its output
 	// failedEvents has the queued events of which a failure is logged (see requeue), and
 	// the bot of each.
 	failedEvents map[string]string
@@ -1237,12 +1241,24 @@ func (e *Engine) TriggerWebhook(ctx context.Context, wh model.Webhook, headers m
 	return mb.ID, nil
 }
 
+// setCancel sets how botID's turn is cancelled; nil when it has none. Call it with e.mu
+// held.
+func (e *Engine) setCancel(botID string, cancel context.CancelFunc) {
+	e.cancelMu.Lock()
+	defer e.cancelMu.Unlock()
+	if cancel == nil {
+		delete(e.cancels, botID)
+	} else {
+		e.cancels[botID] = cancel
+	}
+}
+
 // StopBot cancels the in-flight turn for botID (aborting the upstream LLM
 // stream / tool call) and transitions the bot back to sleeping.
 func (e *Engine) StopBot(botID string) bool {
-	e.mu.Lock()
+	e.cancelMu.Lock()
 	cancel := e.cancels[botID]
-	e.mu.Unlock()
+	e.cancelMu.Unlock()
 	if cancel == nil {
 		return false
 	}
@@ -1364,7 +1380,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	}
 	compactCtx, cancel := context.WithCancel(ctx)
 	e.running[botID] = true
-	e.cancels[botID] = cancel
+	e.setCancel(botID, cancel)
 	e.mu.Unlock()
 
 	prevWaiting := bot.State == model.BotStateWaitingInput
@@ -1373,7 +1389,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		cancel()
 		bg := context.Background()
 		e.mu.Lock()
-		delete(e.cancels, botID)
+		e.setCancel(botID, nil)
 		seq := e.clearRunningLocked(botID)
 		e.mu.Unlock()
 

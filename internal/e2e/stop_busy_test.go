@@ -28,10 +28,16 @@ func TestStopWhileDatabaseIsBusy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				moved, written := make(chan struct{}, 2), make(chan error, others)
+				stop := httptest.NewRequest(http.MethodPost, "/api/bots/"+task.ID+"/stop", nil)
+				stop.Header.Set("X-Forwarded-User", "someone")
+				if session {
+					stop.AddCookie(e.login("someone", time.Now().Add(-time.Hour)))
+				}
+				moved, written, posted := make(chan struct{}, 2), make(chan error, others), make(chan struct{})
 				var free func()
 				e.llm.jobs = func() { // just before the completion is stored, and when it is not
 					if free == nil {
+						<-posted // that request needs the database too
 						free = e.holdDatabase()
 						for range others {
 							go func() { written <- e.st.UpdateBotState(ctx, parent.ID, model.BotStateSleeping) }()
@@ -43,10 +49,8 @@ func TestStopWhileDatabaseIsBusy(t *testing.T) {
 				if c := e.do(http.MethodPost, "/api/bots/"+task.ID+"/messages", `{"content":"work"}`); c >= 300 {
 					t.Fatalf("message = %d", c)
 				}
-				stop := httptest.NewRequest(http.MethodPost, "/api/bots/"+task.ID+"/stop", nil)
-				stop.Header.Set("X-Forwarded-User", "someone")
+				close(posted)
 				if session {
-					stop.AddCookie(e.login("someone", time.Now().Add(-time.Hour)))
 					e.useSessions()
 				}
 				<-moved

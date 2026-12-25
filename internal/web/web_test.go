@@ -102,26 +102,36 @@ func TestSearcherDefaultLimit(t *testing.T) {
 	}
 }
 
-func TestApplyAuthHeader(t *testing.T) {
-	req, _ := http.NewRequest(http.MethodGet, "http://example.com", nil)
-	applyAuthHeader(req, "X-API-Key: secret123")
-	if req.Header.Get("X-API-Key") != "secret123" {
-		t.Fatalf("custom header = %q", req.Header.Get("X-API-Key"))
+func TestParseAuthHeader(t *testing.T) {
+	for in, want := range map[string][2]string{
+		" X-API-Key: secret123 ": {"X-API-Key", "secret123"}, "BearerToken": {"Authorization", "BearerToken"}, "   ": {},
+	} {
+		if name, value := parseAuthHeader(in); name != want[0] || value != want[1] {
+			t.Errorf("%q: %q, %q", in, name, value)
+		}
 	}
-	if req.Header.Get("Authorization") != "" {
-		t.Fatalf("unexpected Authorization = %q", req.Header.Get("Authorization"))
-	}
+}
 
-	req, _ = http.NewRequest(http.MethodGet, "http://example.com", nil)
-	applyAuthHeader(req, "BearerToken")
-	if req.Header.Get("Authorization") != "BearerToken" {
-		t.Fatalf("Authorization = %q", req.Header.Get("Authorization"))
-	}
-
-	req, _ = http.NewRequest(http.MethodGet, "http://example.com", nil)
-	applyAuthHeader(req, "   ")
-	if req.Header.Get("Authorization") != "" {
-		t.Fatalf("blank auth should set nothing, got %q", req.Header.Get("Authorization"))
+// TestFetchTellsNoOtherServerTheURL: a redirect to another server sends it no Referer, which
+// has the first URL with its query.
+func TestFetchTellsNoOtherServerTheURL(t *testing.T) {
+	var to string
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/first" {
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
+		fmt.Fprintf(w, "referer=%s", r.Referer())
+	})
+	home, away := httptest.NewServer(h), httptest.NewServer(h)
+	defer home.Close()
+	defer away.Close()
+	for target, want := range map[string]string{home.URL + "/x": "referer=" + home.URL + "/first?token=SECRET", away.URL + "/x": "referer="} {
+		to = target
+		res, err := NewFetcher(true).Fetch(t.Context(), home.URL+"/first?token=SECRET", "text", 0, 0)
+		if err != nil || strings.TrimSpace(res.Content) != want {
+			t.Errorf("%s: %q, %v", target, res.Content, err)
+		}
 	}
 }
 

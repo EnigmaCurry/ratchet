@@ -296,7 +296,7 @@ func TestImageAddressIsNoSSHOption(t *testing.T) {
 	env := newStaleEnv(t)
 	started := fakeSSH(t)
 	bot := env.useImages(t, "", "")
-	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "ssh://host:-L1", "ssh://host:0", "ssh://::1", "https://", "https:///v1"} {
+	for _, u := range []string{"ssh://-oProxyCommand=x@host:9/v1", "ssh://-Ffile", "ssh://me@-Ffile", "ssh://ho st", "ssh://ho\tst", "ssh://", "ssh:///v1", "ssh://:9", "ssh://host:-L1", "ssh://host:0", "ssh://::1", "https://", "https:///v1", "ssh://host/" + strings.Repeat("x", 2048), "https://host/" + strings.Repeat("x", 2048)} {
 		body, err := json.Marshal(map[string]string{"image_base_url": u, "image_model": ""})
 		if err != nil {
 			t.Fatal(err)
@@ -354,7 +354,7 @@ func TestTunnelErrorsShowUsersNoDetails(t *testing.T) {
 	const said = "echo 'tunneler@home: Permission denied' >&2"
 	for name, does := range map[string][]string{
 		"no connection": {said},
-		"answer with the path": {"read method path version", `text="Cannot serve $path"`,
+		"answer with the path": {"read method path version", `text="Cannot serve $path, %2Fsecretpath or secretpath to tunneler"`,
 			`printf 'HTTP/1.1 400 Bad\r\nConnection: close\r\nContent-Length: %s\r\n\r\n%s' "${#text}" "$text"`, "exec cat >/dev/null"},
 		"broken answer": {"read line", `printf 'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{'`, said},
 	} {
