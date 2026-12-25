@@ -1752,12 +1752,14 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   font-weight: 500;
   color: rgba(255, 166, 160, 0.78);
 }
-.turn-chip .steps-stop-count {
+.turn-chip .steps-stop-count,
+.turn-chip .steps-not-run-count {
   flex: 0 0 auto;
   font-size: 11px;
   font-weight: 500;
   color: var(--amber);
 }
+.turn-chip .steps-not-run-count { color: var(--text-faint); }
 .turn-chip .steps-tools {
   color: var(--text-faint);
   font-weight: 500;
@@ -2062,6 +2064,10 @@ button.turn-live-status:hover {
 .turn-live-status.write-stopped .turn-live-check,
 .turn-live-status.write-stopped .turn-live-verb {
   color: var(--amber);
+}
+.turn-live-status.not-run .turn-live-check,
+.turn-live-status.not-run .turn-live-verb {
+  color: var(--text-faint);
 }
 .turn-live-status.compacting .turn-live-verb {
   color: var(--cyan);
@@ -2628,6 +2634,7 @@ button.turn-live-status:hover {
 .step-status.stopped { color: var(--text-faint); }
 .step-status.failed { color: #ff9c96; background: rgba(248, 81, 73, 0.12); border: 1px solid rgba(248, 81, 73, 0.24); border-radius: 4px; padding: 0 5px; line-height: 1.5; }
 .step-status.write-stopped { color: var(--amber); }
+.step-status.not-run { color: var(--text-faint); }
 .step-status.done { color: var(--green); }
 .activity-tall-btn {
   background: transparent;

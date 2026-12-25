@@ -7826,18 +7826,24 @@ function renderTurnInterimNotes(steps, botId = "") {
   return `<div class="turn-interim-notes">${items}</div>`;
 }
 
+// stepClass is "failed", "write-stopped" for a file write that was stopped, "not-run" for a
+// call that the stop came before, or "".
+function stepClass(e) {
+  if (e.status !== "failed") return "";
+  return { stopped: "write-stopped", "not run": "not-run" }[e.failure && e.failure.badge] || "failed";
+}
+
 // Detect failed tool calls from their persisted tool_result content:
 //   1) Go tool / argument errors ("error: ...") from Engine.executeTool
 //   2) Non-zero bash command exit codes ("exit_code: <non-zero>\n...")
-// stepClass is "failed", "write-stopped" for a file write that was stopped, or "".
-function stepClass(e) {
-  if (e.status !== "failed") return "";
-  return e.failure && e.failure.badge === "stopped" ? "write-stopped" : "failed";
-}
-
+//   3) What a stop of the turn left behind, which is no failure (see stepClass)
 function detectToolFailure(toolName, resultText) {
   const raw = String(resultText ?? "");
   if (!raw) return null;
+  // One that a stop of the turn came before (the server's StoppedToolResultContent).
+  if (raw === "error: tool call NOT run: the turn was stopped before it.") {
+    return { kind: "error", badge: "not run", headline: raw, detail: raw };
+  }
   if (raw.startsWith("error: ")) {
     const detail = raw.slice(7).trim() || "Tool call failed";
     const firstLine = detail.split(/\r?\n/).find((l) => l.trim() !== "") || detail;
@@ -8055,9 +8061,10 @@ function computeTurnHeaderParts(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const notDone = entries.filter((e) => e.status === "failed" && e.failure);
-  const stoppedCount = notDone.filter((e) => stepClass(e) === "write-stopped").length;
-  const failedCount = notDone.length - stoppedCount;
+  const countOf = (cls) => entries.filter((e) => e.failure && stepClass(e) === cls).length;
+  const failedCount = countOf("failed");
+  const stoppedCount = countOf("write-stopped");
+  const notRunCount = countOf("not-run");
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -8100,7 +8107,7 @@ function computeTurnHeaderParts(cfg) {
   if (hasSteps) {
     barSlots.push({
       slot: "steps",
-      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${stoppedCount > 0 ? `<span class="steps-stop-count">· ${stoppedCount} stopped</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
+      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${stoppedCount > 0 ? `<span class="steps-stop-count">· ${stoppedCount} stopped</span>` : ""}${notRunCount > 0 ? `<span class="steps-not-run-count">· ${notRunCount} not run</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
     });
   }
   if (thoughtOpen || stepsOpen) {
@@ -9300,6 +9307,11 @@ function buildActivityEntries(steps, opts = {}) {
   return buildPairedSteps(steps, opts);
 }
 
+function stepFailureHTML(e) {
+  const cls = stepClass(e);
+  return `<span class="step-status ${cls}">${cls === "failed" ? "✕" : "—"} ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+}
+
 function renderPairedStepHeader(e) {
   const botId = e.botId || "";
   const copyBtnHtml = (opts) => (typeof renderBotOutputCopyButton === "function" ? renderBotOutputCopyButton(opts) : "");
@@ -9312,10 +9324,7 @@ function renderPairedStepHeader(e) {
     return `<div class="activity-step-head commentary"><span>💬 Commentary</span>${copyBtn}</div>`;
   }
   if (e.kind === "orphan") {
-    const st =
-      e.status === "failed"
-        ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
-        : "";
+    const st = e.status === "failed" ? stepFailureHTML(e) : "";
     const copyBtn = copyBtnHtml({ kind: "tool-output", botId, stepSeq: e.seq, toolCallId: e.toolCallId, label: "Copy tool output", extraClass: "step-copy-btn" });
     return `<div class="activity-step-head"><span>↩ Tool result</span>${st}${copyBtn}</div>`;
   }
@@ -9326,10 +9335,8 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status awaiting">💬 awaiting answer</span>`;
   } else if (e.status === "stopped") {
     status = `<span class="step-status stopped">— stopped</span>`;
-  } else if (stepClass(e) === "write-stopped") {
-    status = `<span class="step-status write-stopped">— stopped</span>`;
   } else if (e.status === "failed") {
-    status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+    status = stepFailureHTML(e);
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
@@ -9349,7 +9356,7 @@ function renderPairedStepBody(e) {
   const botId = e.botId || "";
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
-  if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
+  if (e.kind === "orphan") return `<div class="activity-step-body mono ${stepClass(e)}">${esc(e.text)}</div>`;
   const showText = typeof visibleHTML === "function" ? visibleHTML : esc;
   let html = "";
   if (e.argsText) {

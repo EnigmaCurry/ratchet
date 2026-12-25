@@ -2104,6 +2104,17 @@ for (const [fails, seq] of [[false, 13], [true, 16]]) {
   assert.equal(/class="[^"]*\bfailed\b/.test(opened), fails, "or the class of one");
 }
 
+// 2c. So is a call that the stop of the turn came before.
+threads.set("bot-1", {
+  messages: [
+    { seq: 19, role: "assistant", event_type: "assistant_reply", tool_calls: ["w", "x", "y"].map((id) => ({ id, type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a", content: "b" }) } })) },
+    ...["stopped; the file may have changed", "error: tool call NOT run: the turn was stopped before it.", "error: tool call NOT run: the turn was stopped before it."].map((content, i) => ({ seq: 20 + i, role: "tool", event_type: "tool_result", tool_call_id: "wxy"[i], content })),
+  ],
+});
+const notRun = renderBotTurnHTML("bot-1");
+assert.ok(notRun.includes('· 1 stopped</span><span class="steps-not-run-count">· 2 not run</span>'), notRun);
+assert.equal(/steps-fail-count|has-failures/.test(notRun), false, notRun);
+
 // 3. Turn with zero failed tool calls omits .steps-fail-count and has-failures.
 threads.set("bot-1", {
   messages: [

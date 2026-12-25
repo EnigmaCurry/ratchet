@@ -20,3 +20,8 @@ func TestWebhooksNodeTests(t *testing.T) {
 func TestPodStatusNodeTests(t *testing.T) {
 	runWebNodeTest(t, "pod-status.test.mjs")
 }
+
+// TestStepsNodeTests runs web/steps.test.mjs: how the steps of a turn ended.
+func TestStepsNodeTests(t *testing.T) {
+	runWebNodeTest(t, "steps.test.mjs")
+}
