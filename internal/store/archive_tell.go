@@ -54,6 +54,11 @@ func (s *SQLiteStore) findCutWork(ctx context.Context, tx *sql.Tx, bot model.Bot
 		}
 	}
 	for _, ev := range events {
+		if ev.Status == model.MailboxPausedHopLimit {
+			// It has a hop more than the turn that asked, and one too many. The answer is no
+			// further hop: like the notice of a restart, it has that of the turn.
+			ev.HopCount--
+		}
 		if t := family[ev.BotID]; t.IsOneOffTask() && t.IsBotStartedTask() && t.TaskStatus == model.TaskStatusOpen && !cut[t.ID] {
 			cut[t.ID] = true
 			work.tasks = append(work.tasks, t)

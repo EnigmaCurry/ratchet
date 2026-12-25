@@ -704,8 +704,9 @@ stateDiagram-v2
   - *Who waits is told:* another bot that waits for the archived one or its tasks gets
     a `system_notice` (`Bot "b" was archived before it was done with what you asked of
     it. It will not answer.`; `"pod-slug/b"` in another Pod) and an event, on the chain
-    of the request, that has it go on (`BotArchivedNote`). These are the senders of the
-    dropped messages, who asked for a task that is closed (next point), and those for
+    of the request, that has it go on (`BotArchivedNote`). For a message that was parked
+    at the hop limit it has the hop of the turn that sent it, not the one too many.
+    Told are the senders of the dropped messages, who asked for a task that is closed (next point), and those for
     whom a dropped task or approval result was meant; each is told once. If a task
     asked, the note goes there, or to its bot if the task is closed. A bot that is
     archived itself is not told, nor one of a locked Pod: nothing can be stored there,

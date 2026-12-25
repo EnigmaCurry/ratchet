@@ -48,7 +48,11 @@ func newTellFixture(t *testing.T, encrypted bool) *tellFixture {
 func (f *tellFixture) queue(botID, eventType, status string, payload map[string]any) {
 	f.Helper()
 	raw, _ := json.Marshal(payload)
-	if _, err := f.s.EnqueueMailbox(context.Background(), model.MailboxEvent{BotID: botID, EventType: eventType, Status: status, ChainID: "chain", HopCount: 3, Payload: raw}); err != nil {
+	hop := 3
+	if status == model.MailboxPausedHopLimit { // the turn that sent it was at the limit
+		hop = 4
+	}
+	if _, err := f.s.EnqueueMailbox(context.Background(), model.MailboxEvent{BotID: botID, EventType: eventType, Status: status, ChainID: "chain", HopCount: hop, Payload: raw}); err != nil {
 		f.Fatal(err)
 	}
 }
@@ -134,7 +138,7 @@ func TestArchiveTellsWhoWaits(t *testing.T) {
 						AlreadyAppended bool   `json:"already_appended"`
 						MessageSeq      int64  `json:"message_seq"`
 					}
-					if err := json.Unmarshal(events[0].Payload, &p); err != nil || p.Content != n.Content || !p.AlreadyAppended || p.MessageSeq != n.Seq || events[0].ChainID != "chain" {
+					if err := json.Unmarshal(events[0].Payload, &p); err != nil || p.Content != n.Content || !p.AlreadyAppended || p.MessageSeq != n.Seq || events[0].ChainID != "chain" || events[0].HopCount != 3 {
 						t.Errorf("the event is %+v", events[0])
 					}
 				}
@@ -200,7 +204,15 @@ func TestArchiveClosesCutTasks(t *testing.T) {
 			users := f.task(f.bot, model.TaskOriginUser, model.TaskModeOpenEnded, model.Bot{})
 			openEnded := f.task(f.bot, model.TaskOriginBot, model.TaskModeOpenEnded, mustCreateBot(t, f.s, f.pod.ID, "told-already"))
 			idle := f.task(f.bot, model.TaskOriginBot, model.TaskModeOneOff, model.Bot{})
-			for _, task := range []model.Bot{cut, users, openEnded} {
+			closed := f.task(f.bot, model.TaskOriginBot, model.TaskModeOneOff, model.Bot{})
+			if _, err := f.s.CloseTask(ctx, closed.ID, "ITS RESULT"); err != nil {
+				t.Fatal(err)
+			}
+			before, err := f.s.GetBot(ctx, closed.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, task := range []model.Bot{cut, users, openEnded, closed} {
 				f.queue(task.ID, model.EventBotMessage, model.MailboxPending, map[string]any{"content": "start", "sender_bot_id": ""})
 			}
 			timer, err := f.s.CreateSchedule(ctx, model.Schedule{BotID: cut.ID, Kind: "cron", Spec: "0 0 1 1 *", Prompt: "x", Enabled: true})
@@ -212,6 +224,16 @@ func TestArchiveClosesCutTasks(t *testing.T) {
 			for _, task := range []model.Bot{users, openEnded, idle} {
 				if got, _ := f.s.GetBot(ctx, task.ID); got.TaskStatus != model.TaskStatusOpen || got.TaskResult != "" {
 					t.Errorf("task %d is %s", task.TaskSeq, got.TaskStatus)
+				}
+			}
+			if got, _ := f.s.GetBot(ctx, closed.ID); got.TaskStatus != model.TaskStatusClosed || got.TaskResult != "ITS RESULT" || !got.TaskClosedAt.Equal(*before.TaskClosedAt) {
+				t.Errorf("the task that was closed before is %s since %v: %q", got.TaskStatus, got.TaskClosedAt, got.TaskResult)
+			}
+			for _, id := range []string{closed.ID, f.bot.ID} {
+				for _, m := range logOf(t, f.s, id) {
+					if m.EventType == model.EventTaskEvent && strings.Contains(m.Content, closed.ID) {
+						t.Errorf("it is closed again: %+v", m)
+					}
 				}
 			}
 			if got, _ := f.s.GetBot(ctx, cut.ID); got.TaskStatus != model.TaskStatusClosed || got.TaskClosedAt == nil || got.TaskResult != model.ArchivedTaskResult {

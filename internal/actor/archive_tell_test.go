@@ -122,3 +122,49 @@ func TestArchiveBeforeTaskStarts(t *testing.T) {
 		})
 	}
 }
+
+// TestArchiveAnswersPeerAtHopLimit: a message that was parked at the hop limit is answered
+// at the hop of the turn that sent it. That turn still runs, and sends nothing further.
+func TestArchiveAnswersPeerAtHopLimit(t *testing.T) {
+	ctx := context.Background()
+	h, bot := newArchiveHarness(t)
+	newBot := func(name string) model.Bot {
+		b, err := h.st.CreateBot(ctx, model.Bot{PodID: bot.PodID, Name: name, Model: "m"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	peer, third := newBot("peer"), newBot("third")
+	h.llm.respond = func(req model.ChatRequest) (model.ChatResponse, bool) {
+		to := "b"
+		switch last := req.Messages[len(req.Messages)-1]; {
+		case last.Role == "tool":
+			return model.ChatResponse{Content: "sent"}, true
+		case strings.Contains(last.Content, "was archived before"):
+			to = "third"
+		}
+		return model.ChatResponse{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"`+to+`","message":"please"}`)}}, true
+	}
+	eng := h.newEngine()
+	limit := eng.maxHops()
+	if _, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{BotID: peer.ID, EventType: model.EventBotMessage, ChainID: "c", HopCount: limit, Payload: []byte(`{"content":"ask b"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	startEngine(t, eng)
+	parked := func(id string) bool {
+		evs, err := h.st.ListPausedMailbox(ctx, id)
+		return err == nil && len(evs) == 1 && evs[0].HopCount == limit+1
+	}
+	waitFor(t, func() bool { return parked(bot.ID) && !h.isRunning(eng, peer.ID) }, "the message to be parked")
+	eng.EndBot(bot.ID)()
+	archiveBot(t, h.st, bot.ID, true)
+	eng.WakePendingForPod(ctx, bot.PodID)
+	waitFor(t, func() bool { return parked(third.ID) && !h.isRunning(eng, peer.ID) }, "the peer to go on, and its next message to be parked")
+	for _, m := range h.log(t, peer.ID) {
+		if m.HopCount > limit {
+			t.Errorf("a message at hop %d of %d: %+v", m.HopCount, limit, m)
+		}
+	}
+	h.noQueued(t, peer.ID)
+}
