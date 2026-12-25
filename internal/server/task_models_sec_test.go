@@ -244,7 +244,7 @@ func TestSec165EncryptedPodNonOwnerConfirmAndArchiveRestore(t *testing.T) {
 			},
 		},
 	}
-	_, warnings, rerr := srv.restorePodArchive(ctx, pod, manifest)
+	_, warnings, rerr := srv.restorePodArchive(ctx, pod, manifest, nil)
 	if rerr != nil {
 		t.Fatalf("restorePodArchive (encrypted): %v", rerr)
 	}
@@ -281,7 +281,7 @@ func TestSec165EncryptedPodNonOwnerConfirmAndArchiveRestore(t *testing.T) {
 	}
 
 	// Unencrypted Pod archive restore preserves cross-endpoint models after re-validation.
-	_, _, rerr = srv.restorePodArchive(ctx, plainPod, manifest)
+	_, _, rerr = srv.restorePodArchive(ctx, plainPod, manifest, nil)
 	if rerr != nil {
 		t.Fatalf("restorePodArchive (unencrypted): %v", rerr)
 	}
@@ -875,7 +875,7 @@ func TestSec165R3ArchiveRestorePre165SetsHoldsParentContext(t *testing.T) {
 		},
 	}
 
-	if _, _, err := srv.restorePodArchive(ctx, pod, manifest); err != nil {
+	if _, _, err := srv.restorePodArchive(ctx, pod, manifest, nil); err != nil {
 		t.Fatalf("restorePodArchive: %v", err)
 	}
 	parent, err := st.GetBotByPodAndName(ctx, pod.ID, "coder")
@@ -931,7 +931,7 @@ func TestSec165R4Fresh_CraftedCheckpointOnlyArchiveEscapesHoldsParentContext(t *
 		},
 	}
 
-	if _, _, err := srv.restorePodArchive(ctx, pod, manifest); err != nil {
+	if _, _, err := srv.restorePodArchive(ctx, pod, manifest, nil); err != nil {
 		t.Fatalf("restorePodArchive: %v", err)
 	}
 	parent, _ := st.GetBotByPodAndName(ctx, pod.ID, "coder")
@@ -1013,7 +1013,7 @@ func TestSec165R4Fresh_ReopenAuthzNonMemberAndConfirmReplay(t *testing.T) {
 			{Bot: model.Bot{ID: "t1", ParentBotID: "b1", TaskTitle: "Closed Pin", LLMModelID: mA.ID, TaskStatus: model.TaskStatusClosed, TaskSeq: 1}},
 		},
 	}
-	if _, _, err := srv.restorePodArchive(ctx, encDst, manifest); err != nil {
+	if _, _, err := srv.restorePodArchive(ctx, encDst, manifest, nil); err != nil {
 		t.Fatalf("restorePodArchive encDst: %v", err)
 	}
 	restoredParent, _ := st.GetBotByPodAndName(ctx, encDst.ID, "coder")

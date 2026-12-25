@@ -4581,7 +4581,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	// none: once the client is gone, the Pod is free again after importTurnLimit.
 	defer context.AfterFunc(r.Context(), func() { time.AfterFunc(importTurnLimit, func() { release() }) })()
 
-	archive := &podArchiveImport{s: s, podID: pod.ID}
+	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
+	archive := &podArchiveImport{s: s, podID: pod.ID, user: user}
 	archive.run, _ = r.Context().Value(importRunKey{}).(*userRun)
 	up, stop := newImportUpload(r.Context(), http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes), func() {
 		if archive.run != nil {
@@ -4591,7 +4592,6 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	defer stop()
 	resp, err := s.importPodArchive(up.ctx, pod, up, archive)
 	// Before the Pod can go: access can have been lost since the import began.
-	user := strings.TrimSpace(s.deps.UserFromContext(r.Context()))
 	readers := s.importReaders(pod.ID, pod.OwnerUserID, user)
 	if s.podGone(pod.ID) {
 		// Whatever the import ran into because of that. Files it wrote since outside
@@ -4627,9 +4627,12 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	status, msg := http.StatusInternalServerError, err.Error()+kept
 	var mbe *http.MaxBytesError
+	var lost *accessLostError
 	switch {
 	case errors.Is(err, model.ErrPodDeleted):
 		status = http.StatusConflict
+	case errors.As(err, &lost): // for the owner: who began it is not told this
+		status, msg = lost.status, "Who began the restore does not own the Pod any more, or their account was disabled, so it was stopped."+kept
 	case errors.Is(err, model.ErrPodLocked):
 		status, msg = http.StatusLocked, "The Pod was locked while the backup was being restored."+kept
 	case errors.Is(err, model.ErrUserQuotaExceeded):
@@ -4698,7 +4701,10 @@ func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.R
 	if pod, err = s.deps.Store.GetPod(ctx, pod.ID); err != nil {
 		return resp, err
 	}
-	importWarnings := archive.afterExtract(ctx, pod)
+	importWarnings, err := archive.afterExtract(ctx, pod)
+	if err != nil {
+		return resp, err
+	}
 	if noPackages != nil {
 		importWarnings = append(importWarnings, fmt.Sprintf("The image with the Pod's extra packages (%s) could not be built, so the restored startup files did not run. The files are restored; the next start of the Pod tries again, and the Pod cannot be used until that works. The error was: %v", strings.Join(pod.ExtraPackages, ", "), noPackages.Cause))
 	}
@@ -4709,7 +4715,7 @@ func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.R
 	manifestRestored := false
 	restoredBots := []string{}
 	if archive.manifest != nil {
-		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest)
+		restored, warns, rerr := s.restorePodArchive(ctx, pod, *archive.manifest, archive.stillOwner)
 		if rerr != nil {
 			archive.invalid, archive.bots = rerr, restored
 			return resp, rerr

@@ -116,7 +116,11 @@ func TestImportTextsNeedAccess(t *testing.T) {
 				}
 				if during {
 					b.sb.extracting = lose
+					if !fails { // it stops after that
+						want, texts = 404, "does not own the Pod any more"
+					}
 				}
+				restored := !fails && !during
 				_, mine, stop := b.hub.SubscribeClient("u-editor")
 				defer stop()
 				_, owners, stop2 := b.hub.SubscribeClient("u-owner")
@@ -129,7 +133,7 @@ func TestImportTextsNeedAccess(t *testing.T) {
 					t.Errorf("during %v: answer %s", during, first)
 				}
 				ev := importEnds(mine)
-				if len(ev) != 1 || ev[0].Restored == fails || (strings.Contains(ev[0].Error, texts) || len(ev[0].Warnings) > 0) == during {
+				if len(ev) != 1 || ev[0].Restored != restored || (strings.Contains(ev[0].Error, texts) || len(ev[0].Warnings) > 0) == during {
 					t.Errorf("during %v: event %+v", during, ev)
 				}
 				if ev := importEnds(owners); len(ev) != 1 || (!strings.Contains(ev[0].Error, texts) && len(ev[0].Warnings) == 0) {
@@ -142,7 +146,7 @@ func TestImportTextsNeedAccess(t *testing.T) {
 					}
 					lose()
 				}
-				if s := get(); told(s) || importStateOf(t, []byte(s)).State != "ended" || importStateOf(t, []byte(s)).Restored == fails {
+				if s := get(); told(s) || importStateOf(t, []byte(s)).State != "ended" || importStateOf(t, []byte(s)).Restored != restored {
 					t.Errorf("GET without access: %s", s)
 				}
 				if s := string(b.do("editor", http.MethodPost, path, "x", want)); told(s) {
@@ -330,7 +334,7 @@ func TestImportStoppedByItsLimit(t *testing.T) {
 	}
 }
 
-// TestRunningImportWithoutAccess: only that it runs.
+// TestRunningImportWithoutAccess: only that it runs, until it stops for that.
 func TestRunningImportWithoutAccess(t *testing.T) {
 	b := newBootAPI(t)
 	ctx := context.Background()
@@ -345,7 +349,7 @@ func TestRunningImportWithoutAccess(t *testing.T) {
 			}
 		}
 	}
-	b.do("editor", http.MethodPost, path, archive(`{"pod":{}}`, map[string]string{"a": "a"}), 200)
+	b.do("editor", http.MethodPost, path, archive(`{"pod":{}}`, map[string]string{"a": "a"}), 404)
 }
 
 // TestManyRequestsWithOneID: one Pod, one restore.

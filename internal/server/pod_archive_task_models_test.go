@@ -103,7 +103,7 @@ func TestPodArchiveRestoreTaskModelsValidationAndEncryptedFlagClear(t *testing.T
 		},
 	}
 
-	_, warnings, err := s.restorePodArchive(ctx, pod, manifest)
+	_, warnings, err := s.restorePodArchive(ctx, pod, manifest, nil)
 	if err != nil {
 		t.Fatalf("restorePodArchive plain: %v", err)
 	}

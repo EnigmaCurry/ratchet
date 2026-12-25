@@ -1,8 +1,11 @@
 package server_test
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,5 +116,114 @@ func TestLimitsThatWaitedForThePodNeedOwnerStill(t *testing.T) {
 				t.Errorf("saved: %v", saved)
 			}
 		})
+	}
+}
+
+// Who began an import of a backup loses the Pod while it waits: for the policy, for the Pod,
+// for the policy again, or for the limits. It stops there.
+func TestImportThatWaitedNeedsOwnerStill(t *testing.T) {
+	const manifest = `{"pod":{"env":{"K":"v"},"cpu_percent":1},"bots":[{"bot":{"id":"x","name":"restored"}}]}`
+	for name, tc := range map[string]struct {
+		arrange  func(b *bootAPI, lose func()) (blocked func())
+		env      bool // stored before that
+		files    bool // extracted before that
+		rollback bool
+		unknown  bool // the backup has no settings, so no other wait follows
+	}{
+		"the policy": {arrange: func(b *bootAPI, lose func()) func() {
+			unlock := b.srv.HoldPodPolicy("p1")
+			return func() { lose(); unlock() }
+		}},
+		"the policy, of a new Pod": {rollback: true, arrange: func(b *bootAPI, lose func()) func() {
+			unlock := b.srv.HoldPodPolicy("p1")
+			return func() { lose(); unlock() }
+		}},
+		"the Pod": {env: true, arrange: func(b *bootAPI, lose func()) func() {
+			b.sb.importApplied = lose
+			return nil
+		}},
+		"the policy again": {unknown: true, files: true, arrange: func(b *bootAPI, lose func()) func() {
+			b.sb.extracting = lose
+			return nil
+		}},
+		"the limits": {env: true, files: true, arrange: func(b *bootAPI, lose func()) func() {
+			unlock := b.srv.HoldPodLimits("p1")
+			return func() { lose(); unlock() }
+		}},
+	} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, disabled %v", name, disabled), func(t *testing.T) {
+				b := newBootAPI(t)
+				b.sb.gate = b.srv
+				if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
+					t.Fatal(err)
+				}
+				want := http.StatusNotFound
+				blocked := tc.arrange(b, func() {
+					var err error
+					if disabled {
+						_, err = b.st.UpdateUserAdmin(t.Context(), model.User{ID: "u-editor", Role: model.UserRoleUser, Disabled: true})
+					} else {
+						err = b.st.RemovePodMember(t.Context(), "p1", "u-editor")
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				})
+				if disabled {
+					want = http.StatusForbidden
+				}
+				path := "/api/pods/p1/workspace/import"
+				if tc.rollback {
+					path += "?rollback_on_error=1"
+				}
+				settings := manifest
+				if tc.unknown {
+					settings = ""
+				}
+				answer := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(archive(settings, map[string]string{"a": "a"})))
+					req.Header.Set("X-Forwarded-User", "u-editor")
+					rec := httptest.NewRecorder()
+					b.srv.ServeHTTP(rec, req)
+					answer <- rec
+				}()
+				if blocked != nil {
+					select {
+					case rec := <-answer:
+						t.Fatalf("did not wait: %d %s", rec.Code, rec.Body)
+					case <-time.After(200 * time.Millisecond):
+					}
+					blocked()
+				}
+				rec := <-answer
+				if rec.Code != want || strings.Contains(rec.Body.String(), "environment") {
+					t.Errorf("%d %s, want %d", rec.Code, rec.Body, want)
+				}
+				b.sb.mu.Lock()
+				files := b.sb.bytes["/workspace/a"] != nil
+				b.sb.mu.Unlock()
+				if files != tc.files {
+					t.Errorf("files extracted: %v", files)
+				}
+				pod, err := b.st.GetPod(t.Context(), "p1")
+				if tc.rollback {
+					if !errors.Is(err, model.ErrNotFound) {
+						t.Errorf("the new Pod is still there: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (len(pod.Env) > 0) != tc.env || pod.CPULimit != 0 {
+					t.Errorf("env %v, limit %v", pod.Env, pod.CPULimit)
+				}
+				if bots, err := b.st.ListBotsByPod(t.Context(), "p1"); err != nil || len(bots) != 0 {
+					t.Errorf("bots %v, %v", bots, err)
+				}
+			})
+		}
 	}
 }

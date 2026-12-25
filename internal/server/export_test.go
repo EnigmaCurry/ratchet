@@ -95,7 +95,7 @@ func SetImportStageLimit(d time.Duration) func() {
 
 // MergePodArchiveSettings is the part of an import that fills the Pod's limits.
 func (s *Server) MergePodArchiveSettings(ctx context.Context, podID string, cpus float64, memMB int64, disabledSkills ...string) error {
-	_, err := s.mergePodArchiveSettings(ctx, podID, podArchivePodMeta{CPULimit: cpus, MemoryLimitMB: memMB, DisabledSkills: disabledSkills})
+	_, err := s.mergePodArchiveSettings(ctx, podID, podArchivePodMeta{CPULimit: cpus, MemoryLimitMB: memMB, DisabledSkills: disabledSkills}, nil)
 	return err
 }
 
