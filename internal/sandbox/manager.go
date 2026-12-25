@@ -296,12 +296,12 @@ func (m *SandboxManager) fireBootErrorLocked(pod model.Pod, uerr error) {
 
 type podState struct {
 	key string // podKey, also before pod is known
-	mu  sync.Mutex
+	mu  waitMutex
 	// buildMu serializes per-Pod derived image builds without holding ps.mu
 	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
 	// never acquire ps.mu while holding ps.buildMu.
 	buildMu sync.Mutex
-	cdpMu   sync.Mutex
+	cdpMu   waitMutex
 	// shaderSlot is a one-slot semaphore serializing shader renders
 	// (RenderShaderPage) per Pod, so a waiter can give up when its ctx ends.
 	// Created by getPodState; never held while waiting for ps.mu.
@@ -426,19 +426,6 @@ func (ps *podState) abortHolders() (done func()) {
 			ps.abortCtx, ps.abortCancel = nil, nil
 		}
 	}
-}
-
-// lockWithin takes ps.mu, or gives up when ctx ends. It asks again and again: whoever waits
-// in ps.mu.Lock cannot give up.
-func (ps *podState) lockWithin(ctx context.Context) error {
-	for !ps.mu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	return nil
 }
 
 // tearingDown reports whether a teardown is aborting the Pod's ps.mu
@@ -5479,7 +5466,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// Holders stuck on this Pod (a FIFO read) give up now, not when
 	// their own ctx ends, so the teardown gets ps.mu promptly.
 	doneAborting := ps.abortHolders()
-	err := ps.lockWithin(ctx)
+	err := ps.mu.lockWithin(ctx)
 	doneAborting()
 	if err != nil {
 		return fmt.Errorf("sandbox: Pod %q is still in use: %w", podKey(pod), err)
