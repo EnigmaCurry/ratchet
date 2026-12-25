@@ -45,7 +45,7 @@ func TestWebhooksWithSealedSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"bearer", "hmac_sha256"} {
-		if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: mode, Slug: mode, PodID: pod.ID, TargetBotID: bot.ID, SecretMode: mode, Enabled: true}); err != nil {
+		if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: mode, Slug: mode, PodID: pod.ID, TargetBotID: bot.ID, SecretMode: mode, SecretValue: "s", Enabled: true}); err != nil {
 			t.Fatal(err)
 		}
 	}

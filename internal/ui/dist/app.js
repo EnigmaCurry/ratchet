@@ -22421,7 +22421,7 @@ async function loadPodWebhooksPane(podId, root) {
         </div>
         <div class="field-row">
           ${field("Slug", `<input type="text" name="slug" placeholder="github">`)}
-          ${field("Secret value", `<input type="text" name="secret_value" placeholder="auto-generated if empty">`)}
+          ${field("Secret value", `<input type="text" name="secret_value" placeholder="required: the sender needs it too">`)}
         </div>
         ${field("Prompt template", `<textarea name="prompt_template" rows="2" placeholder="Webhook payload:\n{{body}}"></textarea>`)}
         <button type="submit" class="btn primary small">Create webhook</button>
@@ -27916,6 +27916,10 @@ async function createWebhook(form) {
   };
   if (!body.slug || !body.target_bot_id) {
     toast("Slug and target bot are required", "error");
+    return;
+  }
+  if (!body.secret_value) {
+    toast("A secret value is required: without one, anyone who knows the webhook's address could use it", "error");
     return;
   }
   try {

@@ -3128,9 +3128,10 @@ func TestWebhooksRejectedOnEncryptedPods(t *testing.T) {
 	}
 
 	// Seed a webhook row directly so we can verify update/ingress are also blocked.
+	sealWithTestKey(t, st)
 	wh, err := st.CreateWebhook(ctx, model.Webhook{
 		Slug: "gh-secret", PodID: pod.ID, TargetBotID: defaultBot.ID,
-		SecretMode: "bearer", Enabled: true,
+		SecretMode: "bearer", SecretValue: "s", Enabled: true,
 	})
 	if err != nil {
 		t.Fatalf("seed webhook: %v", err)
@@ -7394,7 +7395,8 @@ func TestUnownedPodBotAndWebhookAdminOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer"})
+	sealWithTestKey(t, st.(*store.SQLiteStore))
+	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7431,7 +7433,8 @@ func TestUnownedPodExplicitMemberHasNormalAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer"})
+	sealWithTestKey(t, st.(*store.SQLiteStore))
+	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}

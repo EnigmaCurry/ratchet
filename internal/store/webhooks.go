@@ -38,6 +38,9 @@ func (s *SQLiteStore) CreateWebhook(ctx context.Context, wh model.Webhook) (mode
 	if err := validateSlugOrName(wh.Slug, "webhook slug"); err != nil {
 		return model.Webhook{}, err
 	}
+	if model.NoWebhookSecret(wh.SecretValue) {
+		return model.Webhook{}, model.ErrWebhookNeedsSecret
+	}
 	if wh.ID == "" {
 		wh.ID = newUUID()
 	}
@@ -121,7 +124,8 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	return whs, rows.Err()
 }
 
-// EditWebhook writes the settings of a webhook that edit names, as model.Store says.
+// EditWebhook writes the settings of a webhook that edit names, as model.Store says. One
+// that has no secret, and gets none, can only be disabled.
 func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(current model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {
 	seal := s.sealing()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -158,6 +162,19 @@ func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(curr
 	}
 	setIf(&columns, "prompt_template", c.PromptTemplate)
 	setBoolIf(&columns, "enabled", c.Enabled)
+	none := !before.SecretUnreadable && model.NoWebhookSecret(before.SecretValue)
+	if c.SecretValue != nil {
+		none = model.NoWebhookSecret(*c.SecretValue)
+	}
+	if none {
+		enabled := before.Enabled
+		if c.Enabled != nil {
+			enabled = *c.Enabled
+		}
+		if onlyEnabled := c == (model.WebhookChange{Enabled: c.Enabled}); enabled || !onlyEnabled {
+			return before, after, model.ErrWebhookNeedsSecret
+		}
+	}
 	if len(columns.names) == 0 {
 		return before, before, tx.Commit()
 	}

@@ -106,7 +106,8 @@ func TestWebhookRacesArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.st.CreateWebhook(ctx, model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: bot.ID, Enabled: true}); err != nil {
+	sealWithTestKey(t, env.st)
+	if _, err := env.st.CreateWebhook(ctx, model.Webhook{Slug: "hook", PodID: pod.ID, TargetBotID: bot.ID, SecretValue: "s", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := env.do(t, http.MethodPost, "/api/webhooks/hook", `{}`); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "archived") {
