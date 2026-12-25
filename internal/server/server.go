@@ -668,6 +668,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 		return
 	}
 	req.ImageModel = strings.TrimSpace(req.ImageModel)
+	clearKey := req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == "")
 
 	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
 	if err != nil {
@@ -678,14 +679,17 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	if existing != nil {
 		found = *existing
 	}
-	ownURL, err := parseImageURL(req.ImageBaseURL)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if ownURL, err = s.ownImageURL(r.Context(), user, ownURL); err != nil {
-		writeError(w, http.StatusForbidden, err.Error())
-		return
+	// Clearing the key leaves the saved address, also one that could not be saved now.
+	ownURL := strings.TrimSpace(req.ImageBaseURL)
+	if !clearKey || ownURL != found.ImageBaseURL {
+		if ownURL, err = parseImageURL(ownURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if ownURL, err = s.ownImageURL(r.Context(), user, ownURL); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 	settings := model.UserSettings{
 		ImageBaseURL: ownURL,
@@ -694,7 +698,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	}
 	var change model.UserSettingsChange
 	switch {
-	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):
+	case clearKey:
 		settings.ImageAPIKey = ""
 		change.ImageAPIKey = &settings.ImageAPIKey
 	case req.ImageAPIKey != nil:

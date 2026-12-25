@@ -217,6 +217,17 @@ func TestImageSSHForAdminsOnly(t *testing.T) {
 	if body := env.do(t, http.MethodGet, imageSettingsPath, "").Body.String(); !strings.Contains(body, imagegen.AdminsOnly) {
 		t.Errorf("the settings do not say that the address is not used: %s", body)
 	}
+	// The page sends the saved address along when it clears the key.
+	refused("demoted, another address with the key cleared", env.put(imageSettingsPath, `{"image_base_url":"ssh://other","image_model":"m","clear_api_key":true}`))
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"ssh://mine","image_model":"m","clear_api_key":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), imagegen.AdminsOnly) {
+		t.Errorf("clearing with the old address: %d %s", rec.Code, rec.Body)
+	}
+	if us := stored(); us.ImageBaseURL != "ssh://mine" || us.ImageAPIKey != "" {
+		t.Errorf("clearing with the old address stored %+v", us)
+	}
+	if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: "ssh://mine", ImageAPIKey: "secret-own-mine"}); err != nil {
+		t.Fatal(err)
+	}
 	if rec := env.put(imageSettingsPath, `{"image_base_url":"","image_model":"m"}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("the key of the ssh address was kept for the server's: %d %s", rec.Code, rec.Body)
 	}
