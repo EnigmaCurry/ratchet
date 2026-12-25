@@ -231,14 +231,18 @@ func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 			if !bp.ResetAt.IsZero() && !e.now().Before(bp.ResetAt) {
 				_ = e.tryResumeBudgetPausedBot(ctx, *bp, false)
 			}
-			if bp2, stillPaused := e.isBotBudgetPaused(ctx, botID); stillPaused {
-				e.setState(ctx, bp2.PodID, botID, model.BotStatePausedBudget, "Paused: model budget reached")
+			now, err := e.deps.Store.GetBotBudgetPause(ctx, botID)
+			if now != nil || err != nil {
+				e.setState(ctx, bp.PodID, botID, model.BotStatePausedBudget, "Paused: model budget reached")
 				// Look again under the engine mutex: wake() does nothing while this loop
 				// counts as running, so a resume just before would leave its events queued.
 				e.mu.Lock()
-				if _, stillPaused = e.isBotBudgetPaused(ctx, botID); stillPaused {
+				if now, err = e.deps.Store.GetBotBudgetPause(ctx, botID); now != nil || err != nil {
 					e.clearRunningLocked(botID)
 					e.mu.Unlock()
+					if err != nil { // it may have ended
+						e.retryLater(botID)
+					}
 					return
 				}
 				e.mu.Unlock()

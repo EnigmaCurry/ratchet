@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -958,11 +959,18 @@ func TestBudgetRaisedBeforePauseIsStored(t *testing.T) {
 // While it cannot be read whether a bot is paused, its newer events do not overtake those
 // that the pause has parked.
 func TestPauseThatCannotBeRead(t *testing.T) {
+	for _, readable := range []int32{0, 1, 2} { // how often it can be read before that
+		t.Run(fmt.Sprint(readable), func(t *testing.T) { testPauseThatCannotBeRead(t, readable) })
+	}
+}
+
+func testPauseThatCannotBeRead(t *testing.T, readable int32) {
 	ctx := context.Background()
 	f, st, raise := newSpentBudget(t)
 	var broken atomic.Bool
+	var reads atomic.Int32
 	st.onRead = func(context.Context) error {
-		if broken.Load() {
+		if broken.Load() && reads.Add(1) > readable {
 			return errBrokenStore
 		}
 		return nil
