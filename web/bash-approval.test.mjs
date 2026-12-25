@@ -315,6 +315,15 @@ test("tabs reach over exactly the sides of a dialog, also on a narrow screen", (
   assert.match(css, /^\.tabs \{[^}]*margin: 0 calc\(-1 \* var\(--modal-pad, 18px\)\) 16px;/m);
 });
 
+test("the pronunciation guide has no fixed columns wider than a narrow dialog", () => {
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const narrow = /@media \(max-width: ?480px\) \{\s*\.tts-pron[\s\S]*?\n\}/.exec(css);
+  assert.ok(narrow);
+  const columns = /grid-template-columns: ([^;]+);/.exec(narrow[0])[1];
+  assert.equal(columns, "minmax(0, 1fr) 32px 28px");
+  assert.ok(css.indexOf(narrow[0]) > css.lastIndexOf("\n.tts-pron-row {"), "no later rule undoes it");
+});
+
 test("the note describes the Env textarea, breaks a long name, and the label belongs to the field", () => {
   const field = new Function("esc", `${/^function field\([\s\S]*?^}/m.exec(appJS)[0]}; return field;`)((s) => s);
   const html = field("Environment variables", envTextareaHTML({ bash_writes_note: "asks" }, { id: "pod-env", rows: 4, text: "A=<b>" }));
