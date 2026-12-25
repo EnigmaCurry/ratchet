@@ -483,6 +483,10 @@ func (a BashApproval) ToPrompt() BashApprovalPrompt {
 // executed.
 const BashApprovalVerdictFailed = "failed"
 
+// BashApprovalVerdictStopped is likewise that of an approved file write that was stopped, for
+// example by the user, before it was known how it went. Reason says what is known of the file.
+const BashApprovalVerdictStopped = "stopped"
+
 // BashApprovalDecision is stored as JSON in a role="system",
 // event_type="bash_approval_decision" message to record every approval decision
 // in the bot's durable timeline.
@@ -492,7 +496,7 @@ type BashApprovalDecision struct {
 	Command            string    `json:"command"`
 	Cwd                string    `json:"cwd"`
 	Background         bool      `json:"background,omitempty"`
-	Verdict            string    `json:"verdict"` // "approved" | "denied" | "expired" | "cancelled" | "failed"
+	Verdict            string    `json:"verdict"` // "approved" | "denied" | "expired" | "cancelled" | "failed" | "stopped"
 	Who                string    `json:"who"`
 	When               time.Time `json:"when"`
 	Reason             string    `json:"reason,omitempty"`

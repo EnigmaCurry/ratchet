@@ -1043,6 +1043,27 @@ test("an approved file write that failed says so, on the card and in the timelin
   assert.match(renderBashApprovalCardHTML({ id: "a1", tool: "write_file", file_path: "/workspace/.npmrc", file_texts: [] }, { decision: decisionsById.get("a1") }), /but the write failed/);
 });
 
+test("an approved file write that was stopped says so, not that it failed", () => {
+  const msg = (verdict, reason) => ({ event_type: "bash_approval_decision", content: JSON.stringify({ approval_id: "a1", tool: "write_file", command: "write_file /workspace/.npmrc", verdict, who: "alice", reason }) });
+  const card = (reason) => {
+    const { decisionsById } = computeBashApprovalState({ messages: [msg("approved"), msg("stopped", reason)] });
+    return renderBashApprovalCardHTML({ id: "a1", tool: "write_file", file_path: "/workspace/.npmrc", file_texts: [] }, { decision: decisionsById.get("a1") });
+  };
+  assert.match(card("stopped; the file may have changed"), /pill warn">Approved by alice, then stopped; the file may have changed</);
+  assert.match(card("stopped; nothing was appended"), /then stopped; nothing was appended</);
+  assert.match(card(), /then stopped; the file may have changed</);
+  assert.doesNotMatch(card("stopped; the file may have changed"), /failed/);
+  assert.equal(writeFailedToast({ verdict: "stopped", tool: "write_file", reason: "stopped; the file may have changed" }), "The approved write_file was stopped; the file may have changed");
+  const badge = approvedResultBadge("Approved file write (a1, tool=write_file, cwd=/workspace) approved by alice:\nstopped; the file may have changed");
+  assert.deepEqual(badge, { label: "Approved write_file stopped", failed: false });
+  const context = {};
+  vm.runInNewContext(`${extractAppFunction(appJS, "detectToolFailure")}\nglobalThis.detect = detectToolFailure;`, context);
+  for (const tool of ["write_file", "edit_file", "memory_update"]) assert.equal(context.detect(tool, "stopped; the file may have changed").badge, "stopped");
+  assert.equal(context.detect("write_file", "error: no space").badge, "failed");
+  assert.equal(context.detect("read_file", "stopped; the file may have changed"), null);
+  assert.equal(context.detect("write_file", "Wrote 3 bytes to a."), null);
+});
+
 test("a path on the card shows every space, tab and line break", () => {
   const code = (s) => `<span class="hidden-char">${s}</span>`;
   for (const [path, want] of [

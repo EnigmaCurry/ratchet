@@ -2018,6 +2018,9 @@ type fakeSandbox struct {
 
 	podStatus func() model.PodVMStatus // of PodStatus, if not nil
 
+	cutWrite    func() // called before (or, with cutAfter, after) the content of a write is in place, which then answers with ctx's error, if any
+	cutAfter    bool
+	writeErr    error             // of a write, if not nil
 	links       map[string]string // path -> where it leads, for exact writes
 	exactWrites []string
 
@@ -2243,13 +2246,41 @@ func (f *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod,
 	f.writtenFiles[path] = string(data)
 	return true, nil
 }
+
+// cut does write, and ends as a write that is cut does.
+func (f *fakeSandbox) cut(ctx context.Context, write func() error) error {
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	if f.cutWrite == nil {
+		return write()
+	}
+	if !f.cutAfter {
+		f.cutWrite()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return write()
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	f.cutWrite()
+	return ctx.Err()
+}
 func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
+	return f.cut(ctx, func() error { return f.writeFile(path, content) })
+}
+func (f *fakeSandbox) writeFile(path, content string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.writtenFiles[path] = content
 	return nil
 }
 func (f *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return f.cut(ctx, func() error { return f.editFile(path, target, replacement) })
+}
+func (f *fakeSandbox) editFile(path, target, replacement string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if old, ok := f.writtenFiles[path]; ok {

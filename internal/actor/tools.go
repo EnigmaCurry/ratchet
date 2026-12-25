@@ -327,6 +327,9 @@ func (e *Engine) executeTool(tc *toolCtx, call model.ToolCall) string {
 		return "error: invalid arguments JSON: " + err.Error()
 	}
 	result, err := e.dispatchTool(tc, call.Function.Name, args)
+	if errors.As(err, new(writeStopped)) {
+		return err.Error()
+	}
 	if err != nil {
 		e.recordLog("warn", "tool:"+call.Function.Name, tc.pod, tc.bot, fmt.Sprintf("Tool %s failed", call.Function.Name), err.Error())
 		return "error: " + err.Error()
@@ -918,6 +921,21 @@ func (e *Engine) gatedFileWrite(tc *toolCtx, w model.BashApprovalPayload) (strin
 	return e.runFileWrite(tc.ctx, tc.pod, tc.bot, w, byRule)
 }
 
+// writeStopped is the result of a file write that was cancelled, as by Stop: no failure, and
+// nobody saw how it went.
+type writeStopped string
+
+func (w writeStopped) Error() string { return string(w) }
+
+// stoppedWrite is err, or what to say instead if the write was cancelled. The new content can
+// be in place by then: the sandbox puts it there in one step, and answers after it.
+func stoppedWrite(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return writeStopped("stopped; the file may have changed")
+	}
+	return err
+}
+
 // runFileWrite does what w says and nothing else, now or after an approval. With exact
 // (the owner or a rule allowed this path) it fails if a link leads the path elsewhere.
 func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot, w model.BashApprovalPayload, exact bool) (string, error) {
@@ -926,16 +944,28 @@ func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot,
 		write, edit = e.deps.Sandbox.WriteFileExact, e.deps.Sandbox.EditFileExact
 	}
 	path, result := w.FilePath, "Edit applied."
+	changed := func() {
+		e.publishWorkspaceChanged(pod, bot.ID, []string{normalizeWorkspaceEventPath(bot, path)}, w.Tool)
+	}
+	ended := func(err error) (string, error) {
+		if err = stoppedWrite(err); errors.As(err, new(writeStopped)) {
+			changed()
+		}
+		return "", err
+	}
 	switch {
 	case w.Tool == model.BashApprovalToolEditFile:
 		if err := edit(ctx, pod, path, w.EditTarget, w.EditReplacement); err != nil {
-			return "", err
+			return ended(err)
 		}
 	case w.FileAppend:
 		existing, rerr := e.deps.Sandbox.ReadFileBytes(ctx, pod, path, 16*1024*1024)
 		if rerr != nil {
 			// Only a missing file counts as an empty one: after any other error the write
 			// would replace what could not be read.
+			if errors.Is(rerr, context.Canceled) {
+				return "", writeStopped("stopped; nothing was appended")
+			}
 			if !errors.Is(rerr, model.ErrWorkspaceNotFound) {
 				return "", fmt.Errorf("nothing was appended, as the file could not be read: %w", rerr)
 			}
@@ -943,16 +973,16 @@ func (e *Engine) runFileWrite(ctx context.Context, pod model.Pod, bot model.Bot,
 		}
 		combined := string(existing) + w.FileContent
 		if err := write(ctx, pod, path, combined); err != nil {
-			return "", err
+			return ended(err)
 		}
 		result = fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(w.FileContent), path, len(combined))
 	default:
 		if err := write(ctx, pod, path, w.FileContent); err != nil {
-			return "", err
+			return ended(err)
 		}
 		result = fmt.Sprintf("Wrote %d bytes to %s.", len(w.FileContent), path)
 	}
-	e.publishWorkspaceChanged(pod, bot.ID, []string{normalizeWorkspaceEventPath(bot, path)}, w.Tool)
+	changed()
 	return result, nil
 }
 
@@ -2082,6 +2112,9 @@ func (e *Engine) toolMemoryUpdate(tc toolCtx, args map[string]any) (string, erro
 	case "write":
 		content := strArg(args, "content")
 		if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, memPath, content); err != nil {
+			if err = stoppedWrite(err); errors.As(err, new(writeStopped)) {
+				e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{memPath}, "memory_update")
+			}
 			return "", err
 		}
 		_ = e.deps.Store.SaveCachedMemory(tc.ctx, tc.bot.ID, content)

@@ -792,7 +792,10 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		}
 		var body strings.Builder
 		fmt.Fprintf(&body, "Approved %s (%s, tool=%s, cwd=%s) approved by %s:\n", approvalNoun(apr.Payload), apr.ID, toolLabel, apr.Payload.Cwd, apr.DecidedBy)
-		if runErr != nil {
+		stopped := errors.As(runErr, new(writeStopped))
+		if stopped {
+			body.WriteString(runErr.Error())
+		} else if runErr != nil {
 			fmt.Fprintf(&body, "error: %v", runErr)
 		} else {
 			body.WriteString(output)
@@ -833,8 +836,12 @@ func (e *Engine) executePendingApprovedEvents(ctx, turnCtx context.Context, pod 
 		}
 		if runErr != nil && model.IsFileWriteTool(apr.Payload.Tool) {
 			// The card says "approved" and nothing of how it went, which for a write is
-			// all there is to know: it now says that the write failed.
-			e.appendApprovalDecisionMessage(ctx, apr, model.BashApprovalVerdictFailed, apr.DecidedBy, now, runErr.Error(), "")
+			// all there is to know: it now says that the write failed, or was stopped.
+			verdict := model.BashApprovalVerdictFailed
+			if stopped {
+				verdict = model.BashApprovalVerdictStopped
+			}
+			e.appendApprovalDecisionMessage(ctx, apr, verdict, apr.DecidedBy, now, runErr.Error(), "")
 		}
 	}
 	return executedOrOther, ranApproved, nil

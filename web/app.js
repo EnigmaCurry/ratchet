@@ -7828,6 +7828,10 @@ function detectToolFailure(toolName, resultText) {
       detail,
     };
   }
+  // A file write that was stopped before it was known how it went (the actor's writeStopped).
+  if (["write_file", "edit_file", "memory_update"].includes(toolName) && /^stopped; (the file may have changed|nothing was appended)$/.test(raw)) {
+    return { kind: "error", badge: "stopped", headline: raw, detail: raw };
+  }
   if (toolName === "bash" || !toolName) {
     const m = /^exit_code:\s*(-?\d+)(?:\r?\n|$)/.exec(raw);
     if (m) {
