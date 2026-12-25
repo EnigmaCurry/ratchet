@@ -369,43 +369,79 @@ func TestVaultHasTimeStoredLast(t *testing.T) {
 	h.wantTime(t, "in the end", 600)
 }
 
+// call does a request that must succeed.
+func (h *lockHarness) call(t *testing.T, path string, body, answer any) {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	rec := h.api(http.MethodPost, path, string(b))
+	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), answer); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newPodWithKey enrolls a security key and makes an encrypted Pod for it. touch has the key
+// answer the challenge that it gets from path, for the request that comes next.
+func (h *lockHarness) newPodWithKey(t *testing.T) (pod model.Pod, touch func(path string) map[string]any) {
+	t.Helper()
+	challenge := func(b model.WebAuthnBeginResponse) string { return b.PublicKey.(map[string]any)["challenge"].(string) }
+	const origin = "https://" + lockRPID
+	var begin model.WebAuthnBeginResponse
+	h.call(t, "/api/security/webauthn/register/begin", map[string]any{"name": "key"}, &begin)
+	priv, reg := testBuildP256Attestation(lockRPID, challenge(begin), origin, []byte("key"))
+	prf := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	var enrolled model.WebAuthnFinishRegisterResponse
+	h.call(t, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{ChallengeID: begin.ChallengeID, Name: "key", PRFOutput: prf, Credential: reg}, &enrolled)
+	h.call(t, "/api/pods", map[string]any{"slug": "q", "encrypted": true, "auto_lock_seconds": 7200}, &pod)
+	count := uint32(1)
+	return pod, func(path string) map[string]any {
+		var begin model.WebAuthnBeginResponse
+		h.call(t, path, map[string]any{}, &begin)
+		count++
+		return map[string]any{"method": "webauthn", "challenge_id": begin.ChallengeID,
+			"credential": testBuildP256Assertion(lockRPID, challenge(begin), origin, []byte("key"), priv, count), "prf_output": prf}
+	}
+}
+
 // The auto-lock time is made shorter while the security key for "+0h" is checked. The new
 // time applies.
 func TestReupHasTimeStoredMeanwhile(t *testing.T) {
 	h := newLockHarness(t)
-	call := func(path string, body, answer any) {
-		t.Helper()
-		b, _ := json.Marshal(body)
-		rec := h.api(http.MethodPost, path, string(b))
-		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
-			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), answer); err != nil {
-			t.Fatal(err)
-		}
-	}
-	challenge := func(b model.WebAuthnBeginResponse) string { return b.PublicKey.(map[string]any)["challenge"].(string) }
-	const origin = "https://" + lockRPID
-	var begin model.WebAuthnBeginResponse
-	call("/api/security/webauthn/register/begin", map[string]any{"name": "key"}, &begin)
-	priv, reg := testBuildP256Attestation(lockRPID, challenge(begin), origin, []byte("key"))
-	prf := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
-	var enrolled model.WebAuthnFinishRegisterResponse
-	call("/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{ChallengeID: begin.ChallengeID, Name: "key", PRFOutput: prf, Credential: reg}, &enrolled)
-	var pod model.Pod
-	call("/api/pods", map[string]any{"slug": "q", "encrypted": true, "auto_lock_seconds": 7200}, &pod)
-	call("/api/pods/"+pod.ID+"/unlock/reup/begin", map[string]any{}, &begin)
-
+	pod, touch := h.newPodWithKey(t)
+	body := touch("/api/pods/" + pod.ID + "/unlock/reup/begin")
 	h.used = func() {
 		if rec := h.api(http.MethodPut, "/api/pods/"+pod.ID, `{"auto_lock_seconds": 600}`); rec.Code != http.StatusOK {
 			t.Errorf("%d %s", rec.Code, rec.Body)
 		}
 	}
+	body["hours"] = 0
 	var answer map[string]any
-	call("/api/pods/"+pod.ID+"/unlock/reup", map[string]any{"hours": 0, "method": "webauthn", "challenge_id": begin.ChallengeID,
-		"credential": testBuildP256Assertion(lockRPID, challenge(begin), origin, []byte("key"), priv, 2), "prf_output": prf}, &answer)
+	h.call(t, "/api/pods/"+pod.ID+"/unlock/reup", body, &answer)
 	if got := h.vt.PodAutoLockSeconds(pod); got != 600 || answer["auto_lock_seconds"] != 600.0 {
 		t.Errorf("locks after %d s, answer %v; want 600", got, answer)
+	}
+}
+
+// The Pod is locked while the security key of an unlock is checked. It stays locked.
+func TestLockWhileKeyIsChecked(t *testing.T) {
+	h := newLockHarness(t)
+	pod, touch := h.newPodWithKey(t)
+	unlock := func() int {
+		body, _ := json.Marshal(touch("/api/security/webauthn/authenticate/begin"))
+		return h.api(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", string(body)).Code
+	}
+	h.used = func() { h.call(t, "/api/pods/"+pod.ID+"/lock", nil, new(any)) }
+	if code := unlock(); code == http.StatusOK {
+		t.Error("unlocked")
+	}
+	if _, usable := h.vt.PeekPodDEK(pod.ID); usable {
+		t.Error("the key can be used")
+	}
+	h.used = nil
+	if code := unlock(); code != http.StatusOK {
+		t.Errorf("an unlock after the lock: %d", code)
 	}
 }
 

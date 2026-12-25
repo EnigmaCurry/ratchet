@@ -104,6 +104,8 @@ type Vault struct {
 	held           map[string]*podHold // the Pods being unlocked or in onLock; see tryHold
 	locking        map[string]struct{} // the Pods that lockExpired has begun with
 	lockSlots      chan struct{}       // of maxLockWork
+	locks          uint64              // how often any Pod was locked
+	lastLock       map[string]uint64   // locks at each Pod's last one
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
 	slotMigrations map[string]PendingSlotMigration
@@ -122,7 +124,6 @@ type podHold struct {
 	done            chan struct{} // closed at the end
 	autoLockSeconds int           // set by UpdatePodAutoLock
 	forgotten       bool          // set by ForgetPod
-	locked          bool          // set by LockPodAndFinish
 }
 
 // New creates an empty zero-knowledge in-memory Vault keyring. Every encrypted
@@ -134,6 +135,7 @@ func New() *Vault {
 		held:           map[string]*podHold{},
 		locking:        map[string]struct{}{},
 		lockSlots:      make(chan struct{}, maxLockWork),
+		lastLock:       map[string]uint64{},
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
 		slotMigrations: map[string]PendingSlotMigration{},
@@ -143,13 +145,52 @@ func New() *Vault {
 	}
 }
 
-func (v *Vault) markExpiredLocked(podID string, e *unlockedPodEntry) {
-	ZeroBytes(e.dek)
-	delete(v.unlocked, podID)
-	if v.due == nil {
-		v.due = map[string]struct{}{}
+// wipeLocked locks the Pod: its key is gone, and every unlock that has begun fails. It
+// reports whether there was a key.
+func (v *Vault) wipeLocked(podID string) bool {
+	v.locks++
+	v.lastLock[podID] = v.locks
+	e, ok := v.unlocked[podID]
+	if ok {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
 	}
+	return ok
+}
+
+func (v *Vault) lockDueLocked(podID string) {
+	v.wipeLocked(podID)
 	v.due[podID] = struct{}{}
+}
+
+// expireLocked locks all Pods whose time is over.
+func (v *Vault) expireLocked() {
+	now := v.now().UTC()
+	for podID, e := range v.unlocked {
+		if entryExpired(e, now) {
+			v.lockDueLocked(podID)
+		}
+	}
+}
+
+type unlockBegunKey struct{}
+
+// UnlockBegins returns ctx for an unlock that begins now. The unlock fails if its Pod is
+// locked after this, for whatever reason, and however long it waits: a locked Pod needs an
+// unlock that began after the lock. Without this an unlock begins with the call of the Vault.
+func (v *Vault) UnlockBegins(ctx context.Context) context.Context {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.expireLocked() // what is over already is not a later lock
+	return context.WithValue(ctx, unlockBegunKey{}, v.locks)
+}
+
+// stillBegunLocked fails if the Pod was locked since UnlockBegins.
+func (v *Vault) stillBegunLocked(ctx context.Context, podID string) error {
+	if v.lastLock[podID] > ctx.Value(unlockBegunKey{}).(uint64) {
+		return fmt.Errorf("%w: it was locked meanwhile", ErrStaysLocked)
+	}
+	return nil
 }
 
 func (v *Vault) now() time.Time { return v.nowFn() }
@@ -230,6 +271,9 @@ func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
 }
 
 func (v *Vault) unlockPodWithDEKAndOrigin(ctx context.Context, pod model.Pod, dek []byte, method, credIDB64 string, readPod func(context.Context, string) (model.Pod, error)) (time.Time, error) {
+	if ctx.Value(unlockBegunKey{}) == nil {
+		ctx = v.UnlockBegins(ctx)
+	}
 	// While the Pod is held nothing else unlocks it: found locked, it still is when its
 	// key is set.
 	for busy := v.tryHold(pod.ID); busy != nil; busy = v.tryHold(pod.ID) {
@@ -249,12 +293,12 @@ func (v *Vault) unlockPodWithDEKAndOrigin(ctx context.Context, pod model.Pod, de
 	}
 
 	v.mu.Lock()
-	e, ok := v.unlocked[pod.ID]
-	if ok && entryExpired(e, v.now().UTC()) {
-		v.markExpiredLocked(pod.ID, e)
-		ok = false
+	v.expireLocked()
+	if err := v.stillBegunLocked(ctx, pod.ID); err != nil {
+		v.mu.Unlock()
+		return time.Time{}, err // whoever locked it does the rest
 	}
-	if !ok {
+	if _, ok := v.unlocked[pod.ID]; !ok {
 		beforeUnlock := v.beforeUnlock
 		v.mu.Unlock()
 		// First the rest of the lock: it must neither be left out nor hit the unlocked Pod.
@@ -272,8 +316,8 @@ func (v *Vault) unlockPodWithDEKAndOrigin(ctx context.Context, pod model.Pod, de
 	if hold.forgotten {
 		return time.Time{}, fmt.Errorf("%w: it was deleted: %w", ErrStaysLocked, model.ErrNotFound)
 	}
-	if hold.locked {
-		return time.Time{}, fmt.Errorf("%w: it was locked meanwhile", ErrStaysLocked)
+	if err := v.stillBegunLocked(ctx, pod.ID); err != nil {
+		return time.Time{}, err
 	}
 	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
 	if hold.autoLockSeconds > 0 {
@@ -331,7 +375,7 @@ func (v *Vault) PodUnlockOrigin(podID string) (method string, credIDB64 string, 
 		return "", "", false
 	}
 	if entryExpired(e, now) {
-		v.markExpiredLocked(podID, e)
+		v.lockDueLocked(podID)
 		return "", "", false
 	}
 	return e.unlockMethod, e.unlockCredID, true
@@ -354,29 +398,16 @@ func (v *Vault) LockPod(podID string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	delete(v.due, podID)
-	e, ok := v.unlocked[podID]
-	if !ok {
-		return false
-	}
-	ZeroBytes(e.dek)
-	delete(v.unlocked, podID)
-	return true
+	return v.wipeLocked(podID)
 }
 
 // LockPodAndFinish is LockPod for a Pod that is not about to be deleted: it also ends what
 // still runs in the Pod, with the function given to OnLock. An unlock that is under way
-// fails; this waits for its end, or that of an onLock. If it returns an error, the Pod is
+// or still waits fails; this waits for its end, or that of an onLock. If it returns an error, the Pod is
 // locked, but the rest is still to be done, as after its time is over.
 func (v *Vault) LockPodAndFinish(podID string) error {
 	v.mu.Lock()
-	if e, ok := v.unlocked[podID]; ok {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, podID)
-	}
-	v.due[podID] = struct{}{}
-	if h, ok := v.held[podID]; ok {
-		h.locked = true
-	}
+	v.lockDueLocked(podID)
 	v.mu.Unlock()
 	for busy := v.tryHold(podID); busy != nil; busy = v.tryHold(podID) {
 		<-busy
@@ -403,7 +434,7 @@ func (v *Vault) TouchPod(podID string) {
 	now := v.now().UTC()
 	v.mu.Lock()
 	if e, ok := v.unlocked[podID]; ok && entryExpired(e, now) {
-		v.markExpiredLocked(podID, e)
+		v.lockDueLocked(podID)
 	}
 	v.mu.Unlock()
 }
@@ -419,7 +450,7 @@ func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	}
 	if e, ok := v.unlocked[podID]; ok {
 		if entryExpired(e, now) {
-			v.markExpiredLocked(podID, e) // a longer time must not bring it back
+			v.lockDueLocked(podID) // a longer time must not bring it back
 		} else {
 			e.autoLockSeconds = autoS
 		}
@@ -440,7 +471,7 @@ func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Ti
 		return time.Time{}, model.ErrPodLocked
 	}
 	if entryExpired(e, now) {
-		v.markExpiredLocked(pod.ID, e)
+		v.lockDueLocked(pod.ID)
 		return time.Time{}, model.ErrPodLocked
 	}
 	e.unlockedAt = now
@@ -467,7 +498,7 @@ func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
 		return nil, false
 	}
 	if entryExpired(e, now) {
-		v.markExpiredLocked(podID, e)
+		v.lockDueLocked(podID)
 		return nil, false
 	}
 	cp := make([]byte, len(e.dek))
@@ -487,7 +518,7 @@ func (v *Vault) PeekPodDEK(podID string) ([]byte, bool) {
 		return nil, false
 	}
 	if entryExpired(e, now) {
-		v.markExpiredLocked(podID, e)
+		v.lockDueLocked(podID)
 		return nil, false
 	}
 	cp := make([]byte, len(e.dek))
@@ -524,7 +555,7 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		return true, nil
 	}
 	if entryExpired(e, now) {
-		v.markExpiredLocked(pod.ID, e)
+		v.lockDueLocked(pod.ID)
 		return true, nil
 	}
 	autoS := effectiveAutoLockS(e.autoLockSeconds)
@@ -538,11 +569,7 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 func (v *Vault) SweepExpired() []string {
 	now := v.now().UTC()
 	v.mu.Lock()
-	for podID, e := range v.unlocked {
-		if entryExpired(e, now) {
-			v.markExpiredLocked(podID, e)
-		}
-	}
+	v.expireLocked()
 	var lockedIDs []string
 	if len(v.due) > 0 {
 		lockedIDs = make([]string, 0, len(v.due))

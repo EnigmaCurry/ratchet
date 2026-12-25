@@ -3,9 +3,11 @@ package vault
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -391,7 +393,7 @@ func TestLockDuringUnlock(t *testing.T) {
 		lock := async(func() error { return h.LockPodAndFinish("p") })
 		for asked := false; !asked; time.Sleep(time.Millisecond) {
 			h.Vault.mu.Lock()
-			asked = h.held["p"].locked
+			asked = h.locks == 2 // the first is the end of its time
 			h.Vault.mu.Unlock()
 		}
 		close(goOn)
@@ -463,5 +465,131 @@ func TestLockedAtStart(t *testing.T) {
 	h.want("in all", "lock "+first, "lock "+other, "cancel "+other)
 	if !h.usable(other) || !h.usable("early") {
 		t.Error("an unlocked Pod was locked")
+	}
+}
+
+// An unlock waits for another one or for a lock. Then the Pod is locked, again. The unlock
+// began before that, so it fails; one that begins afterwards does not.
+func TestLockEndsWaitingUnlock(t *testing.T) {
+	for _, waitsFor := range []string{"unlock", "auto-lock", "lock"} {
+		for name, lock := range map[string]func(h *autoLockHarness) error{
+			"lock":     func(h *autoLockHarness) error { return h.LockPodAndFinish("p") },
+			"expiry":   func(h *autoLockHarness) error { h.expire(); return nil },
+			"deletion": func(h *autoLockHarness) error { h.LockPod("p"); return nil },
+			"deleted":  func(h *autoLockHarness) error { h.ForgetPod("p"); return nil },
+		} {
+			if name == "expiry" && waitsFor != "unlock" {
+				continue // it is locked already
+			}
+			t.Run(name+" while it waits for "+waitsFor, func(t *testing.T) {
+				h := newAutoLockHarness(t)
+				inside, goOn := make(chan struct{}, 9), make(chan struct{})
+				wait := func() { inside <- struct{}{}; <-goOn }
+				h.start(time.Hour)
+				h.open("p")
+				var first <-chan error
+				switch waitsFor {
+				case "unlock":
+					h.ReadPodWith(func(context.Context, string) (model.Pod, error) {
+						wait()
+						return model.Pod{ID: "p", Encrypted: true, AutoLockSeconds: 60}, nil
+					})
+					first = async(func() error { return h.unlock(t.Context(), "p") })
+				case "auto-lock":
+					h.lock = func(string) error { wait(); return nil }
+					h.expire()
+					first = async(func() error { h.lockExpired(t.Context()).Wait(); return nil })
+				case "lock":
+					h.lock = func(string) error { wait(); return nil }
+					first = async(func() error { return h.LockPodAndFinish("p") })
+				}
+				<-inside
+				ctx := h.UnlockBegins(t.Context())
+				unlock := async(func() error { return h.unlock(ctx, "p") })
+				time.Sleep(10 * time.Millisecond) // it waits
+				before := h.usable("p")
+				locked := async(func() error { return lock(h) })
+				for end := time.Now().Add(5 * time.Second); before && h.usable("p") && time.Now().Before(end); {
+					time.Sleep(time.Millisecond)
+				}
+				time.Sleep(10 * time.Millisecond)
+				close(goOn)
+				err := soon(t, "unlock", unlock)
+				if !errors.Is(err, ErrStaysLocked) || h.usable("p") {
+					t.Errorf("%v, usable %v; want it to stay locked", err, h.usable("p"))
+				}
+				if err := soon(t, name, locked); err != nil {
+					t.Error(err)
+				}
+				if err := soon(t, waitsFor, first); waitsFor == "unlock" && !errors.Is(err, ErrStaysLocked) {
+					t.Errorf("the unlock that it waited for: %v", err)
+				}
+				if err := h.unlock(t.Context(), "p"); err != nil || !h.usable("p") {
+					t.Errorf("an unlock after that: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// Locks, unlocks, deletions and expiries in any order: once a lock has returned, a key that
+// can be used is that of an unlock that began after the call of the lock.
+func TestLockNeedsNewUnlock(t *testing.T) {
+	h := newAutoLockHarness(t)
+	h.lock = func(string) error {
+		time.Sleep(time.Duration(rand.IntN(100)) * time.Microsecond)
+		if rand.IntN(5) == 0 {
+			return errors.New("engine is down")
+		}
+		return nil
+	}
+	h.OnLock(h.lock)
+	var clock, wrong, usable atomic.Int64
+	var locked [3]atomic.Int64 // when the last lock was called that has returned
+	check := func(i int) {
+		after := locked[i].Load()
+		dek, ok := h.PeekPodDEK(fmt.Sprint("p", i))
+		if !ok {
+			return
+		}
+		usable.Add(1)
+		if began := int64(binary.BigEndian.Uint64(dek)); began < after {
+			wrong.Add(1)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 1500 {
+				i := rand.IntN(len(locked))
+				pod := model.Pod{ID: fmt.Sprint("p", i), Encrypted: true, AutoLockSeconds: 60}
+				switch n := rand.IntN(20); {
+				case n < 12:
+					ctx := h.UnlockBegins(t.Context())
+					dek := make([]byte, 32)
+					binary.BigEndian.PutUint64(dek, uint64(clock.Add(1)))
+					time.Sleep(time.Duration(rand.IntN(50)) * time.Microsecond)
+					h.unlockPodWithDEKAndOrigin(ctx, pod, dek, "", "", nil)
+				case n < 18:
+					called := clock.Add(1)
+					if n == 17 {
+						h.ForgetPod(pod.ID)
+					} else {
+						h.LockPodAndFinish(pod.ID)
+					}
+					for old := locked[i].Load(); old < called && !locked[i].CompareAndSwap(old, called); old = locked[i].Load() {
+					}
+				case n == 18:
+					h.expire()
+				default:
+					h.lockExpired(t.Context()).Wait()
+				}
+				check(i)
+			}
+		})
+	}
+	wg.Wait()
+	if wrong.Load() > 0 || usable.Load() < 100 {
+		t.Errorf("%d of %d times the key of an unlock that began before the lock", wrong.Load(), usable.Load())
 	}
 }

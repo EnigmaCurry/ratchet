@@ -619,6 +619,7 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
 		return
 	}
+	r = r.WithContext(s.deps.Vault.UnlockBegins(r.Context()))
 	if err := s.deps.Vault.CheckRateLimit(client.UserID); err != nil {
 		writeError(w, http.StatusTooManyRequests, err.Error())
 		return

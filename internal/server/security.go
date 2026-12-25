@@ -1025,6 +1025,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
 		return
 	}
+	r = r.WithContext(s.deps.Vault.UnlockBegins(r.Context()))
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
