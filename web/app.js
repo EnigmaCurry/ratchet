@@ -31083,7 +31083,7 @@ async function reloadAccountImageSettingsModalBody(expectedModal = null) {
       <form data-form="account-image-settings" id="account-image-settings-form" data-has-key="${hasKey ? "1" : "0"}" data-saved-model="${escAttr(savedModel)}">
         <div class="small muted" style="margin:0 0 12px; line-height:1.5">
           Configure an optional OpenAI-compatible image pipeline on your user account (<strong>${esc((cfg && cfg.user) || (state.me && state.me.user) || "account")}</strong>).
-          Stored server-side at the account level — never exposed inside Pod container environment variables — and usable by any bot via <code>generate_image</code> as well as <strong>Goldeneye</strong> 3D character UV texture generation.
+          Stored server-side at the account level — never exposed inside Pod container environment variables — and usable by any bot in your own Pods via <code>generate_image</code> as well as <strong>Goldeneye</strong> 3D character UV texture generation.
         </div>
         ${field(
           `API key ${hasKey ? `(saved: ${hint})` : "(optional)"}`,

@@ -64,17 +64,8 @@ func (s *imageStubs) key(kind, rawURL string) string {
 func TestImageKeysReachTheirOwnServerOnly(t *testing.T) {
 	env := newStaleEnv(t)
 	stubs := newImageStubs(t)
-	cfg := env.cfg
-	cfg.ImageBaseURL, cfg.ImageAPIKey, cfg.ImageModel = stubs.home, stubs.key("server", stubs.home), "gpt-image-1"
-	env.srv = server.New(server.Deps{Cfg: cfg, Store: env.st, Sandbox: env.sb, Hub: env.hub, Actor: env.fa, Secrets: env.sealer,
-		ImageGen:       imagegen.NewClient(cfg.ImageBaseURL, cfg.ImageAPIKey, cfg.ImageModel, nil),
-		AuthMiddleware: auth.Middleware(cfg.AuthUserHeader, ""), UserFromContext: asRyan})
-	pod := env.makePod(t, "pod")
-	bot, err := env.st.CreateBot(t.Context(), model.Bot{PodID: pod.ID, Name: "bot"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const path = "/api/account/image-settings"
+	bot := env.useImages(t, stubs.home, stubs.key("server", stubs.home))
+	const path = imageSettingsPath
 	post := func(path, body string) *httptest.ResponseRecorder {
 		rec := env.do(t, http.MethodPost, path, body)
 		if strings.Contains(rec.Body.String(), "secret-") {
@@ -127,8 +118,11 @@ func TestImageKeysReachTheirOwnServerOnly(t *testing.T) {
 					for _, draft := range []string{`{}`, `{"image_base_url":""}`, fmt.Sprintf(`{"image_base_url":%q}`, stubs.one), fmt.Sprintf(`{"image_base_url":%q}`, stubs.two)} {
 						post(path+"/models", draft)
 					}
-					post("/api/bots/"+bot.ID+"/avatar/generate-texture", `{"prompt":"p"}`)
-					post("/api/bots/"+bot.ID+"/avatar/generate-torso-texture", `{"prompt":"p"}`)
+					for _, rec := range env.makeImages(t, bot) {
+						if strings.Contains(rec.Body.String(), "secret-") {
+							t.Errorf("image: the answer shows a key: %s", rec.Body)
+						}
+					}
 				}
 				if len(stubs.wrong) > 0 {
 					t.Fatalf("from %+v, %s while %s is saved: %q", start, body, other, stubs.wrong)
@@ -157,7 +151,7 @@ func TestImageKeysReachTheirOwnServerOnly(t *testing.T) {
 func TestOldPageKeepsImageKeyAway(t *testing.T) {
 	env := newStaleEnv(t)
 	stubs := newImageStubs(t)
-	const path = "/api/account/image-settings"
+	const path = imageSettingsPath
 	for _, c := range []struct {
 		body string
 		code int
@@ -184,7 +178,7 @@ func TestOldPageKeepsImageKeyAway(t *testing.T) {
 func TestImageSettingsSayThatAKeyIsNeeded(t *testing.T) {
 	env := newStaleEnv(t)
 	stubs := newImageStubs(t)
-	const path = "/api/account/image-settings"
+	const path = imageSettingsPath
 	rec := env.put(path, fmt.Sprintf(`{"image_base_url":%q}`, stubs.one))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), imagegen.NoKey) {
 		t.Errorf("save: %d %s", rec.Code, rec.Body)

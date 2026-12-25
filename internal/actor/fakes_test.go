@@ -1348,25 +1348,6 @@ func (s *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserS
 	return nil
 }
 
-func (s *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if us, ok := s.userSettings[preferredUser]; ok && (us.ImageAPIKey != "" || us.ImageBaseURL != "") {
-		return &us, nil
-	}
-	var best *model.UserSettings
-	for _, us := range s.userSettings {
-		if us.ImageAPIKey == "" && us.ImageBaseURL == "" {
-			continue
-		}
-		c := us
-		if best == nil || c.UpdatedAt.After(best.UpdatedAt) {
-			best = &c
-		}
-	}
-	return best, nil
-}
-
 func (s *fakeStore) CreatePushPairCode(ctx context.Context, code model.PushPairCode) (model.PushPairCode, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

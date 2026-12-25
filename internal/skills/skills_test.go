@@ -777,9 +777,6 @@ func (f *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.Us
 func (f *fakeStore) EditUserSettings(context.Context, string, func(model.UserSettings) (model.UserSettingsChange, error)) (before, after model.UserSettings, err error) {
 	return before, after, nil
 }
-func (f *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
-	return nil, nil
-}
 func (f *fakeStore) CreatePushPairCode(ctx context.Context, code model.PushPairCode) (model.PushPairCode, error) {
 	return code, nil
 }

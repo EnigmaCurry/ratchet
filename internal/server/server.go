@@ -555,13 +555,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// resolveUserImageSettings resolves the user's account-level image-generation
-// settings, overlaying config env fallbacks. enabled is true when a key or a
-// custom endpoint is configured.
+// resolveUserImageSettings returns the user's own image settings, completed with the
+// server's, and never those of another user. enabled is false when neither has a key or a URL.
 func (s *Server) resolveUserImageSettings(ctx context.Context, user string) (baseURL, apiKey, modelName string, enabled bool) {
 	var settings *model.UserSettings
 	if s.deps.Store != nil && user != "" {
-		if us, err := s.deps.Store.ResolveImageGenSettings(ctx, user); err == nil && us != nil {
+		if us, err := s.deps.Store.GetUserSettings(ctx, user); err == nil && us != nil {
 			settings = us
 		}
 	}
