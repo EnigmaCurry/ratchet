@@ -35,6 +35,8 @@ func TestSameServer(t *testing.T) {
 		{"ssh://me@img", "ssh://you@img", false},
 		{"ssh://", "ssh://", false},
 		{"http://%", "http://%", false},
+		{"http://BÜCHER.example/v1", "http://BÜCHER.example/v2", true},
+		{"http://BÜCHER.example", "http://bücher.example", false},
 	} {
 		if imagegen.SameServer(c.a, c.b) != c.same || imagegen.SameServer(c.b, c.a) != c.same {
 			t.Errorf("%q and %q: want %v", c.a, c.b, c.same)
@@ -60,13 +62,46 @@ func TestAccount(t *testing.T) {
 		{&model.UserSettings{ImageBaseURL: "https://api.openai.com/v1"}, "", "https://api.openai.com/v1", "server-key", "server-model", true},
 		{&model.UserSettings{ImageBaseURL: "http://other/v1", ImageAPIKey: "own"}, server, "http://other/v1", "own", "server-model", true},
 	} {
-		url, key, name, enabled := imagegen.Account(c.us, c.serverURL, "server-key", "server-model")
+		url, key, name, enabled := imagegen.Account(c.us, false, c.serverURL, "server-key", "server-model")
 		if url != c.url || key != c.key || name != c.imgName || enabled != c.enabled {
 			t.Errorf("%+v with %q: got %q %q %q %v", c.us, c.serverURL, url, key, name, enabled)
 		}
 	}
-	if _, _, _, enabled := imagegen.Account(nil, "", "", ""); enabled {
+	if _, _, _, enabled := imagegen.Account(nil, false, "", "", ""); enabled {
 		t.Error("enabled with neither a key nor a URL")
+	}
+}
+
+// TestAccountSSH: an own ssh:// address is an admin's only. For others it is as if there were
+// no settings, but a key and a model for the server's own address stay.
+func TestAccountSSH(t *testing.T) {
+	const web, tunnel = "http://img:8080/v1", "ssh://img:8080/v1"
+	for _, c := range []struct {
+		own, serverURL string
+		admin          bool
+		want           string
+	}{
+		{"ssh://mine", web, true, "ssh://mine own m"},
+		{"ssh://mine", web, false, web + " server-key server-model"},
+		{"ssh://mine", "", false, " server-key server-model"},
+		{"SSH://mine", web, false, web + " server-key server-model"},
+		{" ssh://mine", web, false, web + " server-key server-model"},
+		{"ssh://", web, false, web + " server-key server-model"},
+		{"ssh://mine", tunnel, false, tunnel + " server-key server-model"},
+		{tunnel, tunnel, false, tunnel + " own m"},
+		{"ssh://img:8080/v2", tunnel, true, "ssh://img:8080/v2 own m"},
+		{"ssh://img:8080/v2", tunnel, false, tunnel + " own m"},
+		{"", tunnel, false, tunnel + " own m"},
+		{"https://ssh", web, false, "https://ssh own m"},
+	} {
+		us := &model.UserSettings{ImageBaseURL: c.own, ImageAPIKey: "own", ImageModel: "m"}
+		url, key, name, _ := imagegen.Account(us, c.admin, c.serverURL, "server-key", "server-model")
+		if got := url + " " + key + " " + name; got != c.want {
+			t.Errorf("%q, server %q, admin %v: %q, want %q", c.own, c.serverURL, c.admin, got, c.want)
+		}
+	}
+	if _, _, _, enabled := imagegen.Account(&model.UserSettings{ImageBaseURL: "ssh://mine", ImageAPIKey: "own"}, false, "", "", ""); enabled {
+		t.Error("enabled by an address that is not used")
 	}
 }
 

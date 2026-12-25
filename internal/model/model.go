@@ -1872,7 +1872,6 @@ type Store interface {
 	EditUserSettings(ctx context.Context, user string, edit func(current UserSettings) (UserSettingsChange, error)) (before, after UserSettings, err error)
 	SetUserDefaultLLMModel(ctx context.Context, user, modelRowID string) error
 	SetUserDefaultVisionLLMModel(ctx context.Context, user, modelRowID string) error
-	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
 
 	// Per-User LLM Endpoints & Models
 	CreateLLMEndpoint(ctx context.Context, ep LLMEndpoint) (LLMEndpoint, error)

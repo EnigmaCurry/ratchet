@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -66,6 +67,7 @@ func NewClient(defaultBaseURL, defaultAPIKey, defaultModel string, httpClient *h
 	if strings.HasPrefix(c.baseURL, "ssh://") {
 		if _, _, _, err := parseSSHURL(c.baseURL); err != nil {
 			c.sshErr = err
+			log.Printf("ratchet [ERROR] the configured image address is not used: %v", err)
 		}
 	}
 	return c
@@ -229,6 +231,7 @@ func (c *Client) resolveTarget(baseURL string) (string, *http.Client, error) {
 	if strings.HasPrefix(baseURL, "ssh://") {
 		target, remotePort, basePath, err := parseSSHURL(baseURL)
 		if err != nil {
+			log.Printf("ratchet [ERROR] an image address is not used: %v", err)
 			return "", nil, err
 		}
 		return "http://ssh-imagegen" + basePath, &http.Client{
@@ -622,6 +625,9 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 		}
 	}
 
+	if err := sshconn.CheckAddress(hostPort); err != nil {
+		return "", "", "", fmt.Errorf("imagegen: %w", err)
+	}
 	target = hostPort
 	remotePort = "8091"
 	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
@@ -629,9 +635,6 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 			target = hostPort[:i]
 			remotePort = p
 		}
-	}
-	if target == "" {
-		return "", "", "", fmt.Errorf("imagegen: ssh:// URL missing host")
 	}
 	return target, remotePort, basePath, nil
 }
@@ -649,7 +652,7 @@ func newSSHTransport(target, remotePort string) *http.Transport {
 
 func sshDialer(target, remotePort string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, target}
+		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-T", "-W", "127.0.0.1:" + remotePort, "--", target}
 		return sshconn.Dial(ctx, "imagegen", "ssh-imagegen", args...)
 	}
 }

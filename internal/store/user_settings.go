@@ -126,31 +126,3 @@ func (s *SQLiteStore) SetUserDefaultVisionLLMModel(ctx context.Context, user, mo
 	)
 	return err
 }
-
-// ResolveImageGenSettings resolves the account-level image-generation settings
-// used by webhook/schedule/bot turns in any Pod: it prefers preferredUser's row
-// when it actually configures a key or endpoint, else falls back to the most
-// recently updated row that does, else returns (nil, nil).
-func (s *SQLiteStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
-	if preferredUser != "" {
-		us, err := s.GetUserSettings(ctx, preferredUser)
-		if err != nil {
-			return nil, err
-		}
-		if us != nil && (us.ImageAPIKey != "" || us.ImageBaseURL != "") {
-			return us, nil
-		}
-	}
-	row := s.db.QueryRowContext(ctx,
-		`SELECT `+userSettingsColumns+` FROM user_settings
-		 WHERE image_api_key != '' OR image_base_url != ''
-		 ORDER BY updated_at DESC LIMIT 1`)
-	var us model.UserSettings
-	if err := scanUserSettings(row, &us); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &us, nil
-}

@@ -1842,7 +1842,7 @@ func TestEncryptedPodAndBotEnvAtRest(t *testing.T) {
 	}
 }
 
-func TestUserSettingsRoundTripAndResolve(t *testing.T) {
+func TestUserSettingsRoundTrip(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
@@ -1873,45 +1873,9 @@ func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", got)
 	}
 
-	// A second, later user qualifies for resolution.
-	bob := model.UserSettings{
-		User:         "bob@example.com",
-		ImageBaseURL: "http://local:8080/v1",
-	}
-	if err := s.UpsertUserSettings(ctx, bob); err != nil {
-		t.Fatalf("UpsertUserSettings(bob): %v", err)
-	}
-
-	// Preferred user resolves to its own row.
-	res, err := s.ResolveImageGenSettings(ctx, "alice@example.com")
-	if err != nil || res == nil || res.User != "alice@example.com" {
-		t.Fatalf("ResolveImageGenSettings(alice) = %+v, %v", res, err)
-	}
-
-	// A user with no configured row falls back to the most recent configured row.
-	res, err = s.ResolveImageGenSettings(ctx, "carol@example.com")
-	if err != nil || res == nil || res.User != "bob@example.com" {
-		t.Fatalf("ResolveImageGenSettings(carol) = %+v, %v", res, err)
-	}
-
-	// A user whose row configures nothing must NOT resolve to itself.
-	empty := model.UserSettings{User: "carol@example.com"}
-	if err := s.UpsertUserSettings(ctx, empty); err != nil {
-		t.Fatalf("UpsertUserSettings(carol): %v", err)
-	}
-	res, err = s.ResolveImageGenSettings(ctx, "carol@example.com")
-	if err != nil || res == nil || res.User != "bob@example.com" {
-		t.Fatalf("ResolveImageGenSettings(carol empty) = %+v, %v", res, err)
-	}
-
-	// A fresh store with no configured rows resolves to (nil, nil).
-	s2 := newTestStore(t)
-	res, err = s2.ResolveImageGenSettings(ctx, "nobody@example.com")
-	if err != nil {
-		t.Fatalf("ResolveImageGenSettings(nobody): %v", err)
-	}
-	if res != nil {
-		t.Fatalf("expected nil resolution with no configured rows, got %+v", res)
+	// Nobody gets the settings of another user.
+	if got, err := s.GetUserSettings(ctx, "carol@example.com"); err != nil || got != nil {
+		t.Fatalf("GetUserSettings(carol) = %+v, %v", got, err)
 	}
 }
 

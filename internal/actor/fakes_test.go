@@ -1273,6 +1273,11 @@ func (s *fakeStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID st
 }
 func (s *fakeStore) CreateUser(ctx context.Context, u model.User) (model.User, error) { return u, nil }
 func (s *fakeStore) GetUser(ctx context.Context, id string) (model.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u, ok := s.users[id]; ok {
+		return u, nil
+	}
 	return model.User{}, errFakeNotFound
 }
 func (s *fakeStore) GetUserByUsername(ctx context.Context, username string) (model.User, error) {
@@ -1346,25 +1351,6 @@ func (s *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserS
 	}
 	s.userSettings[settings.User] = settings
 	return nil
-}
-
-func (s *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if us, ok := s.userSettings[preferredUser]; ok && (us.ImageAPIKey != "" || us.ImageBaseURL != "") {
-		return &us, nil
-	}
-	var best *model.UserSettings
-	for _, us := range s.userSettings {
-		if us.ImageAPIKey == "" && us.ImageBaseURL == "" {
-			continue
-		}
-		c := us
-		if best == nil || c.UpdatedAt.After(best.UpdatedAt) {
-			best = &c
-		}
-	}
-	return best, nil
 }
 
 func (s *fakeStore) CreatePushPairCode(ctx context.Context, code model.PushPairCode) (model.PushPairCode, error) {

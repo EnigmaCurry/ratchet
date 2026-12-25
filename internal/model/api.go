@@ -142,7 +142,7 @@ type AccountImageSettingsResponse struct {
 	Enabled        bool   `json:"enabled"`
 	HasAPIKey      bool   `json:"has_api_key"`
 	APIKeyHint     string `json:"api_key_hint,omitempty"`
-	KeyNotice      string `json:"key_notice,omitempty"` // the own URL gets no key; the server's is not sent there
+	KeyNotice      string `json:"key_notice,omitempty"` // the own URL gets no key, or is not used
 	ImageBaseURL   string `json:"image_base_url"`
 	DefaultBaseURL string `json:"default_base_url"`
 	ImageModel     string `json:"image_model"`

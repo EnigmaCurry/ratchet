@@ -586,17 +586,22 @@ func (e *Engine) toolViewImage(tc *toolCtx, args map[string]any) (string, error)
 	return fmt.Sprintf("Loaded image %s (%s, %d bytes) into vision input.", cleanPath, mime, len(raw)), nil
 }
 
-// resolveAccountImageGen resolves the account-level image-generation settings
-// used by webhook/schedule/bot turns in any Pod, completed with the server's by
-// imagegen.Account.
+// resolveAccountImageGen returns the image settings for a turn in pod, whoever started it:
+// those of the user who created the pod, completed with the server's by imagegen.Account, and
+// never those of another user.
 func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (baseURL, apiKey, imgModel string, enabled bool) {
 	var settings *model.UserSettings
 	if e.deps.Store != nil {
-		if us, err := e.deps.Store.ResolveImageGenSettings(ctx, pod.CreatedBy); err == nil && us != nil {
+		if us, err := e.deps.Store.GetUserSettings(ctx, pod.CreatedBy); err == nil && us != nil {
 			settings = us
 		}
 	}
-	return imagegen.Account(settings, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
+	admin := false
+	if settings != nil && imagegen.IsSSH(settings.ImageBaseURL) {
+		u, err := e.deps.Store.GetUser(ctx, pod.CreatedBy)
+		admin = err == nil && u.IsAdmin()
+	}
+	return imagegen.Account(settings, admin, e.deps.Cfg.ImageBaseURL, e.deps.Cfg.ImageAPIKey, e.deps.Cfg.ImageModel)
 }
 
 // goldeneyeAlignOptions builds the Goldeneye texture-alignment options, wiring

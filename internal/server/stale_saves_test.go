@@ -652,3 +652,45 @@ func TestEndpointKeyStaysFromLookalikes(t *testing.T) {
 		}
 	}
 }
+
+// TestKeyOfUnusualHostCanBeReplaced: a host that net/http connects to by one name and asks
+// for by another is still the same server as itself: its key can be replaced, and is kept
+// when another path is saved.
+func TestKeyOfUnusualHostCanBeReplaced(t *testing.T) {
+	env := newStaleEnv(t)
+	rec := env.do(t, http.MethodPost, "/api/account/llm/endpoints", `{"name":"x","api_type":"openai_chat","base_url":"http://10.0.0.1/v1"}`)
+	var ep model.LLMEndpoint
+	if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("%d: %s, %v", rec.Code, rec.Body, err)
+	}
+	found, err := env.st.GetLLMEndpoint(t.Context(), ep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found.APIKeyEnc = "sealed"
+	for _, host := range []string{"BÜCHER.localhost", "my_büro.localhost"} {
+		found.BaseURL = "http://" + host + "/v1"
+		if _, err := env.st.UpdateLLMEndpoint(t.Context(), found); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: found.BaseURL, ImageAPIKey: "secret-old", ImageModel: "m"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ path, body string }{
+			{"/api/account/llm/endpoints/" + ep.ID, `{"api_key":"secret-new"}`},
+			{"/api/account/llm/endpoints/" + ep.ID, `{"base_url":"http://` + host + `/v2"}`},
+			{"/api/account/image-settings", `{"image_base_url":"http://` + host + `/v1","image_model":"m","image_api_key":"secret-new"}`},
+			{"/api/account/image-settings", `{"image_base_url":"http://` + host + `/v2","image_model":"m"}`},
+		} {
+			if rec := env.put(c.path, c.body); rec.Code != http.StatusOK {
+				t.Errorf("%s: %d %s", c.body, rec.Code, rec.Body)
+			}
+		}
+		if us, err := env.st.GetUserSettings(t.Context(), "ryan"); err != nil || us.ImageAPIKey != "secret-new" || us.ImageBaseURL != "http://"+host+"/v2" {
+			t.Errorf("%s: stored %+v, %v", host, us, err)
+		}
+		if ep, err := env.st.GetLLMEndpoint(t.Context(), ep.ID); err != nil || ep.APIKeyEnc == "" || ep.APIKeyEnc == "sealed" || !strings.HasSuffix(ep.BaseURL, ".localhost/v2") {
+			t.Errorf("%s: endpoint %+v, %v", host, ep, err)
+		}
+	}
+}
