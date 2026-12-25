@@ -2363,14 +2363,15 @@ type reassignCall struct {
 	podKeyOrID string
 	fromBotID  string
 	toBotID    string
+	only       []string
 }
 
 // ReassignBotJobs implements the optional jobReassigner capability used by the
 // Engine to hand a task's background jobs to its parent on close.
-func (f *fakeSandbox) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string {
+func (f *fakeSandbox) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string, only ...string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reassignedCalls = append(f.reassignedCalls, reassignCall{podKeyOrID, fromBotID, toBotID})
+	f.reassignedCalls = append(f.reassignedCalls, reassignCall{podKeyOrID, fromBotID, toBotID, only})
 	return append([]string(nil), f.reassignedProcs...)
 }
 
