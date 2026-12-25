@@ -692,8 +692,9 @@ func runVaultReset(args []string) int {
 			fmt.Fprintf(os.Stderr, "ratchet vault-reset: the data of %d encrypted Pod(s) was removed, but not their record in the database, so they are still listed:\n%s", len(emptied), strings.Join(emptied, ""))
 		}
 		if len(kept)+len(emptied) > 0 {
-			fmt.Fprintf(os.Stderr, "%d of %d encrypted Pod(s) were deleted completely. The Vault was not reset: no security key and no Vault configuration was removed. "+
-				"Run this again to finish, when what is said above is repaired.\n", deleted, len(encPods))
+			fmt.Fprintf(os.Stderr, "%d of %d encrypted Pod(s) were deleted completely. The Vault was not reset, for %s: "+
+				"the old security keys are still enrolled and still work, until a later run of this command succeeds. "+
+				"Run it again to finish, when what is said above is repaired.\n", deleted, len(encPods), scopeLabel)
 			return vaultResetPodsKept
 		}
 	}

@@ -958,8 +958,9 @@ auto-lock time is over or the server is restarted.
 
 A Pod whose containers or volume cannot be removed, as when the container engine is down, is
 kept. If only its record in the database cannot be deleted, its data is gone, but it is
-still listed. The command names such Pods with the reason and ends with status `3`, and security keys and
-Vaults stay as they are. Run it again when the engine works.
+still listed. The command names such Pods with the reason and ends with status `3`, and no Vault is
+reset: the old security keys are still enrolled and still work until a later run succeeds.
+Run it again when the cause is repaired.
 
 ## Events left by a budget pause
 

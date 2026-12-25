@@ -114,6 +114,9 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 			if code != vaultResetPodsKept || strings.Contains(out, "complete") || strings.Contains(out, "restart it now") != (len(tc.kept) == 1) {
 				t.Errorf("exit status %d, %q, %q", code, out, errs)
 			}
+			if !strings.Contains(errs, "for ALL users: the old security keys are still enrolled and still work, until a later run") {
+				t.Errorf("does not say that the old keys work: %q", errs)
+			}
 			for _, id := range []string{"fine", "stuck"} {
 				if strings.Contains(errs, "  - "+id+" (Pod "+id+"): ") != slices.Contains(tc.kept, id) {
 					t.Errorf("Pod %s: %q", id, errs)
