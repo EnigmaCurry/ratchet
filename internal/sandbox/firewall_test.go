@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"net/netip"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1625,6 +1627,164 @@ func TestLateFirewallLoadChangesNothing(t *testing.T) {
 	}
 }
 
+// answerLoads makes answer the engine's part in each load, after which its stream ends. load
+// carries the load out.
+func (c *firewallCase) answerLoads(answer func(stdout io.Writer, load func())) {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	c.f.streamHandler = nil
+	if answer == nil {
+		return
+	}
+	fw := c.f.containers[PodFirewallContainerName(c.stored)]
+	c.f.streamHandler = func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool {
+		if !strings.Contains(strings.Join(cfg.Cmd, " "), "nft -f -") {
+			return false
+		}
+		script, _ := io.ReadAll(stdin)
+		answer(stdout, func() {
+			c.f.mu.Lock()
+			defer c.f.mu.Unlock()
+			_ = fw.loadNft(string(script))
+		})
+		_ = stdout.(*fakeStdoutFramer).w.Flush()
+		return true
+	}
+}
+
+// TestFailedFirewallLoadIsGivenUp: a load that failed can be carried out later, however it
+// failed, unless the script says that nft refused it. So it changes nothing after the next one.
+func TestFailedFirewallLoadIsGivenUp(t *testing.T) {
+	strict := &model.PodEgressPolicy{Mode: model.EgressModeStrict}
+	standard := &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	frame := func(w io.Writer, size byte, data string) {
+		_, _ = w.(*fakeStdoutFramer).w.Write(append([]byte{1, 0, 0, 0, 0, 0, 0, size}, data...))
+	}
+	nothing := func(io.Writer) {}
+	for _, tc := range []struct {
+		what    string
+		start   int                              // status of the start; -1: the connection ends
+		answer  func(w io.Writer)                // until the stream ends
+		wait    func(cancel func())              // the stream does not end before the client's time
+		inspect string                           // of the exec after that
+		ctx     func() (context.Context, func()) // of the change
+		refuse  func(f *fakeDocker)              // nft does
+		says    string
+		ended   bool
+	}{
+		{what: "cut before the start", start: -1},
+		{what: "start refused", start: 500, says: "HTTP 500"},
+		{what: "cut before any output", answer: nothing, says: "did not complete"}, // exit 0 without the sentinel
+		{what: "cut in a header", answer: func(w io.Writer) { _, _ = w.(*fakeStdoutFramer).w.Write([]byte{1, 0, 0}) }, says: "did not complete"},
+		{what: "cut in a frame", answer: func(w io.Writer) { frame(w, 100, "part") }, says: "unexpected EOF"},
+		{what: "cut, and still running", answer: nothing, inspect: `{"Running":true,"ExitCode":null}`, says: "did not complete"},
+		{what: "cut, and a status", answer: nothing, inspect: `{"Running":false,"ExitCode":137}`, says: "exit 137"},
+		{what: "cut, and a word like nft's", answer: func(w io.Writer) { frame(w, 9, "refused!\n") }, inspect: `{"ExitCode":1}`, says: "exit 1): refused!"},
+		{what: "cut, and a status of 0 with nft's word", answer: func(w io.Writer) { frame(w, byte(len(nftRefused)+1), nftRefused+"\n") }, says: "did not complete"},
+		{what: "exec inspect fails", answer: nothing, inspect: "500", says: "HTTP 500"},
+		{what: "timeout", wait: func(func()) {}, ctx: func() (context.Context, func()) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}, says: "deadline exceeded"},
+		{what: "cancelled", wait: func(cancel func()) { cancel() }, ctx: func() (context.Context, func()) {
+			return context.WithCancel(context.Background())
+		}, says: "canceled"},
+		{what: "refused by nft", refuse: func(f *fakeDocker) { f.nftFailErr = "no memory" }, says: "exit 1): no memory", ended: true},
+		{what: "nft is missing", refuse: func(f *fakeDocker) { f.nftMissing = true }, says: "exit 127): nftables (nft) not found", ended: true},
+	} {
+		for _, used := range []bool{false, true} {
+			c := newFirewallCase(t, strict)
+			c.stored.EgressPolicy = standard
+			ctx, cancel := context.Background(), func() {}
+			if tc.ctx != nil {
+				ctx, cancel = tc.ctx()
+			}
+			var late []func()
+			if tc.answer != nil || tc.wait != nil {
+				c.answerLoads(func(w io.Writer, load func()) {
+					late = append(late, load)
+					if tc.wait != nil {
+						tc.wait(cancel)
+						<-ctx.Done()
+						return
+					}
+					tc.answer(w)
+				})
+			}
+			c.f.mu.Lock()
+			if tc.refuse != nil {
+				tc.refuse(c.f)
+			}
+			if tc.start != 0 {
+				c.f.requestHook = func(_, path string) int {
+					if !strings.HasSuffix(path, "/start") {
+						return 0
+					}
+					if tc.start < 0 {
+						panic(http.ErrAbortHandler)
+					}
+					return tc.start
+				}
+			}
+			if tc.inspect != "" {
+				c.f.execInspectHook = func(*fakeExec) (int, string) {
+					if tc.inspect == "500" {
+						return 500, `{"message":"broken"}`
+					}
+					return 200, tc.inspect
+				}
+			}
+			c.f.mu.Unlock()
+			live, reset, err := c.m.ApplyPodFirewall(ctx, c.stored)
+			cancel()
+			if err == nil || live || reset || !strings.Contains(err.Error(), tc.says) || strings.Contains(err.Error(), nftRefused) && !strings.Contains(tc.what, "nft's word") {
+				t.Errorf("%s: live %v, reset %v, %v", tc.what, live, reset, err)
+			}
+			if n := len(c.m.getPodState(podKey(c.stored)).fwGivenUp); n != map[bool]int{true: 0, false: 1}[tc.ended] {
+				t.Errorf("%s: %d given up", tc.what, n)
+			}
+			c.answerLoads(nil)
+			c.f.mu.Lock()
+			c.f.nftFailErr, c.f.nftMissing, c.f.requestHook, c.f.execInspectHook = "", false, nil, nil
+			c.f.mu.Unlock()
+			c.stored.EgressPolicy = strict
+			if used {
+				c.use()
+			} else if reset, err := c.m.PodFirewallTakenBack(context.Background(), c.stored, standard); reset || err != nil {
+				t.Errorf("%s: reset %v, %v", tc.what, reset, err)
+			}
+			for _, load := range late {
+				load()
+			}
+			for range 2 {
+				if id, has, _ := c.has(strict); id == "" || !has {
+					t.Errorf("%s, used %v: container %q has the policy: %v", tc.what, used, id, has)
+				}
+				c.use()
+			}
+			if (tc.answer != nil || tc.wait != nil) != (len(late) == 1) {
+				t.Errorf("%s: %d late loads", tc.what, len(late))
+			}
+		}
+	}
+}
+
+// TestNftWrapperSaysThatNftRefused: only the script knows that nft has ended without loading.
+func TestNftWrapperSaysThatNftRefused(t *testing.T) {
+	for _, tc := range []struct{ nft, want string }{{"(exit 3)", nftRefused + "\n"}, {"true", ""}} {
+		// Never the real nft.
+		script := strings.NewReplacer("nft -f -", tc.nft, "command -v nft", "true").Replace(loadNftWrapperScript)
+		out, err := exec.Command("/bin/sh", "-c", script).Output()
+		var exit *exec.ExitError
+		if string(out) != tc.want || (tc.want == "") != (err == nil) || err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 3) {
+			t.Errorf("%s: %q, %v", tc.nft, out, err)
+		}
+	}
+	script := strings.NewReplacer("nft -f -", "true", "command -v nft", "false").Replace(loadNftWrapperScript)
+	if out, err := exec.Command("/bin/sh", "-c", script).Output(); string(out) != nftRefused+"\n" || err == nil || err.Error() != "exit status 127" {
+		t.Errorf("no nft: %q, %v", out, err)
+	}
+}
+
 // TestSpentSidecarIsReplaced: after too many loads that were given up nothing more is loaded into
 // the sidecar, whose Pod has no container until there is a new one. So the scripts stay short,
 // and the late loads mean nothing. Loads that the engine refused do not count.
@@ -1742,13 +1902,15 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 				before := c.stored.EgressPolicy
 				next := policies[rnd.Intn(len(policies))]
 				c.stored.EgressPolicy = next
-				how := rnd.Intn(4)
+				how := rnd.Intn(5)
 				actx, cancel := context.WithCancel(ctx)
 				switch how {
 				case 1:
 					c.loadsButFails(true)
 				case 2:
 					c.hold(func(load func()) { late = append(late, load); cancel() })
+				case 4: // the stream is cut, and looks as if it had ended
+					c.answerLoads(func(_ io.Writer, load func()) { late = append(late, load) })
 				case 3:
 					n := int32(rnd.Intn(5) + 1)
 					var asked atomic.Int32
@@ -1765,6 +1927,7 @@ func TestFirewallHoldsAtRandom(t *testing.T) {
 				cancel()
 				c.loadsButFails(false)
 				c.hold(nil)
+				c.answerLoads(nil)
 				c.f.mu.Lock()
 				c.f.requestHook = nil
 				c.f.mu.Unlock()

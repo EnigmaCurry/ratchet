@@ -1822,16 +1822,16 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 			return "", "no answer\n", 1
 		}
 		if missing {
-			return "", "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image\n", 127
+			return nftRefused + "\n", "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image\n", 127
 		}
 		if failErr != "" {
-			return "", failErr + "\n", 1
+			return nftRefused + "\n", failErr + "\n", 1
 		}
 		if lost {
 			return "", "no answer\n", 1
 		}
 		if len(bytes.TrimSpace(stdin)) == 0 {
-			return "", "nft: empty ruleset\n", 1
+			return nftRefused + "\n", "nft: empty ruleset\n", 1
 		}
 		return "", "", 0
 	}

@@ -54,10 +54,14 @@ var nonPublicIPv6CIDRs = []string{
 	"ff00::/8",
 }
 
+// nftRefused is the line on stdout that loadNftWrapperScript ends a load with that has failed.
+const nftRefused = "ratchet-nft-refused"
+
 const loadNftWrapperScript = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-command -v nft >/dev/null 2>&1 || { echo "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image" >&2; exit 127; }
-nft -f -
+refused() { printf '%s\n' ` + nftRefused + `; exit "$1"; }
+command -v nft >/dev/null 2>&1 || { echo "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image" >&2; refused 127; }
+nft -f - || refused "$?"
 `
 
 // BuildNftablesScript validates policy (failing closed on any invalid rule or
@@ -297,7 +301,10 @@ func firewallLoadHeader(id string, givenUp []string) string {
 }
 
 // loadPodFirewallRules loads the rules of policy. givenUp is true if the engine can still do
-// so after this has failed.
+// so after this has failed. That is so for every failure once the engine was asked to start the
+// script, but one: the script itself says that nft refused it, or is missing (nftRefused).
+// Nothing less shows that it has ended. A stream that a proxy cuts can look like one that came
+// to its end, and the status of an exec that has not ended, or not run, can be anything.
 func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID string, policy model.PodEgressPolicy, header string) (givenUp bool, err error) {
 	var resolvers []netip.Addr
 	if m.RuntimeInfo(ctx).IsPodman() {
@@ -318,16 +325,18 @@ func (m *SandboxManager) loadPodFirewallRules(ctx context.Context, fwContainerID
 		return true, fmt.Errorf("sandbox: apply firewall nft rules: %w", err)
 	}
 	if code != 0 {
+		said, refused := strings.CutSuffix(strings.TrimSpace(string(stdout)), nftRefused)
 		detail := strings.TrimSpace(string(stderr))
 		if detail == "" {
-			detail = strings.TrimSpace(string(stdout))
+			detail = strings.TrimSpace(said)
 		}
 		if detail != "" {
-			return false, fmt.Errorf("sandbox: nftables load failed (exit %d): %s", code, detail)
+			return !refused, fmt.Errorf("sandbox: nftables load failed (exit %d): %s", code, detail)
 		}
-		return false, fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
+		return !refused, fmt.Errorf("sandbox: nftables load failed (exit %d)", code)
 	}
-	return false, checkRootExec(ec, stdout, "nftables load")
+	err = checkRootExec(ec, stdout, "nftables load")
+	return err != nil, err
 }
 
 // hasFirewall reports whether the rules of policy are known to be loaded in the sidecar fw.
