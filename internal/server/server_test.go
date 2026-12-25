@@ -626,6 +626,7 @@ type fakeSandbox struct {
 	onLimits    func(model.Pod) // called by ChangePodLimits before it saves
 	quotaCPUs   float64         // the QuotaCPUCap and QuotaMemoryCapMB of PodStatus
 	quotaMemMB  int64
+	onStatus    func() // called by PodStatus first, if not nil
 	renames     []renameReq
 
 	volumeUsage   model.PodVolumeUsage
@@ -1242,6 +1243,9 @@ func (f *fakeSandbox) ListPodSkillFilesIfActive(context.Context, model.Pod, stri
 	return nil, false, nil
 }
 func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if f.onStatus != nil {
+		f.onStatus()
+	}
 	if err := ctx.Err(); err != nil {
 		return model.PodVMStatus{}, err
 	}

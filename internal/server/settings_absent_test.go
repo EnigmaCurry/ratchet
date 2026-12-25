@@ -145,6 +145,59 @@ func TestSettingsEventsAreWhole(t *testing.T) {
 	}
 }
 
+// TestBashPolicySaveWithHungSandbox: a sandbox that does not say the quota caps holds neither
+// the answer up for long nor another save, and the policy is stored before it is asked.
+func TestBashPolicySaveWithHungSandbox(t *testing.T) {
+	env := newStaleEnv(t)
+	pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked, hung := make(chan struct{}, 10), make(chan struct{})
+	defer close(hung)
+	env.sb.quotaCPUs = 1.5
+	env.sb.onStatus = func() { asked <- struct{}{}; <-hung }
+	old := len(env.hub.events())
+	answers := make(chan *httptest.ResponseRecorder, 2)
+	for _, mode := range []string{"all", "off"} { // the second while the first waits
+		go func() {
+			answers <- env.put("/api/pods/"+pod.ID+"/bash-approval-policy", `{"mode":"`+mode+`"}`)
+		}()
+		select {
+		case <-asked:
+		case rec := <-answers:
+			t.Fatalf("%s: answered before the sandbox was asked: %d %s", mode, rec.Code, rec.Body)
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: the sandbox is not asked", mode)
+		}
+		if p, err := env.st.GetPod(t.Context(), pod.ID); err != nil || p.BashApprovalPolicy == nil || p.BashApprovalPolicy.Mode != mode {
+			t.Errorf("%s is not stored while the sandbox is asked: %+v, %v", mode, p.BashApprovalPolicy, err)
+		}
+	}
+	for range 2 {
+		select {
+		case rec := <-answers:
+			if rec.Code != http.StatusOK {
+				t.Errorf("%d %s", rec.Code, rec.Body)
+			}
+		case <-time.After(20 * time.Second): // the limit is 2 s
+			t.Fatal("the answer waits for the sandbox")
+		}
+	}
+	saved := 0
+	for _, ev := range env.hub.events()[old:] {
+		if p, ok := ev.Payload.(model.Pod); ok && ev.Type == "pod_updated" {
+			saved++
+			if p.QuotaCPUCap != 0 || p.BashApprovalPolicy == nil {
+				t.Errorf("event: %v CPUs, %+v", p.QuotaCPUCap, p.BashApprovalPolicy)
+			}
+		}
+	}
+	if saved != 2 {
+		t.Errorf("%d events with the Pod, want 2", saved)
+	}
+}
+
 // TestImageSettingsKeepWhatIsLeftOut: as for a bot; only the model of another server goes.
 func TestImageSettingsKeepWhatIsLeftOut(t *testing.T) {
 	f := newSandboxImageFixture(t)
