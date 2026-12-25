@@ -7,7 +7,7 @@ import vm from "node:vm";
 import * as settingsForm from "./settings-form.js";
 import { syncBashWritesNote } from "./bash-approval.js";
 
-const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, noteEvent, withEvents, latestAnswer } = settingsForm;
+const { BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, noteShown, touched, followRecord, followSkills, leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, noteEvent, noteGone, withEvents, latestAnswer } = settingsForm;
 const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const fn = (name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(app)[0];
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
@@ -459,10 +459,44 @@ test("a dialog and the list of Pods do not take an answer that is older than an 
     },
   };
   for (const name of ["forgetFilesOfGonePods", "forgetPreviewOfGonePods", "syncPodSettingsHints", "applyBotState", "purgeLockedPodClientState", "rearmParkedFilesTilePreviews", "toast"]) page[name] = () => {};
-  vm.runInNewContext(`${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
+  vm.runInNewContext(`${fn("takeListedBots")}\n${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
   await page.refresh();
   assert.deepEqual(shown.map((x) => x.env), [{ NEW: "1" }, {}], "a locked Pod shows nothing");
   assert.deepEqual(shown[0].bots, [{ ...newer, state: "thinking" }]);
+});
+
+test("the bots fetched after an unlock are no older than the events that came meanwhile (#257)", async () => {
+  const bot = (id, more) => ({ id, pod_id: "p1", created_at: "x", env: {}, ...more });
+  const task = (id, more) => bot(id, { kind: "task", parent_bot_id: "b1", ...more });
+  const pod = { id: "p1", locked: true, vm_status: { state: "locked", locked: true } };
+  let answer;
+  const page = {
+    withEvents, takeRecord, BOT_FIELDS, state: { pods: [pod], closedPods: new Set(), threads: new Map(), tileRoot: null }, console,
+    isPodLocked: (x) => Boolean(x.locked), nestedTasks: (b) => b.tasks || [], isTaskBot: (b) => b.kind === "task", findPodForBot: () => pod,
+    taskMetadataFromRecord: (r) => ({ task_title: r.task_title || "" }), collectTileLeaves: () => [], getVisibleTileBotIds: () => [], selectedPod: () => null,
+    api: async () => answer,
+  };
+  for (const name of ["resetUnlockedWorkspaceState", "persistClosedPods", "applyBotState", "reconcileUnread", "reconcileTileTreeWithPods", "renderSidebar", "renderHeader", "sendPresence", "syncWorkspacePane"]) page[name] = () => {};
+  vm.runInNewContext(`${fn("takeTaskRecord")}\n${fn("takeListedBots")}\n${fn("upsertBotOrTaskInPods")}\n${fn("applyUnlockedPodState")}\nglobalThis.unlocked = applyUnlockedPodState;`, page);
+  const unlock = async (...events) => {
+    pod.locked = true;
+    pod.env = { OF_EVENT: "1" };
+    answer = { id: "p1", env: { FETCHED: "1" }, bots: [bot("b1", { display_name: "old", state: "thinking", tasks: [task("t1", { task_title: "old", task_status: "open" }), task("t2", {})] }), bot("b2", {})] };
+    page.unlocked("p1", {});
+    for (const e of events) (typeof e === "string" ? noteGone : noteEvent)(e);
+    await new Promise((r) => setTimeout(r));
+    return pod;
+  };
+  await unlock();
+  assert.deepEqual([pod.env, pod.bots[0].display_name], [{ FETCHED: "1" }, "old"]);
+  await unlock(bot("b1", { display_name: "new", state: "sleeping" }), task("t1", { task_title: "new", task_status: "closed" }), task("t2", {}), "t2", "b2", bot("b3", {}), task("t3", {}), bot("other", { pod_id: "p2" }),
+    { id: "p1", created_at: "x", env: { OF_EVENT: "1" } });
+  assert.deepEqual(pod.env, { OF_EVENT: "1" });
+  assert.deepEqual(pod.bots.map((b) => b.id), ["b1", "b3"]);
+  assert.deepEqual([pod.bots[0].display_name, pod.bots[0].state], ["new", "thinking"]);
+  assert.deepEqual(pod.bots[0].tasks.map((t) => [t.id, t.task_title, t.task_status]), [["t1", "new", "closed"], ["t3", undefined, undefined]]);
+  await unlock({ id: "p1", created_at: "x", locked: true });
+  assert.deepEqual(pod.env, { FETCHED: "1" }, "an event of the locked Pod has none");
 });
 
 test("a saved skill of a Pod does not hide what another tab saved after it", async () => {

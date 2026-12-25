@@ -36,7 +36,7 @@ import {
 import {
   BOT_FIELDS, POD_FIELDS, takeRecord, settingsJSON, changedSettings, controlValue, noteShown, touched, untouched, followRecord, followSkills,
   leaveOutUnchanged, showStaleSave, disabledSkills, mergeConfig, wireNameToSlug, isFollowedName, dropFollowedName,
-  noteEvent, withEvents, latestAnswer,
+  noteEvent, noteGone, withEvents, latestAnswer,
 } from "/settings-form.js";
 import { createRestoreWatch, newImportId, readImportAnswer, restoreEndText, restoreRunsText } from "/pod-restore.js";
 import { renderBootApprovalsHTML, bootHeldNoticeHTML, bootApprovalPillHTML, bootReviewText } from "/boot-approval.js";
@@ -24724,13 +24724,15 @@ function applyUnlockedPodState(podId, res) {
   persistClosedPods();
 
   // Re-fetch the unlocked Pod's decrypted env_json, bot env_json, and latest_reply_seq.
-  void api(`/api/pods/${encodeURIComponent(podId)}`)
-    .then((fresh) => {
+  void withEvents(() => api(`/api/pods/${encodeURIComponent(podId)}`))
+    .then(({ answer: fresh, events }) => {
       const pNow = state.pods.find((p) => p.id === podId);
       if (!pNow || !fresh || isPodLocked(pNow)) return;
-      pNow.env = fresh.env || {};
+      const event = events.get(podId);
+      if (!event || event.locked) pNow.env = fresh.env || {}; // else the event has it
       if (Array.isArray(fresh.bots)) {
         pNow.bots = fresh.bots;
+        takeListedBots(pNow, events);
         for (const b of pNow.bots) {
           applyBotState(b.id, b.state, b.current_activity, b.state_seq);
           for (const t of nestedTasks(b)) applyBotState(t.id, t.state, t.current_activity, t.state_seq);
@@ -26102,7 +26104,7 @@ async function refreshPods() {
     for (const p of state.pods) {
       if (isPodLocked(p)) continue;
       if (events.has(p.id)) takeRecord(p, events.get(p.id), POD_FIELDS);
-      for (const b of p.bots || []) if (events.has(b.id)) takeRecord(b, events.get(b.id), BOT_FIELDS);
+      takeListedBots(p, events);
     }
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
@@ -26283,12 +26285,13 @@ async function loadThread(botId, opts = {}) {
   try {
     const beforeSeq = opts.older ? thread.beforeSeq : 0;
     if (!opts.older) askApprovals(thread);
+    const pauses = thread.budgetPauseEvents;
     const res = await api(`/api/bots/${botId}/messages?before_seq=${encodeURIComponent(beforeSeq)}&limit=100`);
     const msgs = res.messages || [];
     const cps = res.checkpoints || [];
     thread.pausedEvents = res.paused_events || [];
     if (!opts.older) {
-      thread.budgetPause = res.budget_pause || null;
+      if (thread.budgetPauseEvents === pauses) thread.budgetPause = res.budget_pause || null; // else an event is newer
       takeLoadedApprovals(thread, res.pending_approvals);
     }
     if (opts.older) {
@@ -41631,6 +41634,7 @@ function handleSSEEvent(data) {
     return;
   }
   if (ev && ["bot_created", "bot_updated", "pod_updated"].includes(ev.type)) noteEvent(ev.payload);
+  if (ev && ev.type === "bot_deleted") noteGone(ev.bot_id || (ev.payload && ev.payload.id));
   switch (ev && ev.type) {
     case "connected":
       handleSSEConnected(ev);
@@ -41719,6 +41723,7 @@ function handleBotBudgetPauseEvent(ev) {
   if (!botId) return;
   const p = (ev && ev.payload) || {};
   const thread = getThread(botId);
+  thread.budgetPauseEvents = (thread.budgetPauseEvents || 0) + 1;
   if (p.paused) {
     let label = "shared model";
     if (p.llm_model_id && accountLLMCache) {
@@ -42169,6 +42174,37 @@ function handleBotCreated(ev) {
   refreshOpenPodBotsPane();
 }
 
+// takeTaskRecord puts what the server sent of a task into bot.
+function takeTaskRecord(bot, sent) {
+  // Task mutation: only task-identity/lifecycle/live fields change; never
+  // overwrite the parent bot's nested roster or the task's frozen context.
+  for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "holds_parent_context", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    if (sent[key] !== undefined) bot[key] = sent[key];
+  }
+  // task_title / task_description (+ *_manual) are omitted when empty, so a
+  // full task record without them means they were cleared.
+  Object.assign(bot, taskMetadataFromRecord(sent));
+}
+
+// takeListedBots makes the bots of pod, which were fetched with withEvents, as they are by
+// now: changed, created or deleted while the answer was under way.
+function takeListedBots(pod, events) {
+  const now = (bots) => (bots || []).filter((b) => !events.gone.has(b.id));
+  pod.bots = now(pod.bots);
+  const listed = new Set();
+  for (const b of pod.bots) {
+    listed.add(b.id);
+    if (events.has(b.id)) takeRecord(b, events.get(b.id), BOT_FIELDS);
+    if (!b.tasks) continue;
+    b.tasks = now(b.tasks);
+    for (const t of b.tasks) {
+      listed.add(t.id);
+      if (events.has(t.id)) takeTaskRecord(t, events.get(t.id));
+    }
+  }
+  for (const [id, record] of events) if (record.pod_id === pod.id && !listed.has(id)) upsertBotOrTaskInPods(record);
+}
+
 function handleBotUpdated(ev) {
   const botId = ev.bot_id || (ev.payload && ev.payload.id);
   const payload = ev.payload || {};
@@ -42176,14 +42212,7 @@ function handleBotUpdated(ev) {
   const bot = findBot(botId);
   if (!bot) return;
   if (isTaskBot(bot)) {
-    // Task mutation: only task-identity/lifecycle/live fields change; never
-    // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_status", "task_mode", "task_closed_at", "task_result", "task_seq", "llm_model_id", "holds_parent_context", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
-      if (payload[key] !== undefined) bot[key] = payload[key];
-    }
-    // task_title / task_description (+ *_manual) are omitted when empty, so a
-    // full task payload without them means they were cleared.
-    Object.assign(bot, taskMetadataFromRecord(payload));
+    takeTaskRecord(bot, payload);
     const parent = findParentBot(bot.id);
     if (parent && Array.isArray(parent.tasks)) parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
   } else {

@@ -41,10 +41,20 @@ export function noteEvent(record) {
   if (record && record.id && "created_at" in record) for (const events of waits) events.set(record.id, record);
 }
 
+// noteGone is told of each record that was deleted.
+export function noteGone(id) {
+  if (!id) return;
+  for (const events of waits) {
+    events.delete(id);
+    events.gone.add(id);
+  }
+}
+
 // withEvents returns the answer of ask() and the last event of each record that came
-// meanwhile. The answer can be older than those: they come another way.
+// meanwhile, with the ids of those deleted meanwhile as events.gone. The answer can be older
+// than those: they come another way.
 export async function withEvents(ask) {
-  const events = new Map();
+  const events = Object.assign(new Map(), { gone: new Set() });
   waits.add(events);
   try {
     return { answer: await ask(), events };
