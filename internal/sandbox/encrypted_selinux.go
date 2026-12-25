@@ -2,7 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net"
+	"net/http"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -47,6 +50,9 @@ func (m *SandboxManager) probeSELinux(ctx context.Context) (bool, error) {
 
 // selinuxVerdict turns a probe's answer into nil or the refusal.
 func selinuxVerdict(enabled bool, err error) error {
+	if engineUnreachable(err) {
+		return &encryptedPodsUnavailableError{reason: "Encrypted Pods cannot start or be unlocked: Ratchet cannot reach the container engine (Docker or Podman). Try again when the engine runs."}
+	}
 	if err != nil {
 		return &encryptedPodsUnavailableError{reason: "Encrypted Pods cannot start: Ratchet could not check whether the container host has SELinux enabled (allow GET /info on the engine's API)."}
 	}
@@ -56,10 +62,21 @@ func selinuxVerdict(enabled bool, err error) error {
 	return nil
 }
 
+// engineUnreachable reports whether err says that the engine gave no answer, or that a proxy
+// before it got none.
+func engineUnreachable(err error) bool {
+	var answer *DockerError
+	if errors.As(err, &answer) {
+		return answer.Status >= http.StatusBadGateway && answer.Status <= http.StatusGatewayTimeout
+	}
+	var network net.Error // also a time limit
+	return errors.As(err, &network)
+}
+
 // EncryptedPodsAvailable asks the engine afresh whether a new encrypted Pod
 // may be created or unlocked: nil when its host has SELinux disabled, else
 // an error wrapping model.ErrEncryptedPodsUnavailable whose message is the
-// user-facing reason (SELinux enabled, or the host could not be checked).
+// user-facing reason (SELinux enabled, the engine not reachable, or the host could not be checked).
 func (m *SandboxManager) EncryptedPodsAvailable(ctx context.Context) error {
 	return selinuxVerdict(m.probeSELinux(ctx))
 }
