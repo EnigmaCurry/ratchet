@@ -1820,6 +1820,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 
 	var before model.Pod // as it was when this was saved
 	applies := false     // its firewall policy
+	// Any other save leaves the Vault's time alone, which can be longer than the stored one
+	// after a "+24h".
+	namesAutoLock := existing.Encrypted && s.deps.Vault != nil && (body.Pod.AutoLockSeconds > 0 || change.AutoLockSeconds != nil)
 	save := func(ctx context.Context) (updated model.Pod, err error) {
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
@@ -1836,7 +1839,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			s.firewallWrites.failed(existing.ID, firewall)
 			firewall = nil
 		}
-		if saved && updated.Encrypted && s.deps.Vault != nil {
+		if saved && namesAutoLock {
 			s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 		}
 		return updated, err

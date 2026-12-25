@@ -267,3 +267,31 @@ func TestLockDropsSpokenSummaries(t *testing.T) {
 		}
 	}
 }
+
+func (h *lockHarness) wantTime(t *testing.T, what string, seconds int) {
+	t.Helper()
+	if got := h.vt.PodAutoLockSeconds(h.pod); got != seconds {
+		t.Errorf("%s: locks after %d s, want %d", what, got, seconds)
+	}
+}
+
+func (h *lockHarness) put(t *testing.T, body string) {
+	t.Helper()
+	if rec := h.do(http.MethodPut, "", body); rec.Code != http.StatusOK {
+		t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+	}
+}
+
+// Only a save that has the auto-lock time ends a "+24h".
+func TestSaveKeepsExtendedTime(t *testing.T) {
+	h := newLockHarness(t)
+	if _, err := h.vt.ReupPodUnlock(h.pod, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	h.put(t, `{"display_name": "new"}`)
+	h.wantTime(t, "another setting", 86400)
+	h.put(t, `{"auto_lock_seconds": 3600}`)
+	h.wantTime(t, "the time, as it is stored", 3600)
+	h.put(t, `{"auto_lock_seconds": 1800}`)
+	h.wantTime(t, "another time", 1800)
+}
