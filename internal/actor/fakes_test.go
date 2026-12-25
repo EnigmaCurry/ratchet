@@ -1727,15 +1727,8 @@ func (s *fakeStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID stri
 	return out, nil
 }
 
-func (s *fakeStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.llmModels[m.ID]
-	if !ok || cur.OwnerUserID != m.OwnerUserID {
-		return model.LLMModel{}, errFakeNotFound
-	}
-	s.llmModels[m.ID] = m
-	return m, nil
+func (s *fakeStore) EditLLMModel(context.Context, string, string, func(model.LLMModel) (model.LLMModelChange, error)) (before, after model.LLMModel, err error) {
+	return before, after, errFakeNotFound
 }
 
 func (s *fakeStore) UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error {

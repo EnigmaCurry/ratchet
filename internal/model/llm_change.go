@@ -20,3 +20,16 @@ type SealedHeaders struct {
 	Enc   string
 	Names []string
 }
+
+// LLMModelChange names the settings of a model that a request changes, like
+// LLMEndpointChange those of an endpoint.
+type LLMModelChange struct {
+	ModelID                *string
+	DisplayName            *string // empty: the model ID
+	ContextWindow          *int
+	MaxTokens              *int
+	SupportsTools          *bool
+	SupportsVision         *bool
+	DefaultReasoningEffort *string
+	Enabled                *bool
+}

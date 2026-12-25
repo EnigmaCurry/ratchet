@@ -463,3 +463,62 @@ func TestWebhookDeletedMeanwhile(t *testing.T) {
 		t.Errorf("deleted meanwhile: %d", code)
 	}
 }
+
+func (s *beforeSaves) EditLLMModel(ctx context.Context, owner, id string, edit func(model.LLMModel) (model.LLMModelChange, error)) (before, after model.LLMModel, err error) {
+	s.run()
+	return s.SQLiteStore.EditLLMModel(ctx, owner, id, edit)
+}
+
+// TestModelSavesTogether: as TestEndpointSavesTogether, for a model, which has no secrets.
+func TestModelSavesTogether(t *testing.T) {
+	env := newStaleEnv(t)
+	ep, err := env.st.CreateLLMEndpoint(t.Context(), model.LLMEndpoint{OwnerUserID: "ryan", Name: "x", BaseURL: "https://10.0.0.1/v1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := model.LLMModel{OwnerUserID: "ryan", EndpointID: ep.ID, ModelID: "m", DisplayName: "M", ContextWindow: 1000, MaxTokens: 100, SupportsTools: true, Enabled: true}
+	m, err := env.st.CreateLLMModel(t.Context(), start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start.ID = m.ID
+	path := "/api/account/llm/models/" + m.ID
+	state := func() map[string]any {
+		m, err := env.st.GetLLMModel(t.Context(), m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"model_id": m.ModelID, "display_name": m.DisplayName, "context_window": float64(m.ContextWindow), "max_tokens": float64(m.MaxTokens),
+			"supports_tools": m.SupportsTools, "supports_vision": m.SupportsVision, "default_reasoning_effort": m.DefaultReasoningEffort, "enabled": m.Enabled}
+	}
+	requests := []string{
+		`{"model_id":"n"}`,
+		`{"display_name":""}`,
+		`{"context_window":2000,"max_tokens":200}`,
+		`{"supports_tools":false}`,
+		`{"supports_vision":true,"default_reasoning_effort":"high"}`,
+		`{"enabled":false}`,
+		// What the page sends if its user changes the name.
+		`{"model_id":"m","display_name":"N","context_window":1000,"max_tokens":100,"supports_tools":true,"supports_vision":false,"default_reasoning_effort":"","enabled":true}`,
+	}
+	for _, other := range requests {
+		for _, body := range requests {
+			if _, err := env.st.UpdateLLMModel(t.Context(), start); err != nil {
+				t.Fatal(err)
+			}
+			found := state()
+			var between map[string]any
+			code := env.race(t, path, body, func() {
+				env.do(t, http.MethodPut, path, other)
+				between = state()
+			})
+			want, _ := overlay(t, found, between, body, "")
+			if want["display_name"] == "" {
+				want["display_name"] = want["model_id"]
+			}
+			if got := state(); code != 200 || !mapsEqual(got, want) {
+				t.Errorf("%s while %s is saved: %d, stored %v, want %v", body, other, code, got, want)
+			}
+		}
+	}
+}

@@ -1607,35 +1607,33 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m := existing
-	if strings.TrimSpace(req.ModelID) != "" {
-		m.ModelID = strings.TrimSpace(req.ModelID)
+	// What is as it was found is not named, as in botChange: the page sends it along.
+	var change model.LLMModelChange
+	if modelID := strings.TrimSpace(req.ModelID); modelID != "" {
+		named(&change.ModelID, existing.ModelID, modelID)
 	}
 	if req.DisplayName != nil {
-		m.DisplayName = strings.TrimSpace(*req.DisplayName)
-		if m.DisplayName == "" {
-			m.DisplayName = m.ModelID
-		}
+		named(&change.DisplayName, existing.DisplayName, strings.TrimSpace(*req.DisplayName))
 	}
 	if req.ContextWindow != nil {
 		if *req.ContextWindow < 0 {
 			writeError(w, http.StatusBadRequest, "context_window must be >= 0")
 			return
 		}
-		m.ContextWindow = *req.ContextWindow
+		named(&change.ContextWindow, existing.ContextWindow, *req.ContextWindow)
 	}
 	if req.MaxTokens != nil {
 		if *req.MaxTokens < 0 {
 			writeError(w, http.StatusBadRequest, "max_tokens must be >= 0")
 			return
 		}
-		m.MaxTokens = *req.MaxTokens
+		named(&change.MaxTokens, existing.MaxTokens, *req.MaxTokens)
 	}
 	if req.SupportsTools != nil {
-		m.SupportsTools = *req.SupportsTools
+		named(&change.SupportsTools, existing.SupportsTools, *req.SupportsTools)
 	}
 	if req.SupportsVision != nil {
-		m.SupportsVision = *req.SupportsVision
+		named(&change.SupportsVision, existing.SupportsVision, *req.SupportsVision)
 	}
 	if req.DefaultReasoningEffort != nil {
 		effort, err := normalizeReasoningEffort(*req.DefaultReasoningEffort)
@@ -1643,13 +1641,15 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		m.DefaultReasoningEffort = effort
+		named(&change.DefaultReasoningEffort, existing.DefaultReasoningEffort, effort)
 	}
 	if req.Enabled != nil {
-		m.Enabled = *req.Enabled
+		named(&change.Enabled, existing.Enabled, *req.Enabled)
 	}
 
-	updated, err := s.deps.Store.UpdateLLMModel(r.Context(), m)
+	before, updated, err := s.deps.Store.EditLLMModel(r.Context(), u.ID, existing.ID, func(model.LLMModel) (model.LLMModelChange, error) {
+		return change, nil
+	})
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			writeError(w, http.StatusConflict, err.Error())
@@ -1658,10 +1658,10 @@ func (s *Server) handleUpdateLLMModel(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if s.deps.LLMRouter != nil && (updated.Enabled != existing.Enabled || updated.SupportsTools != existing.SupportsTools) {
+	if s.deps.LLMRouter != nil && (updated.Enabled != before.Enabled || updated.SupportsTools != before.SupportsTools) {
 		s.deps.LLMRouter.NotifyModelGrantsChanged(updated.ID)
 	}
-	if updated.Enabled != existing.Enabled {
+	if updated.Enabled != before.Enabled {
 		grantees, _ := s.deps.Store.ListLLMGranteeUserIDsForModel(r.Context(), updated.ID)
 		s.publishAccountLLMUpdated(append([]string{u.ID}, grantees...)...)
 	} else {

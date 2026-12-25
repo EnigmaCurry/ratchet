@@ -1886,7 +1886,8 @@ type Store interface {
 	GetLLMModelForOwner(ctx context.Context, ownerUserID, id string) (LLMModel, error)
 	ListLLMModelsByOwner(ctx context.Context, ownerUserID string) ([]LLMModel, error)
 	ListLLMModelsByEndpoint(ctx context.Context, endpointID string) ([]LLMModel, error)
-	UpdateLLMModel(ctx context.Context, m LLMModel) (LLMModel, error)
+	// EditLLMModel writes the settings that edit names, and no others, as EditPod does.
+	EditLLMModel(ctx context.Context, ownerUserID, id string, edit func(current LLMModel) (LLMModelChange, error)) (before, after LLMModel, err error)
 	UpdateLLMModelTestResult(ctx context.Context, id, status, testJSON string, supportsTools, supportsVision *bool, at time.Time) error
 	DeleteLLMModel(ctx context.Context, ownerUserID, id string, resetBots bool) error
 	GrantLLMModel(ctx context.Context, granteeUserID, grantorUserID, llmModelID string) (UserLLMGrant, error)

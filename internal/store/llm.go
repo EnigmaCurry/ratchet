@@ -506,39 +506,71 @@ func (s *SQLiteStore) ListLLMModelsByEndpoint(ctx context.Context, endpointID st
 	return out, rows.Err()
 }
 
-// UpdateLLMModel updates mutable fields of a model owned by m.OwnerUserID.
-func (s *SQLiteStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
-	m.ID = strings.TrimSpace(m.ID)
-	m.OwnerUserID = strings.TrimSpace(m.OwnerUserID)
-	m.ModelID = strings.TrimSpace(m.ModelID)
-	m.DisplayName = strings.TrimSpace(m.DisplayName)
-	if m.ID == "" || m.OwnerUserID == "" {
-		return model.LLMModel{}, fmt.Errorf("store: model id and owner_user_id must not be empty")
-	}
-	if m.ModelID == "" {
-		return model.LLMModel{}, fmt.Errorf("store: model_id must not be empty")
-	}
-	if m.DisplayName == "" {
-		m.DisplayName = m.ModelID
-	}
-	m.UpdatedAt = nowUTC()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_models SET model_id=?, display_name=?, context_window=?, max_tokens=?, supports_tools=?, supports_vision=?, default_reasoning_effort=?, enabled=?, updated_at=? WHERE id=? AND owner_user_id=?`,
-		m.ModelID, m.DisplayName, m.ContextWindow, m.MaxTokens,
-		boolInt(m.SupportsTools), boolInt(m.SupportsVision),
-		strings.TrimSpace(m.DefaultReasoningEffort), boolInt(m.Enabled),
-		toNanos(m.UpdatedAt), m.ID, m.OwnerUserID,
-	)
+// EditLLMModel writes the settings of a model that edit names, as model.Store says.
+func (s *SQLiteStore) EditLLMModel(ctx context.Context, ownerUserID, id string, edit func(current model.LLMModel) (model.LLMModelChange, error)) (before, after model.LLMModel, err error) {
+	ownerUserID, id = strings.TrimSpace(ownerUserID), strings.TrimSpace(id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return model.LLMModel{}, fmt.Errorf("store: model %q already exists on this endpoint", m.ModelID)
+		return before, after, err
+	}
+	defer tx.Rollback()
+	read := func(m *model.LLMModel) error {
+		err := scanLLMModel(tx.QueryRowContext(ctx, `SELECT `+llmModelColumns+` FROM llm_models WHERE id = ? AND owner_user_id = ?`, id, ownerUserID), m)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
 		}
-		return model.LLMModel{}, err
+		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.LLMModel{}, ErrNotFound
+	if err := read(&before); err != nil {
+		return before, after, err
 	}
-	return s.GetLLMModelForOwner(ctx, m.OwnerUserID, m.ID)
+	c, err := edit(before)
+	if err != nil {
+		return before, after, err
+	}
+
+	var columns columnSet
+	modelID := before.ModelID
+	if c.ModelID != nil {
+		if modelID = strings.TrimSpace(*c.ModelID); modelID == "" {
+			return before, after, fmt.Errorf("store: model_id must not be empty")
+		}
+		columns.set("model_id", modelID)
+	}
+	if c.DisplayName != nil {
+		columns.set("display_name", cmp.Or(strings.TrimSpace(*c.DisplayName), modelID))
+	}
+	setIf(&columns, "context_window", c.ContextWindow)
+	setIf(&columns, "max_tokens", c.MaxTokens)
+	setBoolIf(&columns, "supports_tools", c.SupportsTools)
+	setBoolIf(&columns, "supports_vision", c.SupportsVision)
+	if c.DefaultReasoningEffort != nil {
+		columns.set("default_reasoning_effort", strings.TrimSpace(*c.DefaultReasoningEffort))
+	}
+	setBoolIf(&columns, "enabled", c.Enabled)
+	if len(columns.names) == 0 {
+		return before, before, tx.Commit()
+	}
+	columns.set("updated_at", toNanos(nowUTC()))
+	if err := columns.update(ctx, tx, "llm_models", "id", id); err != nil {
+		if isUniqueViolation(err) {
+			return before, after, fmt.Errorf("store: model %q already exists on this endpoint", modelID)
+		}
+		return before, after, err
+	}
+	if err := read(&after); err != nil {
+		return before, after, err
+	}
+	return before, after, tx.Commit()
+}
+
+// UpdateLLMModel writes all settings of a model. For tests; see EditLLMModel.
+func (s *SQLiteStore) UpdateLLMModel(ctx context.Context, m model.LLMModel) (model.LLMModel, error) {
+	_, m, err := s.EditLLMModel(ctx, m.OwnerUserID, m.ID, func(model.LLMModel) (model.LLMModelChange, error) {
+		return model.LLMModelChange{ModelID: &m.ModelID, DisplayName: &m.DisplayName, ContextWindow: &m.ContextWindow, MaxTokens: &m.MaxTokens,
+			SupportsTools: &m.SupportsTools, SupportsVision: &m.SupportsVision, DefaultReasoningEffort: &m.DefaultReasoningEffort, Enabled: &m.Enabled}, nil
+	})
+	return m, err
 }
 
 // UpdateLLMModelTestResult persists the latest test status/details and, when
@@ -547,22 +579,9 @@ func (s *SQLiteStore) UpdateLLMModelTestResult(ctx context.Context, id, status, 
 	if at.IsZero() {
 		at = nowUTC()
 	}
-	id = strings.TrimSpace(id)
-	cur, err := s.GetLLMModel(ctx, id)
-	if err != nil {
-		return err
-	}
-	tools := cur.SupportsTools
-	if supportsTools != nil {
-		tools = *supportsTools
-	}
-	vision := cur.SupportsVision
-	if supportsVision != nil {
-		vision = *supportsVision
-	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE llm_models SET last_test_status=?, last_test_json=?, last_test_at=?, supports_tools=?, supports_vision=?, updated_at=? WHERE id=?`,
-		status, testJSON, toNanos(at), boolInt(tools), boolInt(vision), toNanos(nowUTC()), id,
+		`UPDATE llm_models SET last_test_status=?, last_test_json=?, last_test_at=?, supports_tools=COALESCE(?, supports_tools), supports_vision=COALESCE(?, supports_vision), updated_at=? WHERE id=?`,
+		status, testJSON, toNanos(at), supportsTools, supportsVision, toNanos(nowUTC()), strings.TrimSpace(id),
 	)
 	if err != nil {
 		return err
