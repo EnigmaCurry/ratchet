@@ -46,7 +46,7 @@ func TestWebhooksWithSealedSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"bearer", "hmac_sha256"} {
-		if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: mode, Slug: mode, PodID: pod.ID, TargetBotID: bot.ID, SecretMode: mode, SecretValue: "s", Enabled: true}); err != nil {
+		if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: mode, Slug: mode, PodID: pod.ID, TargetBotID: bot.ID, SecretMode: mode, SecretValue: "a-secret-for-tests", Enabled: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -156,7 +156,7 @@ func TestSavingSecretsWithoutTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "one", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-old"})
+	wh, err := env.st.CreateWebhook(t.Context(), model.Webhook{Slug: "one", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-old-of-the-hook"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +166,8 @@ func TestSavingSecretsWithoutTheKey(t *testing.T) {
 		method, path, body string
 		want               int
 	}{
-		{http.MethodPost, hooks, `{"slug":"two","target_bot_id":"` + bot.ID + `","secret_value":"secret-new"}`, http.StatusInternalServerError},
-		{http.MethodPut, "/api/webhooks/" + wh.ID, `{"secret_value":"secret-new"}`, http.StatusInternalServerError},
+		{http.MethodPost, hooks, `{"slug":"two","target_bot_id":"` + bot.ID + `","secret_value":"secret-new-of-the-hook"}`, http.StatusInternalServerError},
+		{http.MethodPut, "/api/webhooks/" + wh.ID, `{"secret_value":"secret-new-of-the-hook"}`, http.StatusInternalServerError},
 		{http.MethodPut, imageSettingsPath, `{"image_model":"m","image_api_key":"secret-new"}`, http.StatusInternalServerError},
 		{http.MethodPut, "/api/webhooks/" + wh.ID, `{"enabled":true}`, http.StatusOK},
 		{http.MethodPut, imageSettingsPath, `{"image_model":"m"}`, http.StatusOK},
@@ -179,7 +179,7 @@ func TestSavingSecretsWithoutTheKey(t *testing.T) {
 		}
 	}
 	env.st.SetSealer(env.sealer)
-	if hooks, err := env.st.ListWebhooksByPod(t.Context(), pod.ID); err != nil || len(hooks) != 1 || hooks[0].SecretValue != "secret-old" || !hooks[0].Enabled {
+	if hooks, err := env.st.ListWebhooksByPod(t.Context(), pod.ID); err != nil || len(hooks) != 1 || hooks[0].SecretValue != "secret-old-of-the-hook" || !hooks[0].Enabled {
 		t.Errorf("%+v, %v", hooks, err)
 	}
 }
@@ -277,7 +277,7 @@ func TestSavesShowNoStoredSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: "hook", Slug: "hook", PodID: bot.PodID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-hook", Enabled: true}); err != nil {
+	if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: "hook", Slug: "hook", PodID: bot.PodID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-hook-of-the-pod", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := env.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "phone", User: "ryan", Label: "phone", Endpoint: "https://push.example/secret-endpoint", P256DH: "secret-p256dh", AuthSecret: "secret-auth", DeviceSecretHash: "secret-hash", Status: model.PushDeviceStatusActive}); err != nil {
@@ -289,7 +289,7 @@ func TestSavesShowNoStoredSecret(t *testing.T) {
 		{http.MethodPut, imageSettingsPath, `{"image_model":"n"}`},
 		{http.MethodGet, imageSettingsPath, ""},
 		{http.MethodPut, "/api/webhooks/hook", `{"enabled":false}`},
-		{http.MethodPut, "/api/webhooks/hook", `{"secret_value":"secret-other"}`},
+		{http.MethodPut, "/api/webhooks/hook", `{"secret_value":"secret-other-of-the-pod"}`},
 		{http.MethodGet, "/api/pods/" + bot.PodID + "/webhooks", ""},
 		{http.MethodGet, "/api/push/devices", ""},
 		{http.MethodPut, "/api/bots/" + bot.ID, `{"description":"d"}`},

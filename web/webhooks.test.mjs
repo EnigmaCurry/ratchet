@@ -9,14 +9,14 @@ const app = fs.readFileSync(new URL("./app.js", import.meta.url), "utf8");
 const start = app.indexOf("async function createWebhook(");
 const code = app.slice(start, app.indexOf("async function installSkill(", start));
 
-// create submits a form with these fields.
-async function create(fields) {
+// create submits a form with these fields, to a server that may refuse it.
+async function create(fields, refusal) {
   const p = {
     sent: [], toasts: [], cleared: false,
     FormData: class { get(name) { return fields[name] ?? null; } },
     $: () => ({}), loadPodWebhooksPane() {}, webhookURL: (slug) => slug,
     toast: (msg, kind) => p.toasts.push([msg, kind]),
-    api: async (url, opts) => { p.sent.push([url, opts.body.secret_value]); return { slug: "s" }; },
+    api: async (url, opts) => { p.sent.push([url, opts.body.secret_value]); if (refusal) throw new Error(refusal); return { slug: "s" }; },
   };
   vm.runInNewContext(`${code}\nglobalThis.create = () => createWebhook({ dataset: { podId: "p" }, reset() { cleared = true; } });`, p);
   await p.create();
@@ -40,6 +40,20 @@ test("one with a secret is sent", async () => {
   assert.deepEqual(p.sent, [["/api/pods/p/webhooks", "x"]]);
   assert.equal(p.toasts[0][1], "ok");
   assert.ok(p.cleared, "the form is empty for the next one");
+});
+
+test("a secret that the server refuses is reported, and the form keeps what was entered", async () => {
+  const p = await create(FIELDS, "the secret of a webhook (secret_value) needs at least 16 characters");
+  assert.equal(p.toasts.length, 1);
+  assert.match(p.toasts[0][0], /at least 16 characters/);
+  assert.equal(p.toasts[0][1], "error");
+  assert.equal(p.cleared, false);
+});
+
+test("both forms say how long a secret must be", () => {
+  const hints = app.split("\n").filter((line) => line.includes('name="secret_value"'));
+  assert.equal(hints.length, 2);
+  for (const line of hints) assert.match(line, /At least 16 characters/);
 });
 
 // editor is the Webhooks tab of two hooks, with the form of the first one open. render takes a

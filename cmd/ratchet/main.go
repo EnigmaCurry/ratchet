@@ -149,11 +149,11 @@ func main() {
 	} else if done {
 		log.Printf("ratchet: the database is rewritten")
 	}
-	noSecret, unknownMode, herr := st.EnabledWebhooksThatRefuse(context.Background())
+	faults, herr := st.WebhookFaults(context.Background())
 	if herr != nil {
-		log.Printf("ratchet [WARN] looking for webhooks that refuse every delivery: %v", herr)
+		log.Printf("ratchet [WARN] checking the secrets of the webhooks: %v", herr)
 	}
-	for _, warning := range webhookWarnings(noSecret, unknownMode) {
+	for _, warning := range webhookWarnings(faults) {
 		log.Printf("ratchet [WARN] %s", warning)
 	}
 

@@ -1538,7 +1538,7 @@ func TestMidStreamIdempotentWebhookDuringNonToolReplyAndPostRecoveryDedup(t *tes
 		Slug:           "gh-hook",
 		PodID:          pod.ID,
 		TargetBotID:    bot.ID,
-		SecretValue:    "s",
+		SecretValue:    "a-secret-for-tests",
 		PromptTemplate: "Deploy webhook payload: {{payload}}",
 		Enabled:        true,
 	})

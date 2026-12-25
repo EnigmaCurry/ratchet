@@ -22546,7 +22546,7 @@ async function loadPodWebhooksPane(podId, root) {
         </div>
         <div class="field-row">
           ${field("Slug", `<input type="text" name="slug" placeholder="github">`)}
-          ${field("Secret value", `<input type="text" name="secret_value" placeholder="required: the sender needs it too">`)}
+          ${field("Secret value", `<input type="text" name="secret_value" placeholder="required: the sender needs it too">`, "At least 16 characters, for example what <code>openssl rand -hex 32</code> prints")}
         </div>
         ${field("Prompt template", `<textarea name="prompt_template" rows="2" placeholder="Webhook payload:\n{{body}}"></textarea>`)}
         <button type="submit" class="btn primary small">Create webhook</button>
@@ -22588,7 +22588,7 @@ function webhookEditHTML(wh) {
         ${field("Slug", `<input type="text" id="webhook-edit-slug" name="slug" value="${escAttr(wh.slug)}">`, "The last part of its address: a sender needs the new one")}
         ${field("Secret mode", `<select id="webhook-edit-mode" name="secret_mode">${webhookModeOptions(wh.secret_mode)}</select>`)}
       </div>
-      ${field("New secret", `<input type="password" id="webhook-edit-secret" name="secret_value" autocomplete="new-password" placeholder="blank keeps the saved one">`, "The saved secret is not shown. An old webhook can be without one: it refuses every delivery until you enter one here")}
+      ${field("New secret", `<input type="password" id="webhook-edit-secret" name="secret_value" autocomplete="new-password" placeholder="blank keeps the saved one">`, "At least 16 characters. The saved secret is not shown. An old webhook can be without one: it refuses every delivery until you enter one here")}
       ${field("Prompt template", `<textarea id="webhook-edit-prompt" name="prompt_template" rows="3" placeholder="Webhook payload:\n{{body}}">${"\n" + esc(wh.prompt_template)}</textarea>`)}
       <div class="field"><label class="check-row"><input type="checkbox" name="enabled" ${wh.enabled ? "checked" : ""}><span>Enabled</span></label></div>
       <div class="field"><div class="hint" data-webhook-status role="status"></div></div>

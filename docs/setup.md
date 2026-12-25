@@ -494,7 +494,9 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
 - **Upgrade notes, webhooks**: a webhook now needs a secret. Those that were created
   without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret). Also, a `secret_mode` other
   than `bearer` and `hmac_sha256` is refused: see
-  [Webhooks with an unknown mode](#webhooks-with-an-unknown-mode).
+  [Webhooks with an unknown mode](#webhooks-with-an-unknown-mode). A new secret needs at
+  least 16 characters. Shorter ones that are stored keep working, and are named at each
+  start: see [Webhooks with a short secret](#webhooks-with-a-short-secret).
 - **Upgrade notes, what runs in a Pod** (in every approval mode): Ratchet's own
   programs in a Pod no longer come from folders a bot can write.
   - A Pod container's own environment has only the system folders in `PATH`, and
@@ -863,6 +865,25 @@ Until 2026-12-25 the API stored any `secret_mode`. A webhook with another one th
 refused with `400`, and the log of each start and `ratchet doctor` name the enabled webhooks
 that have one. Choose the mode that the sender uses: **Edit** in the **Webhooks** tab of the
 Pod, or `PUT /api/webhooks/<id>` with `{"secret_mode": "hmac_sha256"}`.
+
+## Webhooks with a short secret
+
+Until 2026-12-25 a secret could have any length. Now a new or changed one needs at least 16
+characters, or it is refused with `400`. Each letter, digit or sign counts as one, also one
+such as `é` (Unicode code points, not bytes). Spaces and invisible characters at the start
+and the end do not count, so a secret of only those is refused too.
+
+A shorter secret that is stored keeps working, and the other settings of its webhook can be
+changed without a new one. The log of each start and `ratchet doctor` name the enabled
+webhooks that have one, but not the secret. One that cannot be read is not judged.
+
+```text
+[WARN] webhook-secrets        1 webhook with a short secret (under 16 characters), which still works but is easier to guess: "github" (id 6f1c..., Pod 0b7e...). ...
+```
+
+Enter a longer one, such as the output of `openssl rand -hex 32`, with **Edit** in the
+**Webhooks** tab of the Pod, or with `PUT /api/webhooks/<id>` and `{"secret_value": "..."}`,
+and the same one at the service that sends the deliveries. Deliveries in between get `401`.
 
 ## Lost secrets key
 

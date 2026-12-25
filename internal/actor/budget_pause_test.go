@@ -241,7 +241,7 @@ func TestActorBudgetPauseFastFailNoLoopAndResumeOnRaiseOrRollover(t *testing.T) 
 	sealWithTestKey(t, f.st)
 	wh, _ := f.st.CreateWebhook(ctx, model.Webhook{
 		SecretMode: "bearer",
-		PodID:      f.pod.ID, TargetBotID: f.bot.ID, Slug: "wh1", SecretValue: "s", PromptTemplate: "hook: {{body}}",
+		PodID:      f.pod.ID, TargetBotID: f.bot.ID, Slug: "wh1", SecretValue: "a-secret-for-tests", PromptTemplate: "hook: {{body}}",
 	})
 	if _, err := f.eng.DeliverWebhook(ctx, wh, nil, `{"a":1}`, "wh-req-1"); err != nil {
 		t.Fatalf("DeliverWebhook while paused: %v", err)

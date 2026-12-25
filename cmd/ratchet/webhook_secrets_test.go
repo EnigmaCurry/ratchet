@@ -41,8 +41,8 @@ func TestDoctorWebhookSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	const insert = `INSERT INTO webhooks (id, slug, pod_id, target_bot_id, secret_mode, secret_value, prompt_template, enabled) VALUES `
-	execDB(t, cfg.DBPath, insert+`('w1', 'good', 'p', 'b', 'bearer', 'SECRET', 'SECRET', 1), ('w2', 'off', 'p', 'b', 'bearer', '', '', 0), ('w3', 'gone', 'deleted', 'b', 'bearer', '', '', 1)`)
-	check("PASS", "every enabled webhook has a secret")
+	execDB(t, cfg.DBPath, insert+`('w1', 'good', 'p', 'b', 'bearer', 'SECRET-long-enough', 'SECRET', 1), ('w2', 'off', 'p', 'b', 'bearer', '', '', 0), ('w3', 'gone', 'deleted', 'b', 'bearer', '', '', 1)`)
+	check("PASS", "every enabled webhook has a secret of at least 16 characters and a known mode")
 	if _, err := os.Stat(cfg.SecretsKeyFile); err == nil {
 		t.Error("doctor made a key file")
 	}
@@ -68,8 +68,8 @@ func TestDoctorWebhookSecrets(t *testing.T) {
 	}
 
 	many := make([]model.Webhook, 25)
-	got := webhookWarnings(many, many)
-	if len(got) != 2 {
+	got := webhookWarnings(store.WebhookFaults{NoSecret: many, UnknownMode: many, ShortSecret: many})
+	if len(got) != 3 {
 		t.Fatal(got)
 	}
 	for _, warning := range got {
@@ -79,6 +79,11 @@ func TestDoctorWebhookSecrets(t *testing.T) {
 	}
 
 	execDB(t, cfg.DBPath, `DELETE FROM webhooks WHERE id IN ('w4', 'w5')`)
-	execDB(t, cfg.DBPath, insert+`('w6', 'odd', 'p', 'b', 'HMAC', 'SECRET', '', 1), ('w7', 'later', 'p', 'b', 'x', 'SECRET', '', 0)`)
+	execDB(t, cfg.DBPath, insert+`('w6', 'odd', 'p', 'b', 'HMAC', 'SECRET-long-enough', '', 1), ('w7', 'later', 'p', 'b', 'x', 'SECRET-long-enough', '', 0)`)
 	check("WARN", "1 webhook with an unknown secret_mode", `"odd" (id w6, Pod p, mode "HMAC")`, "every delivery is refused", "docs/setup.md")
+
+	// Of 15 characters is short, one that cannot be read or that is disabled is not judged.
+	execDB(t, cfg.DBPath, `DELETE FROM webhooks WHERE id = 'w6'`)
+	execDB(t, cfg.DBPath, insert+`('w8', 'brief', 'p', 'b', 'bearer', 'SECRET-15-chars', '', 1), ('w9', 'brief-off', 'p', 'b', 'bearer', 'SECRET', '', 0), ('wa', 'just', 'p', 'b', 'bearer', 'SECRET-16-charss', '', 1), ('wb', 'sealed', 'p', 'b', 'bearer', '`+secrets.Prefix+`SECRET', '', 1)`)
+	check("WARN", "1 webhook with a short secret (under 16 characters)", `: "brief" (id w8, Pod p). `, "still works", "docs/setup.md")
 }
