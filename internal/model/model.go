@@ -417,6 +417,10 @@ const (
 // being archived: a call without an answer would make the next prompt invalid.
 const ArchivedToolResultContent = "error: tool call interrupted because the bot was being archived; it may not have completed, and it was NOT run again."
 
+// StoppedToolResultContent answers the tool calls of a reply that did not run because its
+// turn was stopped before.
+const StoppedToolResultContent = "error: tool call NOT run: the turn was stopped before it."
+
 type turnEventKey struct{}
 
 // WithTurnEvent marks ctx as belonging to the turn that eventID started. Once that
