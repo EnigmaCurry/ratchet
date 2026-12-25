@@ -1683,6 +1683,21 @@ export function envTextareaHTML(record, { id, rows, text }, esc = defaultEsc) {
   return `<textarea name="env" id="${id}"${note ? ` aria-describedby="${id}-note"` : ""} rows="${rows}" placeholder="KEY=VALUE">${esc(text)}</textarea>${note}`;
 }
 
+// syncBashWritesNote redraws the note of that textarea for a record that the server just sent.
+export function syncBashWritesNote(textarea, record, esc = defaultEsc) {
+  if (!textarea) return;
+  const id = `${textarea.id}-note`;
+  const shown = textarea.nextElementSibling;
+  if (shown && shown.id === id) shown.remove();
+  const html = bashWritesNoteHTML(record, esc, id);
+  if (html) {
+    textarea.insertAdjacentHTML("afterend", html);
+    textarea.setAttribute("aria-describedby", id);
+  } else {
+    textarea.removeAttribute("aria-describedby");
+  }
+}
+
 export function renderPodBashApprovalSectionHTML(pod, opts = {}) {
   const esc = opts.esc || defaultEsc;
   const escAttr = opts.escAttr || defaultEscAttr;

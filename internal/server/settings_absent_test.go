@@ -1,0 +1,235 @@
+package server_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/bashgate"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/secrets"
+)
+
+// settingsOf is a record as the API has it, by field.
+func settingsOf(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("%v in %s", err, body)
+	}
+	return m
+}
+
+// TestUpdateBotKeepsWhatIsLeftOut: a save that names one setting of a bot changes that one
+// alone (#246). The page sends only what was changed in its dialog.
+func TestUpdateBotKeepsWhatIsLeftOut(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	pod := decodePod(t, f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "keep"}))
+	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{"name": "keeper"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	path := "/api/bots/" + settingsOf(t, rec.Body.Bytes())["id"].(string)
+	first := map[string]any{
+		"name": "kept", "display_name": "Kept", "description": "old", "system_prompt": "Be kind.", "model": "m", "vision_model": "v",
+		"reasoning_effort": "low", "temperature": 0.3, "tts_enabled": true, "tts_voice": "Harper", "tts_style": "prompt", "tts_style_prompt": "softly",
+		"avatar_head": "goldeneye", "avatar_config": `{"a":1}`, "context_window": 9000.0, "default_cwd": "/workspace/a",
+		"env": map[string]any{"GIT_SSH_COMMAND": "ssh -F $X"}, "disabled_skills": []any{"s1"}, "archived": false, "disable_auto_tasks": true,
+	}
+	second := map[string]any{
+		"name": "kept2", "display_name": "Kept 2", "description": "", "system_prompt": "", "model": "m2", "vision_model": "",
+		"reasoning_effort": "high", "temperature": 0.0, "tts_enabled": false, "tts_voice": "", "tts_style": "", "tts_style_prompt": "",
+		"avatar_head": "ratchet", "avatar_config": "", "context_window": 0.0, "default_cwd": "/workspace/b",
+		"env": map[string]any{}, "disabled_skills": []any{}, "archived": true, "disable_auto_tasks": false,
+	}
+	follows := map[string]string{"env": "bash_writes_note", "tts_style": "tts_style_prompt"}
+	for name, value := range second {
+		if rec := f.do(f.alice.ID, http.MethodPut, path, first); rec.Code != http.StatusOK {
+			t.Fatalf("set all: %d %s", rec.Code, rec.Body.String())
+		}
+		before := settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())
+		for key, want := range first {
+			if !reflect.DeepEqual(before[key], want) {
+				t.Fatalf("%s is %v, not %v", key, before[key], want)
+			}
+		}
+		if rec := f.do(f.alice.ID, http.MethodPut, path, map[string]any{name: value}); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		after := settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())
+		for key := range before {
+			if key != name && key != follows[name] && !reflect.DeepEqual(after[key], before[key]) {
+				t.Errorf("a save of %s alone changed %s from %v to %v", name, key, before[key], after[key])
+			}
+		}
+		if got := after[name]; !reflect.DeepEqual(got, value) && !(got == nil && value == "") && name != "tts_style_prompt" && name != "context_window" {
+			t.Errorf("%s is %v, not %v", name, got, value)
+		}
+	}
+}
+
+// TestSettingsEventsAreWhole: the event for a saved bot or Pod has what the API derives, so
+// that another window can take the whole record from it.
+func TestSettingsEventsAreWhole(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	pod := decodePod(t, f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "events"}))
+	var bots []model.Bot
+	if err := json.Unmarshal(f.do(f.alice.ID, http.MethodGet, "/api/pods/"+pod.ID+"/bots", nil).Body.Bytes(), &bots); err != nil || len(bots) == 0 {
+		t.Fatalf("bots: %v, %d", err, len(bots))
+	}
+	web := httptest.NewServer(f.srv)
+	defer web.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, web.URL+"/api/events", nil)
+	req.Header.Set("X-Forwarded-User", f.alice.ID)
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	lines := bufio.NewScanner(stream.Body)
+	lines.Buffer(nil, 1<<20)
+	event := func(kind string) map[string]any {
+		t.Helper()
+		for lines.Scan() {
+			data, ok := strings.CutPrefix(lines.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			if ev := settingsOf(t, []byte(data)); ev["type"] == kind {
+				return ev["payload"].(map[string]any)
+			}
+		}
+		t.Fatalf("no %s: %v", kind, lines.Err())
+		return nil
+	}
+	env := map[string]string{"GIT_SSH_COMMAND": "ssh -F $X"}
+	want := bashgate.SSHWriteNote(env)
+	for path, kind := range map[string]string{"/api/bots/" + bots[0].ID: "bot_updated", "/api/pods/" + pod.ID: "pod_updated"} {
+		if rec := f.do(f.alice.ID, http.MethodPut, path, map[string]any{"env": env}); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		got := event(kind)
+		if want == "" || got["bash_writes_note"] != want || got["env"].(map[string]any)["GIT_SSH_COMMAND"] != env["GIT_SSH_COMMAND"] || got["created_at"] == nil {
+			t.Errorf("%s: %v", kind, got)
+		}
+	}
+	// A saved bash policy sends the same record of the Pod as a save of the Pod.
+	f.sb.mu.Lock()
+	f.sb.quotaCPUs, f.sb.quotaMemMB = 1.5, 512
+	f.sb.mu.Unlock()
+	saves := []map[string]any{}
+	for path, body := range map[string]map[string]any{"/bash-approval-policy": {"mode": "all"}, "": {"env": env, "bash_approval_policy": map[string]any{"mode": "all"}}} {
+		if rec := f.do(f.alice.ID, http.MethodPut, "/api/pods/"+pod.ID+path, body); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		got := event("pod_updated")
+		for got["created_at"] == nil { // a count of approvals alone
+			got = event("pod_updated")
+		}
+		if got["quota_cpu_cap"] != 1.5 || got["quota_memory_cap_mb"] != 512.0 {
+			t.Errorf("%q: %v", path, got)
+		}
+		delete(got, "updated_at")
+		saves = append(saves, got)
+	}
+	if !reflect.DeepEqual(saves[0], saves[1]) {
+		t.Errorf("not the same fields:\n%v\n%v", saves[0], saves[1])
+	}
+}
+
+// TestBashPolicySaveWithHungSandbox: a sandbox that does not say the quota caps holds neither
+// the answer up for long nor another save, and the policy is stored before it is asked.
+func TestBashPolicySaveWithHungSandbox(t *testing.T) {
+	env := newStaleEnv(t)
+	pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked, hung := make(chan struct{}, 10), make(chan struct{})
+	defer close(hung)
+	env.sb.quotaCPUs = 1.5
+	env.sb.onStatus = func() { asked <- struct{}{}; <-hung }
+	old := len(env.hub.events())
+	answers := make(chan *httptest.ResponseRecorder, 2)
+	for _, mode := range []string{"all", "off"} { // the second while the first waits
+		go func() {
+			answers <- env.put("/api/pods/"+pod.ID+"/bash-approval-policy", `{"mode":"`+mode+`"}`)
+		}()
+		select {
+		case <-asked:
+		case rec := <-answers:
+			t.Fatalf("%s: answered before the sandbox was asked: %d %s", mode, rec.Code, rec.Body)
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: the sandbox is not asked", mode)
+		}
+		if p, err := env.st.GetPod(t.Context(), pod.ID); err != nil || p.BashApprovalPolicy == nil || p.BashApprovalPolicy.Mode != mode {
+			t.Errorf("%s is not stored while the sandbox is asked: %+v, %v", mode, p.BashApprovalPolicy, err)
+		}
+	}
+	for range 2 {
+		select {
+		case rec := <-answers:
+			if rec.Code != http.StatusOK {
+				t.Errorf("%d %s", rec.Code, rec.Body)
+			}
+		case <-time.After(20 * time.Second): // the limit is 2 s
+			t.Fatal("the answer waits for the sandbox")
+		}
+	}
+	saved := 0
+	for _, ev := range env.hub.events()[old:] {
+		if p, ok := ev.Payload.(model.Pod); ok && ev.Type == "pod_updated" {
+			saved++
+			if p.QuotaCPUCap != 0 || p.BashApprovalPolicy == nil {
+				t.Errorf("event: %v CPUs, %+v", p.QuotaCPUCap, p.BashApprovalPolicy)
+			}
+		}
+	}
+	if saved != 2 {
+		t.Errorf("%d events with the Pod, want 2", saved)
+	}
+}
+
+// TestImageSettingsKeepWhatIsLeftOut: as for a bot; only the model of another server goes.
+func TestImageSettingsKeepWhatIsLeftOut(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	sealer, err := secrets.NewFromKey(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.st.SetSealer(sealer)
+	put := func(body map[string]any) model.AccountImageSettingsResponse {
+		t.Helper()
+		rec := f.do(f.alice.ID, http.MethodPut, "/api/account/image-settings", body)
+		var got model.AccountImageSettingsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("%v: %d %s", body, rec.Code, rec.Body.String())
+		}
+		return got
+	}
+	const at = "http://127.0.0.1:1/v1"
+	for _, tc := range []struct {
+		body       map[string]any
+		url, model string
+		key        bool
+	}{
+		{map[string]any{"image_base_url": at, "image_model": "one", "image_api_key": "sk-aaaaaaaa1111"}, at, "one", true},
+		{map[string]any{"image_model": "two"}, at, "two", true},
+		{map[string]any{"image_api_key": "sk-aaaaaaaa2222"}, at, "two", true},
+		{map[string]any{"image_base_url": at + "/x"}, at + "/x", "two", true},
+		{map[string]any{"clear_api_key": true}, at + "/x", "two", false},
+		{map[string]any{"image_base_url": "http://127.0.0.1:2/v1"}, "http://127.0.0.1:2/v1", "", false},
+	} {
+		if got := put(tc.body); got.ImageBaseURL != tc.url || got.ImageModel != tc.model || got.HasAPIKey != tc.key {
+			t.Errorf("%v: %+v", tc.body, got)
+		}
+	}
+}

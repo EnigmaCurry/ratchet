@@ -381,7 +381,9 @@ const tileEl = (id) => {
 sb.getTileElById = (id) => tileEl(id);
 sb.findTileElForBot = (botId) => { const l = sb.__leaves.find((x) => x.botId === botId); return l ? tileEl(l.id) : null; };
 sb.resolveLeafBotAndPod = (leaf) => { const bot = sb.findBot(leaf.botId); return { bot, pod: bot ? sb.findPodForBot(bot.id) : null }; };
+sb.followOpenBotDialog = () => {};
 vm.createContext(sb);
+vm.runInContext(require("node:fs").readFileSync("../../web/settings-form.js", "utf8").replace(/^export /gm, ""), sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 sb.__leaves = [{ id: "L0", botId: "b-coder" }, { id: "L1", botId: "b-other" }, { id: "L2", botId: "t-1" }, { id: "L3", botId: "b-sec" }];
 const head = (id) => tileEl(id).head.innerHTML;

@@ -36,6 +36,14 @@ func runAtomicWrite(prefix []string, path, data string, size int) (string, error
 func runAtomicWriteCmd(prefix []string, ec ExecConfig, cmd []string, data string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if prefix == nil { // on this host, where a write must not sweep the real /tmp
+		tmp, err := os.MkdirTemp("", "write")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(tmp)
+		cmd = withTMPDIR(cmd, tmp)
+	}
 	argv := append(append([]string(nil), prefix...), cmd...)
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.Stdin = strings.NewReader(data)
@@ -46,6 +54,14 @@ func runAtomicWriteCmd(prefix []string, ec ExecConfig, cmd []string, data string
 		err = checkRootExec(ec, stdout.Bytes(), "write")
 	}
 	return stdout.String() + stderr.String(), err
+}
+
+// withTMPDIR gives cmd, an env -i …, a TMPDIR unless it has one.
+func withTMPDIR(cmd []string, dir string) []string {
+	if slices.ContainsFunc(cmd, func(a string) bool { return strings.HasPrefix(a, "TMPDIR=") }) {
+		return cmd
+	}
+	return slices.Insert(slices.Clone(cmd), 2, "TMPDIR="+dir)
 }
 
 // podmanAtomicWrite runs it in image (dash in Debian, busybox in Alpine) as
@@ -590,6 +606,200 @@ func eachRunner(t *testing.T, name string, f func(t *testing.T, runner func(cmd 
 	}
 }
 
+// TestSweepOfTmp: a file staged in /tmp, for a folder without write access, and left there
+// is swept by any later write, on the terms of those next to the target.
+func TestSweepOfTmp(t *testing.T) {
+	if !strings.Contains(atomicWriteScript, "t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3;") {
+		t.Fatal("the script stages under another name")
+	}
+	eachRunner(t, "sweep", func(t *testing.T, runner func(cmd []string)) {
+		tmp, ws := t.TempDir(), t.TempDir()
+		const nonce = "0123456789abcdef"
+		plant := func(name string, age time.Duration) string {
+			p := filepath.Join(tmp, name)
+			if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().Add(-age)
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		target := plant("target.txt", 2*time.Hour)
+		link, dir := filepath.Join(tmp, "ratchet-write-1-"+nonce), filepath.Join(tmp, "ratchet-write-2-"+nonce)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("touch", "-h", "-t", "200001010000", link, dir).CombinedOutput(); err != nil {
+			t.Fatalf("touch -h: %v: %s", err, out)
+		}
+		keep := []string{
+			target, link, dir,
+			plant("ratchet-write-77-"+nonce, 50*time.Minute),
+			plant("ratchet-write-12x-"+nonce, 2*time.Hour),
+			plant("ratchet-write-1-2-"+nonce, 2*time.Hour),
+			plant("ratchet-write--"+nonce, 2*time.Hour),
+			plant("ratchet-write-123-abc", 2*time.Hour),
+			plant("ratchet-write-123-"+nonce+"0", 2*time.Hour),
+			plant("ratchet-write-123-0123456789ABCDEF", 2*time.Hour),
+			plant("x.ratchet-write-123-"+nonce, 2*time.Hour),
+		}
+		// Below the two folders nothing is swept, whatever its name is.
+		for _, below := range []string{filepath.Join(tmp, "sub"), filepath.Join(ws, "sub"), filepath.Join(ws, "sub", ".git")} {
+			if err := os.Mkdir(below, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"ratchet-write-123-", ".new.txt.ratchet-tmp-123-", ".ratchet-tmp-123-"} {
+				p := filepath.Join(below, name+nonce)
+				if err := os.Rename(plant("moved", 2*time.Hour), p); err != nil {
+					t.Fatal(err)
+				}
+				keep = append(keep, p)
+			}
+		}
+		for _, links := range []string{pathFollow, pathExact} {
+			stale := plant("ratchet-write-123-"+nonce, 2*time.Hour)
+			ec := writeFileExec(filepath.Join(ws, "new.txt"), 1, links)
+			runner(ec.Cmd)
+			cmd := slices.Insert(slices.Clone(ec.Cmd), 2, "TMPDIR="+tmp)
+			if out, err := runAtomicWriteCmd(nil, ec, cmd, "n"); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+				t.Errorf("links %q: the stale file is still there: %v", links, err)
+			}
+		}
+		for _, k := range keep {
+			if _, err := os.Lstat(k); err != nil {
+				t.Errorf("removed %s: %v", k, err)
+			}
+		}
+	})
+}
+
+// TestSweepOfOwnFilesOnly: the files of another user stay, and all files if it is not known
+// who we are. The files are ours here; a stand-in for stat says that we are someone else.
+func TestSweepOfOwnFilesOnly(t *testing.T) {
+	eachRunner(t, "owner", func(t *testing.T, runner func(cmd []string)) {
+		tmp, ws := t.TempDir(), t.TempDir()
+		var stale []string
+		for _, p := range []string{filepath.Join(tmp, "ratchet-write-"), filepath.Join(ws, ".f.ratchet-tmp-"), filepath.Join(ws, ".ratchet-tmp-")} {
+			p += "123-0123456789abcdef"
+			at := time.Now().Add(-2 * time.Hour)
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+			stale = append(stale, p)
+		}
+		for _, tc := range []struct {
+			who, says string
+			stay      bool
+		}{
+			{"someone else", fmt.Sprintf("echo %d; exit 0", os.Getuid()+1), true},
+			{"nobody known", "exit 1", true},
+			{"us", fmt.Sprintf("echo %d; exit 0", os.Getuid()), false},
+		} {
+			bin := t.TempDir()
+			asked := filepath.Join(bin, "asked")
+			shim := "#!/bin/sh\nPATH=${PATH#*:}\ncase \"$*\" in '-L -c %u /proc/self') : > '" + asked + "'; " + tc.says + " ;; esac\nexec stat \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "stat"), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, links := range []string{pathFollow, pathExact} {
+				ec := writeFileExec(filepath.Join(ws, "f"), 1, links)
+				runner(ec.Cmd)
+				ec.Cmd[2] = strings.Replace(ec.Cmd[2], "PATH=", "PATH="+bin+":", 1)
+				if out, err := runAtomicWriteCmd(nil, ec, withTMPDIR(ec.Cmd, tmp), "n"); err != nil {
+					t.Fatalf("%s: %v: %s", tc.who, err, out)
+				}
+				if err := os.Remove(asked); err != nil {
+					t.Fatalf("the script asks in another way who we are: %v", err)
+				}
+				for _, p := range stale {
+					if _, err := os.Lstat(p); (err == nil) != tc.stay {
+						t.Errorf("we are %s, links %q: %s: stays %v, want %v", tc.who, links, filepath.Base(p), err == nil, tc.stay)
+					}
+				}
+			}
+		}
+	})
+}
+
+// TestSweepCost: a write starts as many processes in a full /tmp and a full target folder as in
+// empty ones, also when all names there are of our form. Any process of the Pod can make them.
+func TestSweepCost(t *testing.T) {
+	eachRunner(t, "cost", func(t *testing.T, runner func(cmd []string)) {
+		bin, tmp, ws := t.TempDir(), t.TempDir(), t.TempDir()
+		started := filepath.Join(t.TempDir(), "started")
+		// The shims stay first in PATH, so that what find starts is counted too.
+		for _, tool := range []string{"cat", "chmod", "dirname", "find", "mkdir", "mv", "readlink", "rm", "stat", "wc"} {
+			shim := "#!/bin/sh\necho " + tool + " >> '" + started + "'\nexec \"$(PATH=${PATH#*:}; command -v " + tool + ")\" \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, tool), []byte(shim), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write := func(links string) int {
+			t.Helper()
+			ec := writeFileExec(filepath.Join(ws, "f"), 1, links)
+			runner(ec.Cmd)
+			ec.Cmd[2] = strings.Replace(ec.Cmd[2], "PATH=", "PATH="+bin+":", 1)
+			if out, err := runAtomicWriteCmd(nil, ec, withTMPDIR(ec.Cmd, tmp), "n"); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			tools := readOrEmpty(started)
+			if err := os.Remove(started); err != nil {
+				t.Fatal(err)
+			}
+			return strings.Count(tools, "\n")
+		}
+		plant := func(age time.Duration) (paths []string) {
+			at := time.Now().Add(-age)
+			for i := range 300 {
+				for _, p := range []string{filepath.Join(tmp, "ratchet-write-"), filepath.Join(ws, ".f.ratchet-tmp-"), filepath.Join(ws, ".ratchet-tmp-")} {
+					p = fmt.Sprintf("%s%d-%016x", p, i+1, i)
+					if err := os.WriteFile(p, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(p, at, at); err != nil {
+						t.Fatal(err)
+					}
+					paths = append(paths, p)
+				}
+			}
+			return paths
+		}
+		for _, links := range []string{pathFollow, pathExact} {
+			write(links) // the target is there from now on
+			empty := write(links)
+			fresh := plant(time.Minute)
+			if full := write(links); full != empty {
+				t.Errorf("links %q: %d processes with %d fresh files, %d without", links, full, len(fresh), empty)
+			}
+			for _, p := range fresh {
+				if _, err := os.Lstat(p); err != nil {
+					t.Fatalf("a fresh file went: %v", err)
+				}
+			}
+			stale := plant(2 * time.Hour)
+			if full := write(links); full > empty+4 {
+				t.Errorf("links %q: %d processes to remove %d files, %d without them", links, full, len(stale), empty)
+			}
+			for _, p := range stale {
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Fatalf("a stale file is still there: %v", err)
+				}
+			}
+		}
+	})
+}
+
 // TestExactWrite: a write that was allowed for one path lands there or changes nothing,
 // whatever has become a link since, before the write starts or while its data arrives.
 func TestExactWrite(t *testing.T) {
@@ -669,7 +879,8 @@ func TestExactWrite(t *testing.T) {
 			ec := writeFileExec(w.config, 3, pathExact)
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
-			c := exec.CommandContext(ctx, ec.Cmd[0], ec.Cmd[1:]...)
+			cmd := withTMPDIR(ec.Cmd, t.TempDir())
+			c := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
 			in, err := c.StdinPipe()
 			do(t, err)
 			var out bytes.Buffer

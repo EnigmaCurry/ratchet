@@ -3551,7 +3551,8 @@ button.turn-live-status:hover {
 .modal-body {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 16px 18px;
+  --modal-pad: 18px; /* the sides; .tabs reach over them to the edges */
+  padding: 16px var(--modal-pad);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -3751,7 +3752,7 @@ button.turn-live-status:hover {
   color: var(--text);
 }
 
-.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 18px; margin: 0 -18px 16px; overflow-x: auto; white-space: nowrap; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 var(--modal-pad, 18px); margin: 0 calc(-1 * var(--modal-pad, 18px)) 16px; overflow-x: auto; white-space: nowrap; }
 .tab {
   padding: 8px 14px;
   background: transparent;
@@ -6044,7 +6045,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
     padding: 12px 14px;
   }
   .modal-body {
-    padding: 14px;
+    --modal-pad: 14px;
+    padding: 14px var(--modal-pad);
   }
   .modal-foot {
     padding: 10px 14px;
@@ -6208,6 +6210,13 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 }
 .tts-pron-remove:hover {
   color: var(--red);
+}
+/* Five columns need 388px: on a phone a rule has its term above its pronunciation. */
+@media (max-width: 480px) {
+  .tts-pron-head,
+  .tts-pron-eq { display: none; }
+  .tts-pron-row { grid-template-columns: minmax(0, 1fr) 32px 28px; margin-bottom: 8px; }
+  .tts-pron-spoken { grid-row: 2; grid-column: 1 / -1; }
 }
 .tts-pron-empty {
   padding: 14px 12px;

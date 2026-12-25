@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -180,5 +181,142 @@ func TestSavingSecretsWithoutTheKey(t *testing.T) {
 	env.st.SetSealer(env.sealer)
 	if hooks, err := env.st.ListWebhooksByPod(t.Context(), pod.ID); err != nil || len(hooks) != 1 || hooks[0].SecretValue != "secret-old" || !hooks[0].Enabled {
 		t.Errorf("%+v, %v", hooks, err)
+	}
+}
+
+// TestPartialImageSavesWithUnreadableKey: a save that names one of the image settings
+// leaves the others, and a key that cannot be read stays as it is stored, belongs to its
+// server and is not taken for none, until it is replaced or cleared.
+func TestPartialImageSavesWithUnreadableKey(t *testing.T) {
+	env := newStaleEnv(t)
+	stubs := newImageStubs(t)
+	env.useImages(t, stubs.home, stubs.key("server", stubs.home))
+	row := func() (at, model, key string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(env.cfg.DataDir), "ratchet.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.QueryRow(`SELECT image_base_url, image_model, image_api_key FROM user_settings WHERE user = 'ryan'`).Scan(&at, &model, &key); err != nil {
+			t.Fatal(err)
+		}
+		return at, model, key
+	}
+	newKey := stubs.key("new", stubs.one)
+	const kept, replaced, none = "kept", "replaced", "none"
+	for _, tc := range []struct {
+		body           string
+		code           int
+		at, model, key string
+	}{
+		{`{}`, http.StatusOK, stubs.one, "old", kept},
+		{`{"image_model":"m"}`, http.StatusOK, stubs.one, "m", kept},
+		{`{"image_model":""}`, http.StatusOK, stubs.one, "", kept},
+		{`{"image_base_url":"` + stubs.one + `/x"}`, http.StatusOK, stubs.one + "/x", "old", kept},
+		{`{"image_base_url":"` + stubs.two + `"}`, http.StatusBadRequest, stubs.one, "old", kept},
+		{`{"image_base_url":""}`, http.StatusBadRequest, stubs.one, "old", kept},
+		{`{"image_api_key":"` + newKey + `"}`, http.StatusOK, stubs.one, "old", replaced},
+		{`{"image_api_key":""}`, http.StatusOK, stubs.one, "old", none},
+		{`{"clear_api_key":true}`, http.StatusOK, stubs.one, "old", none},
+		{`{"clear_api_key":true,"image_base_url":"` + stubs.two + `"}`, http.StatusOK, stubs.two, "", none},
+	} {
+		inDatabase(t, env, `DELETE FROM user_settings`)
+		inDatabase(t, env, `INSERT INTO user_settings (user, image_base_url, image_model, image_api_key) VALUES ('ryan', ?, 'old', ?)`, stubs.one, stubs.key("own", stubs.one))
+		if n, _, err := env.st.SealStoredSecrets(t.Context()); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+		inDatabase(t, env, `UPDATE user_settings SET image_api_key = replace(image_api_key, substr(image_api_key, 12, 8), 'AAAAAAAA')`)
+		_, _, sealed := row()
+		clear(stubs.got)
+
+		rec := env.put(imageSettingsPath, tc.body)
+		if rec.Code != tc.code {
+			t.Errorf("%s: %d %s, want %d", tc.body, rec.Code, rec.Body, tc.code)
+		}
+		at, model, key := row()
+		if at != tc.at || model != tc.model {
+			t.Errorf("%s: saved %q, %q, want %q, %q", tc.body, at, model, tc.at, tc.model)
+		}
+		us, err := env.st.GetUserSettings(t.Context(), "ryan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := map[bool]string{true: kept, false: "changed"}[key == sealed && us.ImageAPIKeyUnreadable && us.ImageAPIKey == ""]
+		if !us.ImageAPIKeyUnreadable {
+			state = map[string]string{"": none, newKey: replaced}[us.ImageAPIKey]
+		}
+		if state != tc.key {
+			t.Errorf("%s: the key is %s, want %s", tc.body, state, tc.key)
+		}
+		shown := env.do(t, http.MethodGet, imageSettingsPath, "").Body.String()
+		if strings.Contains(shown, "cannot be read") != (tc.key == kept) || strings.Contains(shown, `"has_api_key":true`) != (tc.key != none) {
+			t.Errorf("%s: shown %s", tc.body, shown)
+		}
+		if all := rec.Body.String() + shown; strings.Contains(all, "secret-") || strings.Contains(all, secrets.Prefix) {
+			t.Errorf("%s: the answer shows a secret: %s", tc.body, all)
+		}
+		for got := range stubs.got {
+			if tc.key == kept || !strings.HasSuffix(got, " ") {
+				t.Errorf("%s: sent %q", tc.body, got)
+			}
+		}
+	}
+}
+
+// TestSavesShowNoStoredSecret: neither the events nor the answers of saves have a secret,
+// plain or as it is stored.
+func TestSavesShowNoStoredSecret(t *testing.T) {
+	env := newStaleEnv(t)
+	stubs := newImageStubs(t)
+	pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := env.st.CreateBot(t.Context(), model.Bot{PodID: pod.ID, Name: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.st.CreateWebhook(t.Context(), model.Webhook{ID: "hook", Slug: "hook", PodID: bot.PodID, TargetBotID: bot.ID, SecretMode: "bearer", SecretValue: "secret-hook", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "phone", User: "ryan", Label: "phone", Endpoint: "https://push.example/secret-endpoint", P256DH: "secret-p256dh", AuthSecret: "secret-auth", DeviceSecretHash: "secret-hash", Status: model.PushDeviceStatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	seen, old := map[string]bool{}, len(env.hub.events())
+	for _, r := range [][3]string{
+		{http.MethodPut, imageSettingsPath, `{"image_base_url":"` + stubs.home + `","image_api_key":"` + stubs.key("own", stubs.home) + `","image_model":"m"}`},
+		{http.MethodPut, imageSettingsPath, `{"image_model":"n"}`},
+		{http.MethodGet, imageSettingsPath, ""},
+		{http.MethodPut, "/api/webhooks/hook", `{"enabled":false}`},
+		{http.MethodPut, "/api/webhooks/hook", `{"secret_value":"secret-other"}`},
+		{http.MethodGet, "/api/pods/" + bot.PodID + "/webhooks", ""},
+		{http.MethodGet, "/api/push/devices", ""},
+		{http.MethodPut, "/api/bots/" + bot.ID, `{"description":"d"}`},
+		{http.MethodPut, "/api/pods/" + bot.PodID, `{"description":"d"}`},
+		{http.MethodPut, "/api/pods/" + bot.PodID + "/bash-approval-policy", `{"mode":"all"}`},
+	} {
+		rec := env.do(t, r[0], r[1], r[2])
+		texts := []string{rec.Body.String()}
+		if rec.Code != http.StatusOK {
+			t.Errorf("%v: %d %s", r, rec.Code, rec.Body)
+		}
+		for _, ev := range env.hub.events()[old:] {
+			old++
+			seen[ev.Type] = true
+			b, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			texts = append(texts, string(b))
+		}
+		for _, text := range texts {
+			if strings.Contains(text, "secret-") || strings.Contains(text, secrets.Prefix) {
+				t.Errorf("%v shows a secret: %s", r, text)
+			}
+		}
+	}
+	if !seen["bot_updated"] || !seen["pod_updated"] {
+		t.Errorf("events: %v", seen)
 	}
 }

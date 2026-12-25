@@ -2016,6 +2016,8 @@ func (s *fakeStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string)
 type fakeSandbox struct {
 	mu sync.Mutex
 
+	podStatus func() model.PodVMStatus // of PodStatus, if not nil
+
 	links       map[string]string // path -> where it leads, for exact writes
 	exactWrites []string
 
@@ -2294,6 +2296,9 @@ func (f *fakeSandbox) ListPodSkillFilesIfActive(ctx context.Context, pod model.P
 	return nil, false, nil
 }
 func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if f.podStatus != nil {
+		return f.podStatus(), nil
+	}
 	return model.PodVMStatus{}, nil
 }
 func (f *fakeSandbox) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
