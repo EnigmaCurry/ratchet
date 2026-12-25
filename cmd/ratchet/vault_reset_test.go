@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -127,5 +128,76 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 			}
 			check(nil, 0)
 		})
+	}
+}
+
+// The data of a Pod is gone, but its row cannot be deleted: vault-reset does not call that
+// "still there", and the next one finishes it.
+func TestVaultResetSaysWhatIsLeftOfAPod(t *testing.T) {
+	cfg := fidoConfig(t)
+	engine := httptest.NewServer(http.NotFoundHandler())
+	defer engine.Close()
+	t.Setenv("RATCHET_DOCKER_HOST", engine.URL)
+	if got := config.FromEnv().DockerHost; got != engine.URL {
+		t.Fatalf("the test would use the engine at %q", got)
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	media := map[string]string{}
+	for _, id := range []string{"fine", "listed"} {
+		if _, err := st.CreatePod(t.Context(), model.Pod{ID: id, Slug: id, DisplayName: "Pod " + id, Encrypted: true, EncryptedDEK: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		media[id] = filepath.Join(cfg.DataDir, "media", id)
+		if err := os.MkdirAll(media[id], 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.CreateWebAuthnCredential(t.Context(), model.WebAuthnCredential{User: "u", CredentialIDB64: "c", PublicKeyB64: "k", WrappedKey: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER stay BEFORE DELETE ON pods WHEN old.id = 'listed' BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	run := func(want int) (out, errs string) {
+		t.Helper()
+		code, out, errs := captureStdStreams(t, func() int { return runVaultReset([]string{"-yes"}) })
+		if code != want {
+			t.Errorf("exit status %d, want %d: %q, %q", code, want, out, errs)
+		}
+		return out, errs
+	}
+	out, errs := run(vaultResetPodsKept)
+	if strings.Contains(errs, "still there") || !strings.Contains(errs, "the data of 1 encrypted Pod(s) was removed, but not their record") ||
+		!strings.Contains(errs, "  - listed (Pod listed): ") || !strings.Contains(errs, "disk full") || !strings.Contains(errs, "1 of 2") {
+		t.Errorf("%q", errs)
+	}
+	if !strings.Contains(out, "restart it now") || strings.Contains(out, "complete") {
+		t.Errorf("%q", out)
+	}
+	if _, err := st.GetPod(t.Context(), "listed"); err != nil {
+		t.Error(err)
+	}
+	for id, dir := range media {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the media of %s: %v", id, err)
+		}
+	}
+	if creds, err := st.ListWebAuthnCredentials(t.Context(), "u"); err != nil || len(creds) != 1 {
+		t.Errorf("security keys %v, %v", creds, err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER stay`); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := run(0); !strings.Contains(out, "complete") {
+		t.Errorf("again: %q", out)
 	}
 }

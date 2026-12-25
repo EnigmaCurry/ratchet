@@ -957,7 +957,8 @@ reset, so the key of a deleted Pod that was unlocked stays in its memory until t
 auto-lock time is over or the server is restarted.
 
 A Pod whose containers or volume cannot be removed, as when the container engine is down, is
-kept. The command names it with the reason and ends with status `3`, and security keys and
+kept. If only its record in the database cannot be deleted, its data is gone, but it is
+still listed. The command names such Pods with the reason and ends with status `3`, and security keys and
 Vaults stay as they are. Run it again when the engine works.
 
 ## Events left by a budget pause
