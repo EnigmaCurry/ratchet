@@ -31209,6 +31209,13 @@ async function refreshAccountImageModels(form, opts = {}) {
   }
 }
 
+// toastImageSettings says that the settings are saved, and what the server says of a key
+// that is missing.
+function toastImageSettings(done, saved) {
+  const notice = saved && saved.key_notice;
+  toast(notice ? `${done}, but ${notice}` : done, notice ? "warn" : "ok");
+}
+
 async function saveAccountImageSettings(form) {
   const fd = new FormData(form);
   const rawKey = String(fd.get("image_api_key") || "").trim();
@@ -31224,14 +31231,14 @@ async function saveAccountImageSettings(form) {
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
-    await api("/api/account/image-settings", { method: "PUT", body });
+    const saved = await api("/api/account/image-settings", { method: "PUT", body });
     try {
       updateMe(await api("/api/me"));
     } catch {
       /* ignore */
     }
     renderHeader();
-    toast("Account image generation settings saved", "ok");
+    toastImageSettings("Account image generation settings saved", saved);
     closeModal();
   } catch (e) {
     toast(e.message, "error");
@@ -31246,7 +31253,7 @@ async function clearAccountImageKey() {
     const expectedModal = form ? resolveModalElement(form) : null;
     const baseURL = form ? String(new FormData(form).get("image_base_url") || "").trim() : "";
     const model = form ? String(new FormData(form).get("image_model") || "").trim() : "";
-    await api("/api/account/image-settings", {
+    const saved = await api("/api/account/image-settings", {
       method: "PUT",
       body: { image_base_url: baseURL, image_model: model, clear_api_key: true },
     });
@@ -31256,7 +31263,7 @@ async function clearAccountImageKey() {
       /* ignore */
     }
     renderHeader();
-    toast("Saved image API key cleared", "ok");
+    toastImageSettings("Saved image API key cleared", saved);
     if (expectedModal && isActiveModalElement(expectedModal)) {
       await reloadAccountImageSettingsModalBody(expectedModal);
     }
