@@ -644,15 +644,19 @@ func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
 	}
 	v.lockExpired(t.Context()).Wait()
 
-	// 3. Explicit LockPod clears pending lazy expiry (whether called before or
-	//    after a lazy-expiry check).
+	// 3. Explicit LockPod leaves the rest of the lock to be done, whether called
+	//    before or after a lazy-expiry check, and ForgetPod does not.
 	v.UnlockPodWithDEK(pod, dek)
 	if !v.LockPod(pod.ID) {
 		t.Fatal("expected LockPod true while unlocked")
 	}
 	cur = cur.Add(61 * time.Second)
+	if swept := v.SweepExpired(); len(swept) != 1 {
+		t.Fatalf("SweepExpired after explicit LockPod = %v, want [%s]", swept, pod.ID)
+	}
+	v.ForgetPod(pod.ID)
 	if swept := v.SweepExpired(); len(swept) != 0 {
-		t.Fatalf("SweepExpired after explicit LockPod = %v, want empty", swept)
+		t.Fatalf("SweepExpired after ForgetPod = %v, want empty", swept)
 	}
 
 	v.UnlockPodWithDEK(pod, dek)
@@ -661,8 +665,12 @@ func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
 	if v.LockPod(pod.ID) {
 		t.Fatal("expected LockPod false after lazy expiry")
 	}
+	if swept := v.SweepExpired(); len(swept) != 1 {
+		t.Fatalf("SweepExpired after lazy expiry + explicit LockPod = %v, want [%s]", swept, pod.ID)
+	}
+	v.ForgetPod(pod.ID)
 	if swept := v.SweepExpired(); len(swept) != 0 {
-		t.Fatalf("SweepExpired after lazy expiry + explicit LockPod = %v, want empty", swept)
+		t.Fatalf("SweepExpired after lazy expiry + ForgetPod = %v, want empty", swept)
 	}
 
 	// 4. Re-unlocking (via UnlockPodWithDEK or UnlockPodWithVaultKey) after lazy

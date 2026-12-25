@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
 // SetPreviewClock replaces the clock preview tickets and sessions use.
@@ -123,4 +125,8 @@ func (s *Server) CacheTTSSummary(botID, summary string) { s.cacheTTSSummary(botI
 func (s *Server) CachedTTSSummary(botID string) string {
 	summary, _ := s.cachedTTSSummary(botID + ":1")
 	return summary
+}
+
+func (s *Server) DeletePodAndResources(ctx context.Context, pod model.Pod) error {
+	return s.deletePodAndResources(ctx, pod)
 }

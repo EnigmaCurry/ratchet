@@ -111,6 +111,9 @@ func (s lockFaultStore) DeletePod(ctx context.Context, id string) error {
 	if s.gone != nil {
 		s.gone(id)
 	}
+	if err := s.at("delete pod"); err != nil {
+		return err
+	}
 	return s.SQLiteStore.DeletePod(ctx, id)
 }
 
@@ -484,5 +487,35 @@ func TestNewPodLockedAtOnce(t *testing.T) {
 	h.call(t, "/api/pods", map[string]any{"slug": "r", "encrypted": true}, &pod)
 	if _, usable := h.vt.PeekPodDEK(pod.ID); !usable || pod.Locked {
 		t.Errorf("one that nobody locks: usable %v, locked in the answer: %v", usable, pod.Locked)
+	}
+}
+
+// A Pod could not be deleted. What was left to do of its lock still is, before an unlock.
+func TestFailedDeletionKeepsLockDue(t *testing.T) {
+	for _, was := range []string{"unlocked", "locked, but not finished"} {
+		h := newLockHarness(t)
+		if was != "unlocked" {
+			h.set("reset", errors.New("engine is down"))
+			h.do(http.MethodPost, "/lock", "")
+		}
+		h.set("delete pod", errors.New("disk I/O error"))
+		if err := h.srv.DeletePodAndResources(t.Context(), h.pod); err == nil {
+			t.Fatal("deleted")
+		}
+		before := h.count()
+		if _, usable := h.vt.PeekPodDEK("p"); usable || !h.due() {
+			t.Errorf("%s: usable %v, still to be done %v", was, usable, h.due())
+		}
+		h.set("reset", errors.New("engine is down"))
+		if !h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() {
+			t.Errorf("%s: unlocked although the reset fails", was)
+		}
+		h.set("", nil)
+		if h.vt.UnlockPodWithDEK(h.pod, h.dek).IsZero() || h.count() != before+2 {
+			t.Errorf("%s: not unlocked, or not after a reset (%d)", was, h.count()-before)
+		}
+		if err := h.srv.DeletePodAndResources(t.Context(), h.pod); err != nil || h.due() {
+			t.Errorf("%s: %v, still to be done after the deletion: %v", was, err, h.due())
+		}
 	}
 }

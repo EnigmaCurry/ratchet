@@ -393,12 +393,18 @@ func (v *Vault) SetPodUnlockOrigin(podID, method, credIDB64 string) {
 	}
 }
 
-// LockPod wipes a Pod's DEK from RAM immediately. Returns true if it was unlocked.
+// LockPod wipes a Pod's DEK from RAM immediately, for a Pod that is about to be deleted. Returns
+// true if it was unlocked. The rest of its lock is still to be done (see OnLock) unless ForgetPod
+// follows: the deletion can fail.
 func (v *Vault) LockPod(podID string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	delete(v.due, podID)
-	return v.wipeLocked(podID)
+	if _, ok := v.unlocked[podID]; !ok {
+		v.wipeLocked(podID)
+		return false
+	}
+	v.lockDueLocked(podID)
+	return true
 }
 
 // LockPodAndFinish is LockPod for a Pod that is not about to be deleted: it also ends what
@@ -416,14 +422,15 @@ func (v *Vault) LockPodAndFinish(podID string) error {
 	return v.finishLock(podID)
 }
 
-// ForgetPod is LockPod for a Pod that has been deleted: an unlock that is under way fails.
+// ForgetPod is LockPod for a Pod that has been deleted: nothing is left to be done.
 func (v *Vault) ForgetPod(podID string) {
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	if h, ok := v.held[podID]; ok {
 		h.forgotten = true
 	}
-	v.mu.Unlock()
-	v.LockPod(podID)
+	v.wipeLocked(podID)
+	delete(v.due, podID)
 }
 
 // TouchPod checks whether an unlocked Pod's FIDO authentication window has

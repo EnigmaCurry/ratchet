@@ -235,7 +235,7 @@ func TestUnlockEncryptedPodTriggersDeferredRestartRecovery(t *testing.T) {
 	}
 
 	// 4. Simulate daemon restart: wipe Pod DEK from RAM and start Engine.
-	vt.LockPod(pod.ID)
+	vt.ForgetPod(pod.ID) // a new process has no key
 	if err := eng.Start(runCtx); err != nil {
 		t.Fatalf("eng.Start while pod locked: %v", err)
 	}

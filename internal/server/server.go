@@ -1675,7 +1675,7 @@ func (s *Server) createPod(w http.ResponseWriter, r *http.Request) (podID string
 			s.deps.Vault.LockPod(created.ID)
 		}
 		if derr := s.deps.Store.DeletePod(r.Context(), created.ID); derr == nil && s.deps.Vault != nil {
-			s.deps.Vault.ForgetPod(created.ID) // for an unlock meanwhile
+			s.deps.Vault.ForgetPod(created.ID)
 		}
 		writeError(w, http.StatusInternalServerError, "create default bot: "+err.Error())
 		return
@@ -2278,7 +2278,7 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod) error
 	err := s.deps.Store.DeletePod(ctx, pod.ID)
 	gone = err == nil || s.podGone(pod.ID)
 	if gone && s.deps.Vault != nil {
-		s.deps.Vault.ForgetPod(pod.ID) // for an unlock meanwhile
+		s.deps.Vault.ForgetPod(pod.ID) // if it is not gone, the auto-locker finishes the lock
 	}
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
