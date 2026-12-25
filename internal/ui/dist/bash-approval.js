@@ -1295,6 +1295,34 @@ export function parseBashApprovalDecision(msg) {
   }
 }
 
+// The waiting approvals of a thread come with a load of the chat (pendingApprovals) and by
+// events, which can overtake the load. sseApprovalIds are those of events since the last load
+// was asked for, decidedApprovalIds those that were decided, which never wait again.
+export function approvalArrived(thread, prompt) {
+  if (thread.decidedApprovalIds && thread.decidedApprovalIds.has(prompt.id)) return;
+  (thread.sseApprovalIds = thread.sseApprovalIds || new Set()).add(prompt.id);
+  if (!Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = [];
+  if (!thread.pendingApprovals.some((x) => x && x.id === prompt.id)) thread.pendingApprovals.push(prompt);
+}
+
+export function approvalDecided(thread, id) {
+  (thread.decidedApprovalIds = thread.decidedApprovalIds || new Set()).add(id);
+  if (Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== id);
+  if (thread.sseApprovalIds) thread.sseApprovalIds.delete(id);
+}
+
+// askApprovals is called when a load is asked for, takeLoadedApprovals with its answer: that
+// lacks those that came meanwhile, and can have some that were decided meanwhile.
+export function askApprovals(thread) {
+  thread.sseApprovalIds = new Set();
+}
+
+export function takeLoadedApprovals(thread, loaded) {
+  const answer = (Array.isArray(loaded) ? loaded : []).filter((x) => x && !(thread.decidedApprovalIds && thread.decidedApprovalIds.has(x.id)));
+  const newer = (thread.pendingApprovals || []).filter((x) => x && thread.sseApprovalIds && thread.sseApprovalIds.has(x.id) && !answer.some((y) => y.id === x.id));
+  thread.pendingApprovals = [...answer, ...newer];
+}
+
 // Compute active approval IDs and resolved decisions from a bot thread.
 // CRITICAL: unlike interviews/secrets, pending approvals are NEVER dismissed by
 // a subsequent user_message; they stay active until a matching

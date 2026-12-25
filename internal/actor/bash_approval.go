@@ -572,8 +572,7 @@ func (e *Engine) ResolveBashApproval(ctx context.Context, botID, approvalID, who
 		})
 		if uerr == nil {
 			updatedPolicy = savedPod.BashApprovalPolicy
-			SetQuotaCaps(ctx, e.deps.Sandbox, &savedPod)
-			e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: savedPod})
+			e.publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: PodForEvent(ctx, e.deps.Store, e.deps.Sandbox, savedPod)})
 		} else {
 			alwaysPattern = "" // approved, but no rule was added: do not record one
 		}
@@ -1295,13 +1294,36 @@ type podApprovalCountPayload struct {
 	PendingApprovalCount int    `json:"pending_approval_count"`
 }
 
-// quotaCapsTimeout bounds how long SetQuotaCaps waits for the sandbox.
+// podReader is the part of the store that StoredNow needs.
+type podReader interface {
+	GetPod(ctx context.Context, id string) (model.Pod, error)
+}
+
+// PodForEvent returns saved, a Pod as a new bash policy left it, for the event of that: with
+// its quota caps, and as it is stored once those are known.
+func PodForEvent(ctx context.Context, store podReader, sandbox model.SandboxManager, saved model.Pod) model.Pod {
+	setQuotaCaps(ctx, sandbox, &saved)
+	return StoredNow(ctx, store, saved)
+}
+
+// StoredNow returns pod as it is stored by now, with what is known of it only while it runs.
+// Someone else can have saved it since it was read, and have sent an event already: one with
+// the older settings must not come after that.
+func StoredNow(ctx context.Context, store podReader, pod model.Pod) model.Pod {
+	now, err := store.GetPod(context.WithoutCancel(ctx), pod.ID)
+	if err != nil {
+		return pod
+	}
+	now.QuotaCPUCap, now.QuotaMemoryCapMB, now.Locked = pod.QuotaCPUCap, pod.QuotaMemoryCapMB, pod.Locked
+	return now
+}
+
+// quotaCapsTimeout bounds how long setQuotaCaps waits for the sandbox.
 var quotaCapsTimeout = 2 * time.Second
 
-// SetQuotaCaps puts into pod, for the event of a saved bash policy, the caps that it has only
-// because of its owner's quota. Without an answer of sandbox in time they are left out: the
-// page then keeps those that it has.
-func SetQuotaCaps(ctx context.Context, sandbox model.SandboxManager, pod *model.Pod) {
+// setQuotaCaps puts into pod the caps that it has only because of its owner's quota. Without
+// an answer of sandbox in time they are left out: the page then keeps those that it has.
+func setQuotaCaps(ctx context.Context, sandbox model.SandboxManager, pod *model.Pod) {
 	if sandbox == nil {
 		return
 	}

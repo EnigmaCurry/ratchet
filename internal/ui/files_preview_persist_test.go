@@ -148,6 +148,7 @@ const sb = {
   hideDisconnectModal() {}, syncLatestPill() {}, scheduleWorkspaceAutoRefresh() {},
   refreshMeSilent: async () => {}, refreshAccountLLMCache: async () => {},
   // refreshPods's other parts; podList is what /api/pods answers.
+  withEvents: async (ask) => ({ answer: await ask(), events: new Map() }),
   podList: null, forgetFilesOfGonePods() {}, forgetPreviewOfGonePods() {}, applyBotState() {},
   nestedTasks: () => [], fetchMissingPodServices() {}, syncOnResume: async () => {}, refreshLogs: async () => {},
   schedulePodServiceLogs() {},

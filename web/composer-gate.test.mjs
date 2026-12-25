@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isBotChatBlocked } from "./llm-models.js";
-import { BOT_FIELDS, takeRecord } from "./settings-form.js";
+import { BOT_FIELDS, POD_FIELDS, takeRecord, withEvents, latestAnswer } from "./settings-form.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appJS = readFileSync(join(here, "app.js"), "utf8");
@@ -67,7 +67,7 @@ function fakeComposer(botId, blocked) {
 // The real functions with everything else in app.js a no-op.
 function load(over = {}) {
   const env = {
-    isBotChatBlocked, BOT_FIELDS, takeRecord,
+    isBotChatBlocked, BOT_FIELDS, POD_FIELDS, takeRecord, withEvents, latestAnswer,
     accountLLMCache: MODELS,
     state: { me: { user: "u1", llm_ready: false }, pods: roster(), streams: new Map(), userMenuOpen: false },
     composers: [],

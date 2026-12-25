@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -70,6 +72,35 @@ func TestUpdateBotKeepsWhatIsLeftOut(t *testing.T) {
 		}
 		if got := after[name]; !reflect.DeepEqual(got, value) && !(got == nil && value == "") && name != "tts_style_prompt" && name != "context_window" {
 			t.Errorf("%s is %v, not %v", name, got, value)
+		}
+	}
+}
+
+// TestClearedBotSettings: an empty working directory and temperature 0 are the defaults, and
+// null, like a field that is left out, changes nothing.
+func TestClearedBotSettings(t *testing.T) {
+	f := newSandboxImageFixture(t)
+	pod := decodePod(t, f.do(f.alice.ID, http.MethodPost, "/api/pods", map[string]any{"slug": "clear"}))
+	rec := f.do(f.alice.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{"name": "b", "temperature": 0.3, "default_cwd": "/workspace/a", "description": "d"})
+	path := "/api/bots/" + settingsOf(t, rec.Body.Bytes())["id"].(string)
+	bot := settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())
+	for _, tc := range []struct {
+		body        map[string]any
+		temperature float64
+		cwd         string
+	}{
+		{map[string]any{"temperature": nil, "default_cwd": nil}, 0.3, "/workspace/a"},
+		{map[string]any{"default_cwd": ""}, 0.3, "/workspace"},
+		{map[string]any{"default_cwd": "/workspace/b"}, 0.3, "/workspace/b"},
+		{map[string]any{"temperature": 0}, 0, "/workspace/b"},
+		{map[string]any{"default_cwd": "  "}, 0, "/workspace"},
+	} {
+		answer := settingsOf(t, f.do(f.alice.ID, http.MethodPut, path, tc.body).Body.Bytes())
+		for _, got := range []map[string]any{answer, settingsOf(t, f.do(f.alice.ID, http.MethodGet, path, nil).Body.Bytes())} {
+			bot["temperature"], bot["default_cwd"] = tc.temperature, tc.cwd
+			if !reflect.DeepEqual(got, bot) {
+				t.Errorf("%v:\n%v, want\n%v", tc.body, got, bot)
+			}
 		}
 	}
 }
@@ -195,6 +226,54 @@ func TestBashPolicySaveWithHungSandbox(t *testing.T) {
 	}
 	if saved != 2 {
 		t.Errorf("%d events with the Pod, want 2", saved)
+	}
+}
+
+// TestSlowSaveSendsNoOlderPod: of two saves, the first waits longer for the sandbox and sends
+// its event last. That has the newer settings too.
+func TestSlowSaveSendsNoOlderPod(t *testing.T) {
+	for path, body := range map[string]string{"/bash-approval-policy": `{"mode":"all"}`, "": `{"bash_approval_policy":{"mode":"all"}}`} {
+		env := newStaleEnv(t)
+		pod, err := env.st.CreatePod(t.Context(), model.Pod{Slug: "p", CreatedBy: "ryan"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = "/api/pods/" + pod.ID + path
+		asked, release := make(chan struct{}), make(chan struct{})
+		var first sync.Once
+		env.sb.quotaCPUs = 1.5
+		env.sb.onStatus = func() { first.Do(func() { close(asked); <-release }) }
+		old := len(env.hub.events())
+		slow := make(chan *httptest.ResponseRecorder, 1)
+		go func() { slow <- env.put(path, body) }()
+		select {
+		case <-asked:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: the sandbox is not asked", path)
+		}
+		// By the store, as a request would wait for the same sync.Once.
+		newer := &model.PodBashApprovalPolicy{Mode: model.BashApprovalModeOff}
+		_, saved, err := env.st.EditPod(t.Context(), pod.ID, func(model.Pod) (model.PodChange, error) {
+			return model.PodChange{BashApprovalPolicy: &newer}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: pod.ID, Payload: saved})
+		close(release)
+		if rec := <-slow; rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"all"`) {
+			t.Errorf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		var modes []string
+		var last model.Pod
+		for _, ev := range env.hub.events()[old:] {
+			if p, ok := ev.Payload.(model.Pod); ok && ev.Type == "pod_updated" {
+				modes, last = append(modes, p.BashApprovalPolicy.Mode), p
+			}
+		}
+		if !slices.Equal(modes, []string{"off", "off"}) || last.QuotaCPUCap != 1.5 {
+			t.Errorf("%s: events with %v, %v CPUs", path, modes, last.QuotaCPUCap)
+		}
 	}
 }
 

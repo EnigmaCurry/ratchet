@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { withEvents } from "./settings-form.js";
 import {
   STARTER_BASH_APPROVAL_RULES,
   normalizeBashApprovalPolicy,
@@ -13,6 +14,10 @@ import {
   parseBashApprovalPrompt,
   parseBashApprovalDecision,
   computeBashApprovalState,
+  approvalArrived,
+  approvalDecided,
+  askApprovals,
+  takeLoadedApprovals,
   formatDecisionBadge,
   oneLineHTML,
   decisionToast,
@@ -136,6 +141,66 @@ test("computeBashApprovalState stays active across user_message and clears on de
   st = computeBashApprovalState(thread, now);
   assert.equal(st.activeIds.has("apr-1"), false);
   assert.equal(st.decisionsById.get("apr-1").verdict, "denied");
+});
+
+// chat is a page with the chat of bot b1 and the functions of app.js that load it and take its
+// events; everything else in app.js does nothing. api answers a load.
+function chat(api, thread = { messages: [], checkpoints: [], loaded: false, loading: false }) {
+  const env = {
+    parseBashApprovalPrompt, parseBashApprovalDecision, approvalArrived, approvalDecided, askApprovals, takeLoadedApprovals, api,
+    state: { threads: new Map([["b1", thread]]), streams: new Map(), openThoughts: new Set(), bashApprovalDrafts: new Map(), lastReadSeqByBot: new Map(), tileRoot: null },
+    getThread: () => thread, document: { hidden: false },
+  };
+  const page = new Proxy(env, { has: (_t, k) => typeof k === "string" && !(k in globalThis && !(k in env)), get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : () => null) });
+  const src = ["loadThread", "handleMessageCreated", "dropPendingBashApproval"].map((name) => new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m").exec(appJS)[0]).join("\n");
+  const fns = new Function("page", `with (page) { ${src}\nreturn { loadThread, handleMessageCreated, dropPendingBashApproval }; }`)(page);
+  const event = (seq, event_type, content) => ({ seq, event_type, role: "system", content: JSON.stringify(content) });
+  const p = {
+    thread,
+    prompt: (id, seq) => event(seq, "bash_approval_prompt", { id, command: "make" }),
+    decision: (id, seq) => event(seq, "bash_approval_decision", { approval_id: id, verdict: "approved", who: "alice" }),
+    event: (payload) => fns.handleMessageCreated({ bot_id: "b1", payload }),
+    drop: (id) => fns.dropPendingBashApproval("b1", id),
+    load: (opts) => fns.loadThread("b1", opts),
+    waiting: () => [...computeBashApprovalState(thread).activeIds].sort(),
+  };
+  return p;
+}
+
+test("an approval that arrives while the chat loads stays, a decided one does not come back (#250)", async () => {
+  let during = () => {};
+  let answer = {};
+  const p = chat(async () => { const old = structuredClone(answer); await during(); return old; });
+  // The answer was made before the prompt.
+  during = () => p.event(p.prompt("a", 5));
+  await p.load();
+  assert.deepEqual(p.waiting(), ["a"]);
+  assert.equal(p.thread.loaded, true);
+  // It has the one of before, which is decided while it is under way, here or by the event.
+  answer = { messages: [p.prompt("a", 5)], pending_approvals: [{ id: "a", command: "make" }] };
+  for (const decide of [() => p.drop("a"), () => p.event(p.decision("a", 7))]) {
+    during = () => { p.event(p.prompt("b", 6)); decide(); };
+    await p.load();
+    assert.deepEqual(p.waiting(), ["b"]);
+  }
+  during = () => {};
+  await p.load();
+  assert.ok(!p.waiting().includes("a"), "nor with a later answer that is older");
+  // An answer that was asked for after all events says which wait.
+  answer = { messages: [p.prompt("a", 5), p.prompt("b", 6), p.prompt("c", 8)], pending_approvals: [{ id: "c", command: "make" }] };
+  await p.load();
+  assert.deepEqual(p.waiting(), ["c"]);
+  // Both have it: one card. A load that fails and one of older messages change nothing.
+  during = () => p.event(p.prompt("c", 8));
+  await p.load();
+  assert.equal(p.thread.pendingApprovals.length, 1);
+  during = () => { throw new Error("offline"); };
+  await p.load();
+  assert.deepEqual(p.waiting(), ["c"]);
+  during = () => {};
+  answer = {};
+  await p.load({ older: true });
+  assert.deepEqual(p.waiting(), ["c"]);
 });
 
 test("renderBashApprovalCardHTML hides always-allow for opaque or mode=all and enforces owner-only controls", () => {
@@ -294,6 +359,13 @@ test("tabs reach over exactly the sides of a dialog, also on a narrow screen", (
   assert.equal(bodies.length, 2);
   for (const rule of bodies) assert.match(rule, /--modal-pad: \d+px;[^}]*padding: \d+px var\(--modal-pad\);/);
   assert.match(css, /^\.tabs \{[^}]*margin: 0 calc\(-1 \* var\(--modal-pad, 18px\)\) 16px;/m);
+});
+
+test("a long error without a space breaks inside a dialog, and widens no column of it", () => {
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(css, /^\.modal-body \{[^}]*overflow-wrap: break-word;/m);
+  // break-word leaves the least width of a grid column or a flex item as wide as the text.
+  assert.match(css, /^\.field \.hint, #llm-draft-test-status, \.ws-error \{ min-width: 0; overflow-wrap: anywhere; \}/m);
 });
 
 test("the pronunciation guide has no fixed columns wider than a narrow dialog", () => {
@@ -990,7 +1062,7 @@ test("a write that failed has the last word, whichever answer comes first", asyn
       state: { bashApprovalDrafts: new Map(), approvedHere: new Map() },
       document: { querySelector: () => card }, CSS: { escape: (s) => s },
       focusedBashApprovalControl: () => null, restoreBashApprovalFocus() {}, renderBotTimelineEverywhere() {}, dropPendingBashApproval() {}, findPodForBot: () => null,
-      patternSubsumesAskRule: () => false, decisionToast, writeFailedToast,
+      patternSubsumesAskRule: () => false, decisionToast, writeFailedToast, withEvents,
       toast: (text, kind) => toasts.push(`${kind}: ${text}`),
       api: async () => {
         if (failFirst) event();

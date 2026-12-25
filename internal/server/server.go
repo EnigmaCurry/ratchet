@@ -28,6 +28,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/bashgate"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
@@ -1946,7 +1947,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.QuotaCPUCap, updated.QuotaMemoryCapMB = vm.QuotaCPUCap, vm.QuotaMemoryCapMB
 	if s.deps.Hub != nil { // for the other windows that show the Pod
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: updated})
+		shown := actor.StoredNow(r.Context(), s.deps.Store, updated)
+		s.decoratePod(&shown)
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_updated", PodID: updated.ID, Payload: shown})
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -2711,6 +2714,7 @@ type botMutationRequest struct {
 	AvatarHeadPtr             *string            `json:"avatar_head"`
 	AvatarConfigPtr           *string            `json:"avatar_config"`
 	TemperaturePtr            *float64           `json:"temperature"`
+	DefaultCwdPtr             *string            `json:"default_cwd"`
 	ArchivedPtr               *bool              `json:"archived"`
 	DisableAutoTasksPtr       *bool              `json:"disable_auto_tasks"`
 }
@@ -2826,8 +2830,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	} else if req.ContextWindow <= 0 {
 		req.ContextWindow = existing.ContextWindow
 	}
-	if strings.TrimSpace(req.DefaultCwd) == "" {
-		req.DefaultCwd = existing.DefaultCwd
+	if body.DefaultCwdPtr != nil {
+		if req.DefaultCwd = *body.DefaultCwdPtr; strings.TrimSpace(req.DefaultCwd) == "" {
+			req.DefaultCwd = "/workspace" // cleared: as for a new bot
+		}
 	}
 	req.ActiveCheckpointID = existing.ActiveCheckpointID
 	req.State = existing.State
