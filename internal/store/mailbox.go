@@ -516,6 +516,17 @@ func resumeBudgetPaused(ctx context.Context, exe dbExecer, botID string) (int, e
 	return int(n), nil
 }
 
+// CountStrandedBudgetEvents counts the events that wait for the end of a budget pause of a
+// bot that has none, so that nothing resumes them, and those bots. It leaves out bots that
+// are gone.
+func (s *SQLiteStore) CountStrandedBudgetEvents(ctx context.Context) (events, bots int, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT count(*), count(DISTINCT bot_id) FROM mailbox_events
+		 WHERE status = ? AND bot_id IN (SELECT id FROM bots) AND bot_id NOT IN (SELECT bot_id FROM bot_budget_pauses)`,
+		model.MailboxPausedBudget).Scan(&events, &bots)
+	return events, bots, err
+}
+
 // ListBotsWithPendingMailbox returns distinct bot IDs with pending events.
 func (s *SQLiteStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT bot_id FROM mailbox_events WHERE status = ?`, model.MailboxPending)

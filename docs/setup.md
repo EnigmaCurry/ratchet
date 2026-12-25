@@ -779,6 +779,32 @@ If doctor reports left-over rows, replace the webhook secrets that deleted Pods 
 bots shared with other services, and the keys and passwords that were in the
 environment of the bots of deleted plain Pods.
 
+## Events left by a budget pause
+
+A bot whose shared model is out of budget is paused, and what comes in meanwhile
+waits until the pause ends. Until 2026-12-24, an event that came in just as the pause
+ended could be left waiting: the bot shows as sleeping, and does not answer it. Newer
+versions resume it (one is still left if the database fails at that moment and Ratchet
+stops before it has tried again), but do not run those that are left by themselves: a
+message or a timer from weeks ago may no longer be wanted.
+
+`ratchet doctor` counts them in a `parked-events` line:
+
+```text
+[WARN] parked-events          3 events of 2 bots: waiting for the end of a budget pause that is over, so not answered. ...
+```
+
+It prints numbers only and reads the database without changing it. To deal with them:
+
+- **To have a message answered:** send the bot a new one. Messages that you and other
+  bots sent are in its chat, so it reads the old ones with the new one.
+- **To discard the events:** archive the bot and unarchive it. An archive drops
+  everything that waits for the bot and its tasks, and notes the number in the chat.
+  A schedule that would have run while the bot is archived is skipped.
+
+If you do neither, they are run after all when the bot is paused for its budget again
+and that pause ends.
+
 ## Optional services
 
 - **Speech-to-text:** set `RATCHET_ENABLE_TRANSCRIBE=true` to deploy the GPU
