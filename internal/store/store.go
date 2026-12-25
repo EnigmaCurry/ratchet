@@ -40,6 +40,7 @@ func (e notFoundError) Is(target error) bool {
 type SQLiteStore struct {
 	db               *sql.DB
 	hold             *sql.DB         // see Open; nil if not opened by it
+	read             *sql.DB         // see reader; nil if not opened by Open
 	activePrivileged map[string]bool // latched once at startup; immutable after Open
 
 	krMu    sync.RWMutex
@@ -73,8 +74,8 @@ func Open(dbPath string) (*SQLiteStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open sqlite: %w", err)
 	}
-	// A single shared connection serializes every operation, so concurrent
-	// goroutines never observe SQLITE_BUSY. WAL still serves fast reads.
+	// A single shared connection serializes every operation but those of reader, so
+	// concurrent goroutines never observe SQLITE_BUSY. WAL still serves fast reads.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -114,6 +115,13 @@ func Open(dbPath string) (*SQLiteStore, error) {
 		s.Close()
 		return nil, err
 	}
+	if jm == "wal" { // else a write keeps readers out, or the database is in memory and each connection has its own
+		if s.read, err = sql.Open("sqlite", dbPath+params+"&_pragma=query_only(ON)"); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("store: open sqlite for reading: %w", err)
+		}
+		s.read.SetMaxOpenConns(4)
+	}
 	if err := s.latchPrivileged(); err != nil {
 		s.Close()
 		return nil, err
@@ -126,7 +134,21 @@ func (s *SQLiteStore) Close() error {
 	if s.hold != nil {
 		s.hold.Close()
 	}
+	if s.read != nil {
+		s.read.Close()
+	}
 	return s.db.Close()
+}
+
+// reader is for what a request has to read before it is let through: its session, user,
+// bot, Pod and membership. A write that waits for another process has the connection of all
+// other calls for as long, and Stop must get through to end that wait. It reads what is
+// committed, so also all that this process has written before.
+func (s *SQLiteStore) reader() *sql.DB {
+	if s.read != nil {
+		return s.read
+	}
+	return s.db
 }
 
 // SetKeyring wires the in-memory Vault keyring used to seal/open Pod content at

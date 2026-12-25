@@ -60,7 +60,7 @@ func (s *SQLiteStore) CreateAuthSession(ctx context.Context, sess model.AuthSess
 
 // GetAuthSessionByTokenHash looks up an unexpired session by token hash.
 func (s *SQLiteStore) GetAuthSessionByTokenHash(ctx context.Context, tokenHash string) (model.AuthSession, error) {
-	row := s.db.QueryRowContext(ctx,
+	row := s.reader().QueryRowContext(ctx,
 		`SELECT `+authSessionColumns+` FROM auth_sessions WHERE token_hash = ?`,
 		strings.TrimSpace(tokenHash),
 	)

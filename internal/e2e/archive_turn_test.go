@@ -30,6 +30,7 @@ type cutLLM struct {
 	mode    string // what the next call does: cancel, late, tool; else it answers
 	calls   int
 	started chan struct{}
+	jobs    func() // called when the background jobs of a task change hands
 }
 
 func (l *cutLLM) set(mode string) {
@@ -60,6 +61,8 @@ func (l *cutLLM) CompleteStream(ctx context.Context, _ model.ChatRequest, _ func
 		<-ctx.Done()
 		time.Sleep(15 * time.Millisecond)
 		return model.ChatResponse{Content: "LATE REPLY"}, nil
+	case "complete":
+		return model.ChatResponse{ToolCalls: []model.ToolCall{{ID: "c1", Type: "function", Function: model.ToolCallFunction{Name: "complete_task", Arguments: `{"summary":"THE-RESULT"}`}}}}, nil
 	case "tool":
 		call := func(id string) model.ToolCall {
 			return model.ToolCall{ID: id, Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"sleep 9"}`}}
@@ -82,11 +85,19 @@ func (s cutSandbox) RunBash(ctx context.Context, _ model.BashRequest) (model.Bas
 	return model.BashResult{Output: "killed", ExitCode: 137}, nil
 }
 
+func (s cutSandbox) ReassignBotJobs(_, _, _ string, _ ...string) []string {
+	if s.l.jobs != nil {
+		s.l.jobs()
+	}
+	return []string{"job"}
+}
+
 type cutEnv struct {
 	t   *testing.T
 	st  *store.SQLiteStore
 	db  string
 	srv http.Handler
+	dep server.Deps // of srv
 	llm *cutLLM
 	pod model.Pod
 }
@@ -120,11 +131,12 @@ func newCutEnv(t *testing.T) *cutEnv {
 		eng.Wait()
 		_ = st.Close()
 	})
-	e.srv = server.New(server.Deps{
+	e.dep = server.Deps{
 		Cfg: cfg, Store: st, Sandbox: sb, Skills: sm, Hub: hub, Actor: eng,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
 		UserFromContext: auth.UserFromContext,
-	})
+	}
+	e.srv = server.New(e.dep)
 	if e.pod, err = st.CreatePod(ctx, model.Pod{Slug: "p", DisplayName: "P"}); err != nil {
 		t.Fatal(err)
 	}

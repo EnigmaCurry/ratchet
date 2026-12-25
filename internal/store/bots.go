@@ -231,7 +231,7 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 // GetBot returns a bot by ID.
 func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
+	row := s.reader().QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
 	var bot model.Bot
 	if err := s.scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {

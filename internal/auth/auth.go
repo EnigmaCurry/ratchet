@@ -212,6 +212,9 @@ type SessionMiddlewareOptions struct {
 	SecureCookies   bool
 }
 
+// touchTimeout is how long a request waits to store when its session was last seen.
+const touchTimeout = time.Second
+
 // SessionMiddleware authenticates requests via the FIDO2 session cookie. It
 // NEVER reads X-Forwarded-* / X-Auth-Request-* headers and NEVER falls back to a
 // dev user.
@@ -240,7 +243,11 @@ func SessionMiddleware(opts SessionMiddlewareOptions) func(http.Handler) http.Ha
 					}
 					ctx := WithSessionID(WithUser(r.Context(), sess.User), sess.ID)
 					if opts.TouchSession != nil && time.Since(sess.LastSeenAt) > 60*time.Second {
-						_ = opts.TouchSession(r.Context(), sess.ID, time.Now().UTC())
+						// The next request does it if the database is busy now: this one may
+						// be a Stop, which ends that.
+						touchCtx, cancel := context.WithTimeout(r.Context(), touchTimeout)
+						_ = opts.TouchSession(touchCtx, sess.ID, time.Now().UTC())
+						cancel()
 					}
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return

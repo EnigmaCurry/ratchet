@@ -82,7 +82,7 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u model.User) (model.User,
 
 // GetUser looks up a user by immutable ID.
 func (s *SQLiteStore) GetUser(ctx context.Context, id string) (model.User, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, strings.TrimSpace(id))
+	row := s.reader().QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, strings.TrimSpace(id))
 	var u model.User
 	if err := scanUser(row, &u); err != nil {
 		if err == sql.ErrNoRows {
@@ -95,7 +95,7 @@ func (s *SQLiteStore) GetUser(ctx context.Context, id string) (model.User, error
 
 // GetUserByUsername looks up a user by lowercased username.
 func (s *SQLiteStore) GetUserByUsername(ctx context.Context, username string) (model.User, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE username = ?`, normalizeUsername(username))
+	row := s.reader().QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE username = ?`, normalizeUsername(username))
 	var u model.User
 	if err := scanUser(row, &u); err != nil {
 		if err == sql.ErrNoRows {
@@ -287,14 +287,14 @@ func (s *SQLiteStore) RemovePodMember(ctx context.Context, podID, userID string)
 // GetPodMemberRole returns a user's role on podID, or ErrNotFound if not a member.
 func (s *SQLiteStore) GetPodMemberRole(ctx context.Context, podID, userID string) (model.PodRole, error) {
 	var roleStr string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT role FROM pod_members WHERE pod_id = ? AND user_id = ?`,
 		strings.TrimSpace(podID), strings.TrimSpace(userID),
 	).Scan(&roleStr)
 	if err == sql.ErrNoRows {
 		// Backward-compat fallback for any Pod row created before pod_members existed.
 		var owner string
-		if oerr := s.db.QueryRowContext(ctx, `SELECT owner_user_id FROM pods WHERE id = ?`, strings.TrimSpace(podID)).Scan(&owner); oerr == nil && owner != "" && owner == strings.TrimSpace(userID) {
+		if oerr := s.reader().QueryRowContext(ctx, `SELECT owner_user_id FROM pods WHERE id = ?`, strings.TrimSpace(podID)).Scan(&owner); oerr == nil && owner != "" && owner == strings.TrimSpace(userID) {
 			return model.PodRoleOwner, nil
 		}
 		return "", ErrNotFound
