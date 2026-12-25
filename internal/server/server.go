@@ -573,6 +573,16 @@ func (s *Server) imageAccount(ctx context.Context, user string, us *model.UserSe
 	return imagegen.Account(us, admin, s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel)
 }
 
+// serverImageURL returns the server's image URL as it is shown to a user: one who is no admin
+// sees no more of an ssh:// address than its host.
+func (s *Server) serverImageURL(admin bool) string {
+	u := s.deps.Cfg.ImageBaseURL
+	if admin || !imagegen.IsSSH(u) {
+		return u
+	}
+	return imagegen.SSHHost(u)
+}
+
 // parseImageURL returns the image_base_url of a request without space and slashes at its end.
 func parseImageURL(raw string) (string, error) {
 	if raw = strings.TrimSpace(raw); raw == "" {
@@ -583,13 +593,13 @@ func parseImageURL(raw string) (string, error) {
 }
 
 // ownImageURL returns the image_base_url to use or save for user, who asks for baseURL, or an
-// error if it is an ssh:// address and user is no admin. The page sends the server's own
-// address back to it, which means the server's for everyone.
+// error if it is an ssh:// address and user is no admin. The page sends back what it was
+// shown as the server's own address, which means the server's for everyone.
 func (s *Server) ownImageURL(ctx context.Context, user, baseURL string) (string, error) {
 	if !imagegen.IsSSH(baseURL) || s.resolveUserReadOnly(ctx, user).IsAdmin() {
 		return baseURL, nil
 	}
-	if baseURL == strings.TrimRight(strings.TrimSpace(s.deps.Cfg.ImageBaseURL), "/") {
+	if baseURL == strings.TrimRight(strings.TrimSpace(s.deps.Cfg.ImageBaseURL), "/") || baseURL == s.serverImageURL(false) {
 		return "", nil
 	}
 	return "", errors.New(imagegen.AdminsOnly)
@@ -628,18 +638,18 @@ func (s *Server) accountImageSettingsResponse(ctx context.Context, user string, 
 		resp.HasAPIKey = us.ImageAPIKey != ""
 		resp.APIKeyHint = maskAPIKey(us.ImageAPIKey)
 	}
-	if resp.ImageBaseURL == "" {
-		resp.ImageBaseURL = s.deps.Cfg.ImageBaseURL
-	}
 	if resp.ImageModel == "" {
 		resp.ImageModel = s.deps.Cfg.ImageModel
 	}
-	if !imagegen.SameServer(resp.ImageBaseURL, s.deps.Cfg.ImageBaseURL) {
-		if _, err := s.ownImageURL(ctx, user, resp.ImageBaseURL); err != nil {
-			resp.KeyNotice = err.Error() + ", so the saved one is not used"
-		} else if !resp.HasAPIKey {
-			resp.KeyNotice = imagegen.NoKey
-		}
+	admin := s.resolveUserReadOnly(ctx, user).IsAdmin()
+	usable := admin || !imagegen.IsSSH(resp.ImageBaseURL)
+	switch same := imagegen.SameServer(resp.ImageBaseURL, s.deps.Cfg.ImageBaseURL); {
+	case resp.ImageBaseURL == "" || same && !usable:
+		resp.ImageBaseURL = s.serverImageURL(admin)
+	case !usable:
+		resp.KeyNotice = imagegen.AdminsOnly + ", so the saved one is not used"
+	case !same && !resp.HasAPIKey:
+		resp.KeyNotice = imagegen.NoKey
 	}
 	_, _, _, resp.Enabled = s.imageAccount(ctx, user, us)
 	return resp

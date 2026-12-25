@@ -242,9 +242,33 @@ func TestImageSSHForAdminsOnly(t *testing.T) {
 func TestServersOwnImageSSHIsForEveryone(t *testing.T) {
 	env := newStaleEnv(t)
 	started := fakeSSH(t)
-	bot := env.useImages(t, "ssh://home:9/v1/", "")
+	bot := env.useImages(t, "ssh://tunneler@home:9/v1/", "")
+	shown := func() string {
+		t.Helper()
+		var resp model.AccountImageSettingsResponse
+		if err := json.Unmarshal(env.do(t, http.MethodGet, imageSettingsPath, "").Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.Enabled || resp.KeyNotice != "" {
+			t.Errorf("settings: %+v", resp)
+		}
+		return resp.ImageBaseURL
+	}
+	if got := shown(); got != "ssh://tunneler@home:9/v1/" {
+		t.Errorf("an admin is shown %q", got)
+	}
 	env.setRole(t, model.UserRoleUser)
-	if rec := env.put(imageSettingsPath, `{"image_base_url":"ssh://home:9/v1","image_model":"m","image_api_key":"secret-own-home"}`); rec.Code != http.StatusOK {
+	if got := shown(); got != "ssh://home" {
+		t.Errorf("a user is shown %q", got)
+	}
+	// Someone may have saved the whole address, when the page still showed it.
+	if err := env.st.UpsertUserSettings(t.Context(), model.UserSettings{User: "ryan", ImageBaseURL: "ssh://tunneler@home:9/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := shown(); got != "ssh://home" {
+		t.Errorf("a user who saved it is shown %q", got)
+	}
+	if rec := env.put(imageSettingsPath, `{"image_base_url":"ssh://home","image_model":"m","image_api_key":"secret-own-home"}`); rec.Code != http.StatusOK {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	us, err := env.st.GetUserSettings(t.Context(), "ryan")
@@ -252,14 +276,14 @@ func TestServersOwnImageSSHIsForEveryone(t *testing.T) {
 		t.Errorf("stored %+v, %v", us, err)
 	}
 	started()
-	if rec := env.do(t, http.MethodPost, imageSettingsPath+"/models", `{"image_base_url":"ssh://home:9/v1"}`); rec.Code != http.StatusBadGateway {
+	if rec := env.do(t, http.MethodPost, imageSettingsPath+"/models", `{"image_base_url":"ssh://home"}`); rec.Code != http.StatusBadGateway {
 		t.Errorf("list: %d %s", rec.Code, rec.Body)
 	}
-	if s := started(); !strings.Contains(s, ":9 -- home\n") {
+	if s := started(); !strings.Contains(s, ":9 -- tunneler@home\n") {
 		t.Errorf("list: ssh started with %q", s)
 	}
 	env.makeImages(t, bot)
-	if s := started(); !strings.Contains(s, ":9 -- home\n") {
+	if s := started(); !strings.Contains(s, ":9 -- tunneler@home\n") {
 		t.Errorf("image: ssh started with %q", s)
 	}
 }

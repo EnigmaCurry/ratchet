@@ -63,6 +63,16 @@ func CheckURL(baseURL string) error {
 	return nil
 }
 
+// SSHHost returns ssh:// and the host of an ssh:// address, without user, port and path, or
+// "" if it has none.
+func SSHHost(baseURL string) string {
+	target, _, _, err := parseSSHURL(strings.TrimSpace(baseURL))
+	if err != nil {
+		return ""
+	}
+	return "ssh://" + target[strings.LastIndex(target, "@")+1:]
+}
+
 // Account completes the image settings of an account (nil: none) with those of the server.
 // An own ssh:// address counts only while the account is an admin's: anyone else has none,
 // and neither the key and the model that go with it, unless it is the server's own address.
