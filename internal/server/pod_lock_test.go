@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ type lockFaults struct {
 	fail   map[string]error
 	resets int
 	hook   func() // called in each reset
+	edited func() // called after each EditPod
 }
 
 func (f *lockFaults) set(step string, err error) {
@@ -73,6 +75,14 @@ func (s lockFaultStore) ListTasksByPod(ctx context.Context, id string) ([]model.
 		return nil, err
 	}
 	return s.SQLiteStore.ListTasksByPod(ctx, id)
+}
+
+func (s lockFaultStore) EditPod(ctx context.Context, id string, edit func(model.Pod) (model.PodChange, error)) (before, after model.Pod, err error) {
+	before, after, err = s.SQLiteStore.EditPod(ctx, id, edit)
+	if s.edited != nil {
+		s.edited()
+	}
+	return before, after, err
 }
 
 type lockFaultSandbox struct {
@@ -294,4 +304,36 @@ func TestSaveKeepsExtendedTime(t *testing.T) {
 	h.wantTime(t, "the time, as it is stored", 3600)
 	h.put(t, `{"auto_lock_seconds": 1800}`)
 	h.wantTime(t, "another time", 1800)
+}
+
+// Of two saves of the time the Vault goes by the one that was stored last, although it is
+// told of the first one late.
+func TestVaultHasTimeStoredLast(t *testing.T) {
+	h := newLockHarness(t)
+	var first atomic.Bool
+	stored, goOn := make(chan struct{}), make(chan struct{})
+	h.edited = func() {
+		if first.CompareAndSwap(false, true) {
+			close(stored)
+			<-goOn
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() { h.put(t, `{"auto_lock_seconds": 7200}`); done <- struct{}{} }()
+	<-stored
+	go func() { h.put(t, `{"auto_lock_seconds": 600}`); done <- struct{}{} }()
+	left := 2
+	select {
+	case <-done:
+		left--
+	case <-time.After(300 * time.Millisecond): // it waits for the first
+	}
+	close(goOn)
+	for range left {
+		<-done
+	}
+	if pod, err := h.st.GetPod(t.Context(), "p"); err != nil || pod.AutoLockSeconds != 600 {
+		t.Errorf("stored: %d, %v", pod.AutoLockSeconds, err)
+	}
+	h.wantTime(t, "in the end", 600)
 }

@@ -1824,6 +1824,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	// after a "+24h".
 	namesAutoLock := existing.Encrypted && s.deps.Vault != nil && (body.Pod.AutoLockSeconds > 0 || change.AutoLockSeconds != nil)
 	save := func(ctx context.Context) (updated model.Pod, err error) {
+		if namesAutoLock {
+			defer s.lockPodAutoLock(existing.ID)()
+		}
 		before, updated, err = s.deps.Store.EditPod(ctx, existing.ID, func(cur model.Pod) (model.PodChange, error) {
 			if body.namesSealed() && s.isPodLocked(cur) {
 				return model.PodChange{}, model.ErrPodLocked
