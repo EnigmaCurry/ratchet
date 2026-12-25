@@ -621,3 +621,34 @@ func TestDeviceSavesTogether(t *testing.T) {
 		t.Error("nothing was refused")
 	}
 }
+
+// TestEndpointKeyStaysFromLookalikes: a host that only looks like the endpoint's, or that
+// folds to it in Unicode, is another origin: no stored key goes there.
+func TestEndpointKeyStaysFromLookalikes(t *testing.T) {
+	env := newStaleEnv(t)
+	rec := env.do(t, http.MethodPost, "/api/account/llm/endpoints", `{"name":"x","api_type":"openai_chat","base_url":"http://10.0.0.1/v1"}`)
+	var ep model.LLMEndpoint
+	if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("%d: %s, %v", rec.Code, rec.Body, err)
+	}
+	found, err := env.st.GetLLMEndpoint(t.Context(), ep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found.APIKeyEnc = "sealed"
+	for _, c := range []struct{ stored, base string }{
+		{"http://10.0.0.1/v1", "http://１0.0.0.1/v1"},
+		{"http://10.0.0.1/v1", "http://167772161/v1"},
+		{"http://s.localhost/v1", "http://ſ.localhost/v1"},
+		{"http://i.localhost/v1", "http://İ.localhost/v1"},
+		{"http://i.localhost/v1", "http://%C4%B0.localhost/v1"},
+	} {
+		found.BaseURL = c.stored
+		if _, err := env.st.UpdateLLMEndpoint(t.Context(), found); err != nil {
+			t.Fatal(err)
+		}
+		if rec := env.put("/api/account/llm/endpoints/"+ep.ID, `{"base_url":"`+c.base+`"}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s to %s: %d %s", c.stored, c.base, rec.Code, rec.Body)
+		}
+	}
+}
