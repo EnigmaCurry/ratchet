@@ -124,6 +124,27 @@ func (s *SQLiteStore) ListWebhooksByPod(ctx context.Context, podID string) ([]mo
 	return whs, rows.Err()
 }
 
+// EnabledWebhooksWithoutSecret returns the enabled webhooks of existing Pods that an older
+// version stored without a secret, by slug. They accept no delivery.
+func (s *SQLiteStore) EnabledWebhooksWithoutSecret(ctx context.Context) ([]model.Webhook, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+webhookColumns+` FROM webhooks WHERE enabled != 0 AND pod_id IN (SELECT id FROM pods) ORDER BY slug`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var whs []model.Webhook
+	for rows.Next() {
+		var wh model.Webhook
+		if err := s.scanWebhook(rows, &wh); err != nil {
+			return nil, err
+		}
+		if !wh.SecretUnreadable && model.NoWebhookSecret(wh.SecretValue) {
+			whs = append(whs, wh)
+		}
+	}
+	return whs, rows.Err()
+}
+
 // EditWebhook writes the settings of a webhook that edit names, as model.Store says. One
 // that has no secret, and gets none, can only be disabled.
 func (s *SQLiteStore) EditWebhook(ctx context.Context, id string, edit func(current model.Webhook) (model.WebhookChange, error)) (before, after model.Webhook, err error) {

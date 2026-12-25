@@ -132,6 +132,9 @@ func TestOldWebhookWithoutSecret(t *testing.T) {
 				}
 				refused("after the start")
 
+				if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 1 || whs[0].ID != "w" {
+					t.Errorf("without a secret: %+v, %v", whs, err)
+				}
 				for _, body := range []string{`{"secret_mode":"hmac_sha256"}`, `{"secret_mode":"bearer"}`, `{"secret_mode":"hmac_sha256","secret_value":""}`, `{"enabled":true}`, `{"slug":"i"}`, `{"prompt_template":"x","enabled":false}`, `{"secret_value":"\u0000"}`} {
 					if rec := env.put("/api/webhooks/w", body); !needsSecret(rec) {
 						t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
@@ -141,6 +144,9 @@ func TestOldWebhookWithoutSecret(t *testing.T) {
 					if rec := env.put("/api/webhooks/w", `{"slug":"h","enabled":false}`); rec.Code != http.StatusOK {
 						t.Errorf("disable: %d %s", rec.Code, rec.Body)
 					}
+				}
+				if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 0 {
+					t.Errorf("when disabled: %+v, %v", whs, err)
 				}
 				if rec := env.put("/api/webhooks/w", `{"enabled":true}`); !needsSecret(rec) {
 					t.Errorf("enable: %d %s", rec.Code, rec.Body)
@@ -171,5 +177,8 @@ func TestWebhookWithUnreadableSecret(t *testing.T) {
 	}
 	if rec := env.do(t, http.MethodPost, "/api/webhooks/h", `{}`); rec.Code != http.StatusInternalServerError {
 		t.Errorf("a delivery: %d %s", rec.Code, rec.Body)
+	}
+	if whs, err := env.st.EnabledWebhooksWithoutSecret(t.Context()); err != nil || len(whs) != 0 {
+		t.Errorf("without a secret: %+v, %v", whs, err)
 	}
 }

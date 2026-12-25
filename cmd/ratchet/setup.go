@@ -865,6 +865,7 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 	// 8. Rows of the database that a deleted Pod or bot left behind
 	checks = append(checks, orphanRowsDoctorChecks(ctx, cfg)...)
 	checks = append(checks, parkedEventsDoctorChecks(ctx, cfg)...)
+	checks = append(checks, webhookSecretDoctorChecks(ctx, cfg)...)
 
 	// 9. Matrix bridge (only when enabled)
 	return append(checks, matrixDoctorChecks(ctx, cfg, deps.HTTPClient)...)
