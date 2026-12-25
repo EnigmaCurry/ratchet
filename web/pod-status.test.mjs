@@ -287,3 +287,24 @@ test("the button that has the focus in the header has it again when the header i
   assert.equal(of(button({ "data-action": "x" }), false), "");
   assert.equal(of({ tagName: "INPUT", id: "x" }), "");
 });
+
+test("a paused live top without a list says that it has none, also once the sandbox answers", async () => {
+  for (const known of [{ state: "active", user_procs: 2 }, undefined]) {
+    const p = open(known);
+    await p.ask(UNKNOWN);
+    p.podTop.paused = true;
+    p.event({ state: "active", user_procs: 2 }); // it has no list
+    assert.match(p.els["#pod-top-tbody"].innerHTML, /Not known: the page has no list/);
+    assert.doesNotMatch(p.els["#pod-top-tbody"].innerHTML, /No processes|does not answer/);
+    assert.match(p.els["#pod-top-gauges"].innerHTML, />active<[^]*User procs<\/span><span>—</);
+    await p.ask({ ...ACTIVE, user_procs: 1 });
+    assert.match(p.els["#pod-top-tbody"].innerHTML, /tmux/);
+    assert.match(p.els["#pod-top-gauges"].innerHTML, /User procs<\/span><span>1</);
+  }
+  const p = open(undefined);
+  for (const none of [{ state: "reaped" }, { state: "locked", locked: true }]) {
+    await p.ask({ ...none, user_procs: 0 });
+    assert.match(p.els["#pod-top-gauges"].innerHTML, /User procs<\/span><span>0</, "nothing runs");
+    assert.doesNotMatch(p.els["#pod-top-tbody"].innerHTML, /Not known/);
+  }
+});

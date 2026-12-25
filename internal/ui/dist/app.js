@@ -22329,7 +22329,7 @@ function setKillWaiting(podId, pid, waits) {
 
 function renderPodTopRows(procs, vm, podId, showActions = true) {
   if (!procs || !procs.length) {
-    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">${podProcsUnknown(vm) ? "Not known: the sandbox does not answer." : "No processes."}</td></tr>`;
+    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">${!podProcsUnknown(vm) ? "No processes." : vmStatusUnknown({ vm_status: vm }) ? "Not known: the sandbox does not answer." : "Not known: the page has no list of the processes yet."}</td></tr>`;
   }
   return procs
     .map((p) => {
@@ -22367,10 +22367,10 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
     .join("");
 }
 
-// podProcsUnknown: the sandbox does not answer, and never told the page the processes. What
-// runs has at least the one that keeps the container.
+// podProcsUnknown: the page has no list of the processes. It is not that there are none, as
+// what runs has at least the one that keeps the container.
 function podProcsUnknown(vm) {
-  return vmStatusUnknown({ vm_status: vm }) && !(vm.processes || []).length && vm.state !== "reaped";
+  return !(vm.processes || []).length && !["reaped", "locked"].includes(vm.state) && !vm.locked;
 }
 
 function renderPodTopGauges(vm) {
