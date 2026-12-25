@@ -40241,7 +40241,7 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
         }
         pv.cdpStoppedByServer = true;
         clearPodPreviewCanvas(pv);
-        if (isPodPreviewPodSleeping(curPod) || (errStr && /asleep|not running|stopped|reaped/i.test(errStr))) {
+        if (isPodPreviewPodSleeping(curPod) || msg.code === "pod_asleep") {
           setPodPreviewStatus(pv, "asleep", errStr);
         } else {
           setPodPreviewStatus(pv, "idle");
@@ -40250,12 +40250,7 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
       }
       if (msg.status === "error") {
         pv.screenshotBusy = false;
-        if (msg.error && /asleep|not running|stopped|reaped/i.test(String(msg.error))) {
-          pv.cdpStoppedByServer = true;
-          setPodPreviewStatus(pv, "asleep", String(msg.error));
-        } else {
-          setPodPreviewStatus(pv, "error", msg.error || "Live Chrome preview failed.");
-        }
+        setPodPreviewStatus(pv, "error", msg.error || "Live Chrome preview failed.");
       }
       break;
     }

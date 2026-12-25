@@ -1004,6 +1004,18 @@ vm.runInContext([
   pod1.vm_status = { state: "reaped" };
   ws.receive({ type: "status", status: "stopped", error: "" });
   assert.equal(vm.runInContext("__pv.status", sandbox), "asleep");
+  // While the sandbox does not answer, no text of an error makes the Pod asleep, only the server's code does.
+  for (const last of ["reaped", "active"]) {
+    pod1.vm_status = { state: last, stale: true };
+    for (const error of ["sandbox: pod container is not running", "chromium stopped"]) {
+      ws.receive({ type: "status", status: "error", error });
+      assert.equal(vm.runInContext("__pv.status", sandbox), "error");
+      ws.receive({ type: "status", status: "stopped", error });
+      assert.equal(vm.runInContext("__pv.status", sandbox), "idle");
+    }
+  }
+  ws.receive({ type: "status", status: "stopped", error: "x", code: "pod_asleep" });
+  assert.equal(vm.runInContext("__pv.status", sandbox), "asleep");
 
   // toolSummary formatting for show_preview:
   const sum = vm.runInContext('toolSummary("show_preview", JSON.stringify({ port: 5173, path: "/dashboard", viewport: "mobile", screenshot: "true" }))', sandbox);

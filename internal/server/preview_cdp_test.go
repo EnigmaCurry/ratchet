@@ -1209,7 +1209,7 @@ func TestPreviewCDPWebSocketProtocolScreencastBackpressureAndInputs(t *testing.T
 		errStr, _ := m["error"].(string)
 		return strings.Contains(errStr, "asleep")
 	})
-	if asleepMsg["status"] != "stopped" {
+	if asleepMsg["status"] != "stopped" || asleepMsg["code"] != "pod_asleep" {
 		t.Fatalf("sleeping pod status = %+v", asleepMsg)
 	}
 
