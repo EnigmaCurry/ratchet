@@ -12,13 +12,17 @@ import (
 )
 
 // CheckFilePath refuses a path that the file tools cannot write to anyway: the sandbox takes
-// only whole paths in /workspace. So nobody is asked about a write that cannot happen, and
+// only whole paths in /workspace, and that itself is a folder. So nobody is asked about a write that cannot happen, and
 // the "Test a Command" box says the same as the tool.
 func CheckFilePath(tool, file string) error {
 	if strings.TrimSpace(file) == "" {
 		return errors.New("path is required")
 	}
-	if clean := path.Clean(file); clean != "/workspace" && !strings.HasPrefix(clean, "/workspace/") {
+	clean := path.Clean(file)
+	if clean == "/workspace" {
+		return fmt.Errorf("%s writes files, and /workspace is a folder", tool)
+	}
+	if !strings.HasPrefix(clean, "/workspace/") {
 		return fmt.Errorf("%s writes only files in /workspace, given by their whole path from / on, so it refuses %s without asking anybody", tool, cardtext.Long(file))
 	}
 	return nil

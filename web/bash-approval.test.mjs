@@ -470,7 +470,7 @@ test("the test box sends every line as written and shows the answer in a live re
   const res = fakeEl();
   const root = fakeEl({}, { "#pod-ba-test-cmd": cmd, "#pod-ba-test-result": res });
   const context = {
-    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, $: () => root,
+    esc: (s) => s, reasonHTML, renderTestedCommandsHTML, oneLineHTML, $: () => root,
     collectPodBashApprovalDraftFromDOM: () => ({}),
     validateBashApprovalPolicyDraft: () => ({ ok: true, policy: { mode: "rules" } }),
     api: async (url, { body }) => (sent.push(body), { action: "ask", reason: "why", evaluations: [] }),
@@ -490,9 +490,20 @@ test("the test box sends every line as written and shows the answer in a live re
   tool.value = "bash";
   await context.run("p1", both);
   assert.deepEqual(sent.splice(1).map(({ tool, path, command }) => ({ tool, path, command })), [
-    { tool: "edit_file", path: "/workspace/.git/config", command: undefined },
+    { tool: "edit_file", path: "/workspace/.git/config\n", command: undefined },
     { tool: undefined, path: undefined, command: "/workspace/.git/config\n" },
   ]);
+  // Every path goes out as written (the Go tests hold the server and the tools to the same
+  // list), and the box says so when that is hard to see.
+  tool.value = "write_file";
+  const paths = Object.keys(JSON.parse(fs.readFileSync(path.join(__dirname, "../internal/bashgate/testdata/file-paths.json"), "utf8"))).filter((p) => p.trim());
+  assert.ok(paths.length > 20);
+  for (const p of paths) {
+    both.querySelector("#pod-ba-test-cmd").value = p;
+    await context.run("p1", both);
+    assert.equal(sent.pop().path, p);
+    assert.equal(/Tested exactly this path/.test(res.innerHTML), p.trim() !== p, JSON.stringify(p));
+  }
   assert.match(section, /<select id="pod-ba-test-tool"[^>]*>\s*<option value="bash">.*<option value="write_file">.*<option value="edit_file">/s);
   // An answer goes when the command changes, also one that is still on its way.
   context.clear(root);

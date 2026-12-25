@@ -23,6 +23,7 @@ import {
   renderTestedCommandsHTML,
   visibleText,
   hasHiddenChars,
+  oneLineHTML,
   decisionToast,
   writeFailedToast,
   approvedResultBadge,
@@ -21411,7 +21412,7 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
   }
   const humanStarted = !wakeEl || wakeEl.value !== "nonhuman";
   const isFile = Boolean(toolEl && toolEl.value && toolEl.value !== "bash");
-  const what = isFile ? { tool: toolEl.value, path: cmd.trim() } : { command: cmd };
+  const what = isFile ? { tool: toolEl.value, path: cmd } : { command: cmd };
   try {
     const dec = await api(`/api/pods/${encodeURIComponent(podId)}/bash-approval-policy/test`, {
       method: "POST",
@@ -21419,7 +21420,8 @@ async function testPodBashApprovalCommand(podId, root = $("#modal-root")) {
     });
     const pillCls = dec.action === "allow" ? "ok" : "warn";
     const evalRows = renderTestedCommandsHTML(dec.evaluations, cmd, esc);
-    show(`<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
+    const judged = isFile && oneLineHTML(cmd, esc) !== esc(cmd) ? `<div class="muted small">Tested exactly this path: <code class="mono approval-text reason-word" dir="ltr">${oneLineHTML(cmd, esc)}</code></div>` : "";
+    show(`${judged}<div><span class="pill ${pillCls}">${esc(dec.action === "allow" ? "ALLOW" : "ASK")}</span> <span>${reasonHTML(dec.reason_parts, dec.reason, esc)}</span></div>${evalRows}`);
   } catch (err) {
     show(`<span class="bash-approval-error">${esc(err.message || String(err))}</span>`);
   }

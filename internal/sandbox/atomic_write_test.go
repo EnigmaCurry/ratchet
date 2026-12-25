@@ -832,12 +832,13 @@ func TestExactWriteMethods(t *testing.T) {
 	}
 }
 
-// TestCheckFilePath: the gate refuses the paths that the sandbox refuses, and no others.
+// TestCheckFilePath: the gate refuses the paths that the sandbox refuses, and no others
+// but /workspace itself, where only the write would fail.
 func TestCheckFilePath(t *testing.T) {
 	for _, p := range []string{"", " ", "a", "~/a", "~", ".", "/", "/etc/x", "/workspace", "/workspace/", "/workspace/a", "/workspace//a/", "/workspace/a/../../etc/x", "/workspace/..", "/x/../workspace/a",
 		"/workspacex/a", " /workspace/a", "/workspace/a ", "/workspace/\n", "//workspace/a", "/proc/self/root/workspace/a", "/workspace/...", "/workspace/..a"} {
 		_, sandbox := validatePath(p, workspaceDir)
-		if gate := bashgate.CheckFilePath("write_file", p); (gate == nil) != (sandbox == nil) {
+		if gate := bashgate.CheckFilePath("write_file", p); (gate == nil) != (sandbox == nil && filepath.Clean(p) != workspaceDir) {
 			t.Errorf("%q: gate %v, sandbox %v", p, gate, sandbox)
 		}
 	}

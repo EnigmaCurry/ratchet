@@ -609,3 +609,27 @@ func TestFileApprovalActivity(t *testing.T) {
 		}
 	}
 }
+
+// TestFilePathsAsTested: the tool does with each path what "Test a Command" says of it
+// (the same list in internal/server; the web test sends the same paths unchanged).
+func TestFilePathsAsTested(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "bashgate", "testdata", "file-paths.json"))
+	var paths map[string]string
+	if err != nil || json.Unmarshal(raw, &paths) != nil || len(paths) < 20 {
+		t.Fatal("no paths", err)
+	}
+	for _, mode := range []string{"rules", "all"} {
+		for path, want := range paths {
+			g := newFileGate(t, model.Pod{BashApprovalPolicy: &model.PodBashApprovalPolicy{Mode: mode}}, nil)
+			state := model.BotStateSleeping
+			if want == "ask" {
+				state = model.BotStateWaitingInput
+			}
+			g.say(t, state, writeCall(path, "x", false))
+			_, written := g.file(path)
+			if asked := len(g.pending(t)) == 1; asked != (want == "ask") || written != (want == "allow") {
+				t.Errorf("%s %q: asked %v, written %v, want %s", mode, path, asked, written, want)
+			}
+		}
+	}
+}

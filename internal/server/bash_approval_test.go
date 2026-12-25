@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -227,6 +228,27 @@ func TestBashApprovalAPIAuthzPolicyTestAndLockedRedaction(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &d)
 		if string(d.Action) != want || (rec.Code == http.StatusOK) != (want != "") {
 			t.Errorf("%s: %d %s, want %q", body, rec.Code, rec.Body.String(), want)
+		}
+	}
+
+	// The same paths and answers as the tool: TestFilePathsAsTested in internal/actor.
+	var paths map[string]string
+	if raw, err := os.ReadFile("../bashgate/testdata/file-paths.json"); err != nil || json.Unmarshal(raw, &paths) != nil || len(paths) < 20 {
+		t.Fatal("no paths", err)
+	}
+	for _, mode := range []string{"rules", "all"} {
+		for path, want := range paths {
+			body, _ := json.Marshal(map[string]any{"tool": "write_file", "path": path, "policy": map[string]any{"mode": mode, "rules": []any{}}})
+			rec := doReq(owner.ID, http.MethodPost, "/api/pods/"+pod.ID+"/bash-approval-policy/test", string(body))
+			got := "refuse"
+			if rec.Code == http.StatusOK {
+				var d bashgate.Decision
+				_ = json.Unmarshal(rec.Body.Bytes(), &d)
+				got = string(d.Action)
+			}
+			if got != want {
+				t.Errorf("%s %q: %d %s, want %s", mode, path, rec.Code, rec.Body.String(), want)
+			}
 		}
 	}
 
