@@ -91,6 +91,7 @@ type fakeExec struct {
 	raw      ExecConfig
 	running  bool
 	exitCode int
+	pid      int // the engine's, of a running one
 }
 
 type fakeDocker struct {
@@ -1447,7 +1448,10 @@ func (f *fakeDocker) handleExecInspect(w http.ResponseWriter, _ *http.Request, i
 		_, _ = io.WriteString(w, `{"message":"exec not found"}`)
 		return
 	}
-	running, code := ex.running, ex.exitCode
+	running, code, pid := ex.running, ex.exitCode, 0
+	if running {
+		pid = ex.pid
+	}
 	f.mu.Unlock()
 	if hook != nil {
 		if status, body := hook(ex); status != 0 {
@@ -1457,7 +1461,7 @@ func (f *fakeDocker) handleExecInspect(w http.ResponseWriter, _ *http.Request, i
 		}
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `{"ID":%q,"Running":%v,"ExitCode":%d}`, id, running, code)
+	_, _ = fmt.Fprintf(w, `{"ID":%q,"Running":%v,"ExitCode":%d,"Pid":%d}`, id, running, code, pid)
 }
 
 func (f *fakeDocker) startDetached(ex *fakeExec, c *fakeContainer) {
@@ -3496,6 +3500,13 @@ func TestKillPodPIDKillsProcess(t *testing.T) {
 	f.containers["ratchet-pod-infra"].procs = append(f.containers["ratchet-pod-infra"].procs, &fakeProc{pid: 100, cmd: "sleep 100", running: true})
 	f.mu.Unlock()
 
+	if err := m.KillPodPID(ctx, pod, 100, "KILL"); err == nil || !strings.Contains(err.Error(), "wait for a fresh list") {
+		t.Fatalf("a PID that no list had: %v", err)
+	}
+	listsInPod(f, topScriptRow, "100\t1\troot\tS\t1\t0\t0\t0\t0\t100\tsleep 100\n")
+	if st, err := m.PodTop(ctx, pod); err != nil || st.ProcessesFromEngine {
+		t.Fatalf("PodTop: %+v, %v", st, err)
+	}
 	if err := m.KillPodPID(ctx, pod, 100, "KILL"); err != nil {
 		t.Fatalf("KillPodPID: %v", err)
 	}

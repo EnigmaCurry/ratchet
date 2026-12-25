@@ -242,6 +242,7 @@ type ExecInspect struct {
 	ID       string `json:"ID"`
 	Running  bool   `json:"Running"`
 	ExitCode int    `json:"ExitCode"`
+	Pid      int    `json:"Pid"` // the engine's, not the one in the container
 }
 
 // DockerClient is a minimal pure-Go Docker Engine HTTP client supporting
