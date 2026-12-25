@@ -22656,10 +22656,9 @@ async function saveWebhook(form) {
   };
   // Only what was changed here: another field can have waited for the caret to leave it.
   const body = Object.fromEntries(touched(form).map((el) => [el.name, el.type === "checkbox" ? el.checked : el.name === "prompt_template" ? el.value : el.value.trim()]));
-  if (body.secret_value === "" && form.querySelector('[name="secret_value"]').value) {
+  if (body.secret_value === "") { // an empty field is not touched
     return say("Not saved: the new secret is only spaces. Enter one of at least 16 characters, or empty the field to keep the saved one", true);
   }
-  if (body.secret_value === "") delete body.secret_value;
   if (body.slug === "") return say("Slug is required", true);
   if (!Object.keys(body).length) return say("Nothing was changed");
   const btn = form.querySelector('[type="submit"]');
