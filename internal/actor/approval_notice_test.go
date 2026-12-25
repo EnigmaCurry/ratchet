@@ -239,6 +239,7 @@ func TestApprovedCommandWhenStoreFails(t *testing.T) {
 		{"bot cannot be read", "bot", 3, errBrokenStore, 0, 1},
 		{"changed command", "claim", 0, model.ErrBashApprovalHashMismatch, 0, 1},
 		{"nothing can be stored", "claim message", 0, errBrokenStore, 1, 0},
+		{"locked just now", "claim", 1, model.ErrPodLocked, 1, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -290,7 +291,7 @@ func TestApprovedCommandWhenStoreFails(t *testing.T) {
 				st.fail.Store(&f)
 				stop = eng.runTurn(ctx, "b", ev)
 			}
-			if kept := c.fails == "claim message"; stop != kept {
+			if kept := c.fails == "claim message" || c.err == model.ErrPodLocked; stop != kept {
 				t.Errorf("stop = %v, want %v", stop, kept)
 			}
 			if failed == 0 {

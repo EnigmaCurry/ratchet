@@ -511,6 +511,9 @@ func TestBashApprovalRecord(t *testing.T) {
 					Messages: []model.Message{{BotID: "b1", PodID: "p1", Role: "user", Content: "SECRET notice", OfEvent: evID}},
 					Event:    &model.MailboxEvent{ID: evID, BotID: "b1", PodID: "p1", EventType: model.EventBashApprovalResponse, Payload: []byte(`{"content":"SECRET notice"}`), Status: model.MailboxPending, CreatedAt: now},
 				}
+				if c.name == "approve" { // an event without its message
+					rec.Messages[0].OfEvent = ""
+				}
 				return &rec
 			}
 			unchanged := func(why string, err error, before int) {
@@ -554,7 +557,7 @@ func TestBashApprovalRecord(t *testing.T) {
 				}
 			}
 			ev, err := st.ClaimNextMailbox(ctx, "b1")
-			if err != nil || ev == nil || ev.ID != evID || !strings.Contains(string(ev.Payload), `"already_appended":true`) || !strings.Contains(string(ev.Payload), "SECRET notice") {
+			if err != nil || ev == nil || ev.ID != evID || strings.Contains(string(ev.Payload), `"already_appended":true`) == (c.name == "approve") || !strings.Contains(string(ev.Payload), "SECRET notice") {
 				t.Errorf("event %+v, %v", ev, err)
 			}
 			if err := c.decide(apr.ID, func(model.BashApproval) *model.BashApprovalRecord {

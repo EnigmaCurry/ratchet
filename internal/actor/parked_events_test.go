@@ -139,6 +139,15 @@ func TestFinishedCommandNotCalledInterrupted(t *testing.T) {
 			if eng.isExecuting(id) != never {
 				t.Errorf("remembered as running = %v", !never)
 			}
+			log := h.log(t, "b")
+			if log[len(log)-1].Role != "assistant" {
+				t.Errorf("the last message is %q, want an answer to the output", log[len(log)-1].Content)
+			}
+			for _, m := range log {
+				if strings.Contains(m.Content, "did NOT run") {
+					t.Errorf("told that the command did not run: %q", m.Content)
+				}
+			}
 			if logged := hasErrorLog(h, errBrokenStore); logged != never {
 				t.Errorf("logged = %v, want %v", logged, never)
 			}
@@ -1071,8 +1080,8 @@ func TestStateOfDeletedBotIsForgotten(t *testing.T) {
 	for _, id := range []string{bot.ID, task.ID} {
 		waitFor(t, func() bool { return !h.isRunning(eng, id) && !known(id) }, "the state to be forgotten")
 	}
-	time.Sleep(20 * time.Millisecond)
-	if known(bot.ID) || known(task.ID) {
+	eng.setState(ctx, bot.PodID, bot.ID, model.BotStateSleeping, "") // as by a loop that ends late
+	if known(bot.ID) {
 		t.Error("remembered again")
 	}
 }
