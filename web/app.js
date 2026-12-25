@@ -9,6 +9,7 @@ import {
   parseBashApprovalPrompt,
   parseBashApprovalDecision,
   computeBashApprovalState,
+  approvalArrived, approvalDecided, askApprovals, takeLoadedApprovals,
   formatDecisionBadge,
   renderBashApprovalCardHTML,
   renderBashApprovalDecisionRowHTML,
@@ -21655,10 +21656,7 @@ function renderBotTimelineEverywhere(botId) {
 function dropPendingBashApproval(botId, approvalId) {
   const thread = state.threads.get(botId);
   if (!thread) return;
-  if (Array.isArray(thread.pendingApprovals)) {
-    thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== approvalId);
-  }
-  if (thread.sseApprovalIds) thread.sseApprovalIds.delete(approvalId);
+  approvalDecided(thread, approvalId);
 }
 
 const BASH_APPROVAL_CONTROLS = [
@@ -26284,14 +26282,14 @@ async function loadThread(botId, opts = {}) {
   }
   try {
     const beforeSeq = opts.older ? thread.beforeSeq : 0;
+    if (!opts.older) askApprovals(thread);
     const res = await api(`/api/bots/${botId}/messages?before_seq=${encodeURIComponent(beforeSeq)}&limit=100`);
     const msgs = res.messages || [];
     const cps = res.checkpoints || [];
     thread.pausedEvents = res.paused_events || [];
     if (!opts.older) {
       thread.budgetPause = res.budget_pause || null;
-      thread.pendingApprovals = Array.isArray(res.pending_approvals) ? res.pending_approvals : [];
-      thread.sseApprovalIds = new Set();
+      takeLoadedApprovals(thread, res.pending_approvals);
     }
     if (opts.older) {
       thread.messages = [...msgs, ...thread.messages];
@@ -41889,23 +41887,14 @@ function handleMessageCreated(ev) {
   }
   if (msg.event_type === "bash_approval_prompt") {
     const p = parseBashApprovalPrompt(msg);
-    if (p) {
-      if (!thread.sseApprovalIds) thread.sseApprovalIds = new Set();
-      thread.sseApprovalIds.add(p.id);
-      if (!Array.isArray(thread.pendingApprovals)) thread.pendingApprovals = [];
-      const alreadyInThread = thread.pendingApprovals.some((x) => x && x.id === p.id);
-      if (!alreadyInThread) thread.pendingApprovals.push(p);
-    }
+    if (p) approvalArrived(thread, p);
   }
   if (msg.event_type === "bash_approval_decision") {
     const d = parseBashApprovalDecision(msg);
     if (d) {
       noteFailedWrite(d);
       state.bashApprovalDrafts.delete(d.approval_id);
-      if (Array.isArray(thread.pendingApprovals)) {
-        thread.pendingApprovals = thread.pendingApprovals.filter((x) => x && x.id !== d.approval_id);
-      }
-      if (thread.sseApprovalIds) thread.sseApprovalIds.delete(d.approval_id);
+      approvalDecided(thread, d.approval_id);
       resumeBotFromWaitingInput(botId);
     }
   }
