@@ -3705,8 +3705,15 @@ const (
 // NAME_MAX); one a killed write left behind is swept by a later write to the same directory. It
 // sets no EXIT trap (userShellExec's
 // prints the success sentinel): every failure goes through fail, which
-// removes the temporary file once it is ours. If another process replaces that file, the
-// write fails; when that happens in the rename itself, only a write with LINKS=exact notices.
+// removes what stands under the temporary name once the file was ours, also what another
+// process put there (the name is random and private, and rm does not follow links).
+// The new content is read through descriptors opened at the start: on an encrypted Pod
+// gocryptfs does not open a file, also not through /proc/self/fd, once its name is gone.
+// So a rewrite in place empties the target only when the new content is open and was read
+// once in full, and it goes on if the temporary file is replaced. Otherwise the write then
+// fails; when that happens in the rename itself, only one with LINKS=exact notices.
+// If a rewrite in place breaks off midway (a full disk), the target holds only the start of
+// the new content; the error says so and the temporary file stays, with all of it, until swept.
 //
 // With LINKS=exact the data lands at PATH or nowhere. The script goes down to the folder
 // one step at a time, refusing links, and from then on names files relative to it, so that
@@ -3772,43 +3779,66 @@ b=${t##*/}
 if [ $(($(printf '%s' "$b" | wc -c))) -gt 200 ]; then b=; else b=.$b; fi
 if [ -w "$d" ]; then t1=$d/$b.ratchet-tmp-$$-$3; elif [ -n "$links" ]; then fail "no write access to the folder of $1"
 else t1=${TMPDIR:-/tmp}/ratchet-write-$$-$3; inplace=1; fi
-# The staged file is created here and kept open as 3. All that is done to it goes through
-# that, never through its name, which a process of the bot could make a link meanwhile.
-# (fail exits with 9: any other status is a file that could not be created, so not ours.)
+# The staged file is created here and kept open: 3 to write, 4 and 5 to read it once each.
+# All that is done to it goes through these, never through its name, which a process of the
+# bot could make a link meanwhile. They are opened at once: when the name is gone, gocryptfs
+# opens the file no more, not even through /proc, and does not change its mode.
+# (fail exits with 9: any other status is a file that could not be created, so not ours. It
+# removes whatever has the name of the staged file then: nobody else has a use for that name.)
 staged() { [ "$(stat -c %d:%i -- "$1")" = "$i" ]; } # is it still the file with the name $1, and no link?
+gone() { fail "the temporary file for $1 was replaced by another process, so nothing was written"; }
 (
 fail() { rm -f -- "$t1"; printf '%s\n' "$*" >&2; exit 9; }
 set -C
 {
 	set +C
-	i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] ||
-		fail "cannot check the temporary file for $1, so nothing was written: the image needs a stat that knows -c and -L, and /proc"
-	cat >&3 || fail "cannot stage $t"
-	got=$(($(wc -c < /proc/self/fd/3))) || fail "cannot size $t1"
-	[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
-	if [ -e "$t" ]; then
-		if [ -n "$links" ]; then
-			[ -O "$t" ] || fail "$1 belongs to another user"
-		elif [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
-		if [ -z "$inplace" ]; then
-			m=$(stat -c %a -- "$t") && chmod "$m" /proc/self/fd/3 || fail "cannot copy the mode of $t"
+	open=
+	{
+		open=1
+		i=$(stat -L -c %d:%i /proc/self/fd/3) && [ -n "$i" ] ||
+			fail "cannot check the temporary file for $1, so nothing was written: the image needs a stat that knows -c and -L, and /proc"
+		cat >&3 || fail "cannot stage $t"
+		got=$(cat <&4 | wc -c) # reads all of it: what cannot be read is found out here
+		case $got in '' | *[!0-9\ ]*) fail "cannot size the temporary file for $1, so nothing was written" ;; esac
+		got=$((got))
+		[ "$got" -eq "$n" ] || fail "short write to $t: $got of $n bytes"
+		if [ -e "$t" ]; then
+			if [ -n "$links" ]; then
+				[ -O "$t" ] || fail "$1 belongs to another user"
+			elif [ ! -O "$t" ] || [ "$(stat -c %h -- "$t")" -gt 1 ]; then inplace=1; fi
+			if [ -z "$inplace" ]; then
+				if m=$(stat -c %a -- "$t") && chmod "$m" /proc/self/fd/3; then :; else
+					staged "$t1" || gone "$1"
+					fail "cannot copy the mode of $t"
+				fi
+			fi
 		fi
-	fi
-	if [ -n "$inplace" ]; then
-		cat /proc/self/fd/3 > "$t" || fail "cannot write $t"
-		rm -f -- "$t1"
-		exit 0
-	fi
-	if [ -n "$links" ]; then
-		[ ! -L "$t" ] && in_dir "$at" || leads "$1"
-	fi
-	staged "$t1" || fail "the temporary file for $1 was replaced by another process, so nothing was written"
-	if [ -n "$links" ]; then
-		mv -fT -- "$t1" "$t" || fail "cannot rename over $1"
-		staged "$t" || fail "another process replaced $1 during the write, so it may not hold what was to be written: look at it before you go on"
-	else
-		mv -f -- "$t1" "$t" || fail "cannot rename over $t"
-	fi
+		if [ -n "$inplace" ]; then
+			# The target is emptied only when it opens, and 5 is open by then.
+			cut=
+			{ cut=1; cat <&5; } > "$t" || {
+				[ -n "$cut" ] || fail "cannot write $t"
+				staged "$t1" || fail "the write to $t broke off, so it may hold only the start of the new content"
+				printf '%s\n' "the write to $t broke off, so it may hold only the start of the new content: all of it is in $t1 for now" >&2
+				exit 9
+			}
+			rm -f -- "$t1"
+			exit 0
+		fi
+		if [ -n "$links" ]; then
+			[ ! -L "$t" ] && in_dir "$at" || leads "$1"
+		fi
+		staged "$t1" || gone "$1"
+		if [ -n "$links" ]; then
+			mv -fT -- "$t1" "$t" || fail "cannot rename over $1"
+			staged "$t" || fail "another process replaced $1 during the write, so it may not hold what was to be written: look at it before you go on"
+		else
+			mv -f -- "$t1" "$t" || fail "cannot rename over $t"
+		fi
+	} 4< /proc/self/fd/3 5< /proc/self/fd/3
+	st=$?
+	[ -n "$open" ] || fail "cannot open the temporary file for $1 to read it, so nothing was written: another process removed it, or there is no /proc"
+	exit "$st"
 } 3> "$t1"
 )
 case $? in
