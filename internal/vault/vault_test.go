@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -489,7 +490,7 @@ func TestPodUnlockOriginAndSetPodUnlockOrigin(t *testing.T) {
 	}
 
 	// 1. Unlock with origin "webauthn" + cred-a.
-	if _, err := v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "webauthn", "cred-a"); err != nil {
+	if _, err := v.UnlockPodWithVaultKeyOrigin(t.Context(), pod, vaultPriv, "webauthn", "cred-a"); err != nil {
 		t.Fatalf("UnlockPodWithVaultKeyOrigin webauthn: %v", err)
 	}
 	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "webauthn" || c != "cred-a" {
@@ -497,7 +498,7 @@ func TestPodUnlockOriginAndSetPodUnlockOrigin(t *testing.T) {
 	}
 
 	// 2. Re-unlock with origin "recovery" (empty cred) overwrites the origin.
-	if _, err := v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "recovery", ""); err != nil {
+	if _, err := v.UnlockPodWithVaultKeyOrigin(t.Context(), pod, vaultPriv, "recovery", ""); err != nil {
 		t.Fatalf("UnlockPodWithVaultKeyOrigin recovery: %v", err)
 	}
 	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "recovery" || c != "" {
@@ -877,7 +878,7 @@ func TestBeforeUnlock(t *testing.T) {
 	pod, dek := model.Pod{ID: "p", Encrypted: true, AutoLockSeconds: 60}, bytes.Repeat([]byte{1}, 32)
 	calls := 0
 	var fail error
-	v.BeforeUnlock(func(podID string) error {
+	v.BeforeUnlock(func(_ context.Context, podID string) error {
 		calls++
 		if _, ok := v.GetPodDEK(podID); ok {
 			t.Error("the key can be used already")
@@ -902,7 +903,7 @@ func TestBeforeUnlock(t *testing.T) {
 	unlock("time is over", 4)
 	v.LockPod("p")
 	fail = errors.New("disk I/O error")
-	until, err := v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+	until, err := v.unlockPodWithDEKAndOrigin(t.Context(), pod, dek, "", "")
 	if _, ok := v.GetPodDEK("p"); ok || !until.IsZero() || !errors.Is(err, ErrStaysLocked) || !errors.Is(err, fail) {
 		t.Errorf("until %v, %v, unlocked %v; want the Pod to stay locked", until, err, ok)
 	}

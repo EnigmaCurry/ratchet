@@ -656,7 +656,7 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	defer vault.ZeroBytes(vaultPriv)
 
-	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "webauthn", usedCredIDB64)
+	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(r.Context(), pod, vaultPriv, "webauthn", usedCredIDB64)
 	if errors.Is(err, vault.ErrStaysLocked) {
 		s.writeStoreError(w, err)
 		return
