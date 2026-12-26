@@ -19274,6 +19274,7 @@ function closeModal(opts = {}) {
       }
     }
   }
+  if (hadModal && typeof giveKeyboardAfterDialog === "function") giveKeyboardAfterDialog();
   if (hadModal && state.pendingLLMOnboardingAfterProfile) {
     state.pendingLLMOnboardingAfterProfile = false;
     if (state.me && state.me.llm_ready === false) {
@@ -38737,12 +38738,22 @@ function terminalSessionHTML(pod, ctrl) {
 // The keyboard goes to the tile the user last asked for (state.focusedToolTileId:
 // >_, a new tile, a click), and to no terminal they did not ask for. Terminals
 // connect in any order, so one that is ready takes the keyboard only when it is
-// that tile's, or when its tile is the only one here; a dialog keeps it.
+// that tile's, or when its tile is the only one here. A dialog keeps it, and
+// closing the dialog gives it to that terminal (giveKeyboardAfterDialog).
+let terminalBehindDialog = null;
+
 function takeTerminalKeyboard(ctrl) {
-  if (!ctrl.term || (typeof isModalOpen === "function" && isModalOpen())) return;
+  if (!ctrl.term) return;
   const asked = state.focusedToolTileId;
   if (asked ? terminalViewIdForTile(asked) !== ctrl.tileId : collectTileLeaves(state.tileRoot).length !== 1) return;
-  ctrl.term.focus();
+  if (typeof isModalOpen === "function" && isModalOpen()) terminalBehindDialog = ctrl;
+  else ctrl.term.focus();
+}
+
+function giveKeyboardAfterDialog() {
+  const ctrl = terminalBehindDialog;
+  terminalBehindDialog = null;
+  if (ctrl && getTerminalTileCtrl(ctrl.tileId) === ctrl) takeTerminalKeyboard(ctrl);
 }
 
 // The user asks for a terminal: until it is ready, what they type goes to no

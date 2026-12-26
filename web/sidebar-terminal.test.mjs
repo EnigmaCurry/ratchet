@@ -31,6 +31,7 @@ const code = [
   slice("function focusTile(", "function closeTile("),
   slice("function selectBot(botId)", "async function stopBot("),
   slice("function getTerminalTileCtrl(tileId)", "// The controllers of every terminal tile"),
+  slice("function closeModal(opts = {})", "\n}\n") + "\n}",
   slice("// The keyboard goes to the tile the user last asked for", "function renderTerminalHost("),
   slice("function handleTerminalTextMessage(", "function connectPodTerminal("),
 ].join("\n");
@@ -72,9 +73,10 @@ function open(store, sess = new Map()) {
     reconcileTileTreeWithPods: () => vm.runInContext("persistTileLayout()", sb),
     pushMobileBackLayer: (k) => sb.calls.push("back+" + k),
     popMobileBackLayer: noop,
+    $: () => ({ childElementCount: 1, innerHTML: "" }),
     $$: () => [],
   };
-  for (const n of ["captureComposerDraft", "closePaneMenu", "closeContextMenu", "finishVoice", "syncBotHash", "clearBotHash", "pruneUnfocusedAutoTts", "renderSidebar", "renderMain", "renderHeader", "ensureVisibleTileThreadsLoaded", "markShownChatsRead", "syncTwaPttArm", "sendPresence", "toast", "persistSelectedBot", "syncFocusedSelectionFromTileTree", "ensureSpeechHistoryLoaded", "markBotRead", "getTileElById", "scheduleAdoptStoredTileLayout", "setSidebarCollapsed", "openUnlockPodModal"]) sb[n] = noop;
+  for (const n of ["flushBotAutosaveOnTeardown", "stopPodTopPolling", "stopPairCountdown", "stopSSHPairCountdown", "captureComposerDraft", "closePaneMenu", "closeContextMenu", "finishVoice", "syncBotHash", "clearBotHash", "pruneUnfocusedAutoTts", "renderSidebar", "renderMain", "renderHeader", "ensureVisibleTileThreadsLoaded", "markShownChatsRead", "syncTwaPttArm", "sendPresence", "toast", "persistSelectedBot", "syncFocusedSelectionFromTileTree", "ensureSpeechHistoryLoaded", "markBotRead", "getTileElById", "scheduleAdoptStoredTileLayout", "setSidebarCollapsed", "openUnlockPodModal"]) sb[n] = noop;
   sb.getThread = () => ({ loaded: true });
   sb.loadThread = noop;
   vm.createContext(sb);
@@ -333,6 +335,33 @@ test("the only tile of a workspace has the keyboard, unless a dialog is open", (
   t.isModalOpen = () => false;
   t.redraw("t3");
   assert.equal(t.typed(), R);
+});
+
+test("a terminal that gets ready behind a dialog has the keyboard when the dialog closes, if it is still the one asked for", () => {
+  const behind = (between = () => {}) => {
+    const t = wsOf([w0, w5], "w0");
+    t.modal = false;
+    t.isModalOpen = () => t.modal;
+    t.click(Q);
+    t.modal = true;
+    t.ready();
+    assert.equal(t.typed(), "nobody");
+    between(t);
+    t.modal = false;
+    t.run("closeModal()");
+    return t;
+  };
+  assert.equal(behind().typed(), Q);
+  // The user went to the other terminal, or to a chat, or the tile is gone.
+  assert.equal(behind((t) => { t.state.focusedToolTileId = "r5"; }).typed(), "nobody");
+  assert.equal(behind((t) => t.state.terminalsByTile.delete("q5")).typed(), "nobody");
+  // Once only: the next dialog leaves the keyboard where it is.
+  const t = behind();
+  t.run('focusToolTile("r5")');
+  t.document.activeElement.blur();
+  t.state.focusedToolTileId = "q5";
+  t.run("closeModal()");
+  assert.equal(t.typed(), "nobody");
 });
 
 test("a tile another tab has just closed is not gone to: a new one here", () => {
