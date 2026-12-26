@@ -163,3 +163,51 @@ func TestValidateRejectsMalformedInstanceID(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 }
+
+// Both the server and the other commands take RATCHET_INSTANCE_ID before the id that is kept,
+// and only the server makes one.
+func TestConfigInstanceID(t *testing.T) {
+	for name, tc := range map[string]struct {
+		explicit, file string // file "": none
+		server, other  string // the id, "" for an error, "new" for a made one
+	}{
+		"given":           {"mine", "", "mine", "mine"},
+		"given, one kept": {"mine", "kept", "mine", "mine"},
+		"kept":            {"", "kept", "kept", "kept"},
+		"none":            {"", "", "new", ""},
+		"malformed":       {"a b", "kept", "", ""},
+	} {
+		for who, run := range map[string]struct {
+			id   func(Config) (Config, error)
+			want string
+		}{"server": {Config.WithInstanceID, tc.server}, "other": {Config.WithExistingInstanceID, tc.other}} {
+			dir := t.TempDir()
+			path := filepath.Join(dir, InstanceIDFile)
+			if tc.file != "" {
+				if err := os.WriteFile(path, []byte(tc.file), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := run.id(Config{DataDir: dir, InstanceID: tc.explicit, DBPath: "db"})
+			data, _ := os.ReadFile(path)
+			switch run.want {
+			case "":
+				if err == nil {
+					t.Errorf("%s, %s: no error, id %q", name, who, c.InstanceID)
+				}
+			case "new":
+				if err != nil || !ValidInstanceID(c.InstanceID) || strings.TrimSpace(string(data)) != c.InstanceID {
+					t.Errorf("%s, %s: %q, %v, kept %q", name, who, c.InstanceID, err, data)
+				}
+				continue
+			default:
+				if err != nil || c.InstanceID != run.want || c.DBPath != "db" {
+					t.Errorf("%s, %s: %q, %v, want %q", name, who, c.InstanceID, err, run.want)
+				}
+			}
+			if string(data) != tc.file {
+				t.Errorf("%s, %s: the file %q became %q", name, who, tc.file, data)
+			}
+		}
+	}
+}

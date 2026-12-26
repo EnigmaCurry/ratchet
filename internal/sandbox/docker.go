@@ -34,6 +34,10 @@ var (
 type DockerError struct {
 	Status  int
 	Message string
+
+	// notMissing is that the answer does not say that what was asked for is missing, though it
+	// may say so of another container (missingFrom). It is then no ErrNotFound.
+	notMissing bool
 }
 
 func (e *DockerError) Error() string {
@@ -56,12 +60,44 @@ func (e *DockerError) Is(target error) bool {
 	switch target {
 	case ErrNotFound:
 		return e.Status == http.StatusNotFound ||
-			(e.Status == http.StatusInternalServerError &&
+			(e.Status == http.StatusInternalServerError && !e.notMissing &&
 				strings.Contains(strings.ToLower(e.Message), "no such container"))
 	case ErrConflict:
 		return e.Status == http.StatusConflict
 	}
 	return false
+}
+
+// inspected is the error of inspecting name, which has id if the engine did describe it.
+// container is that name is one of a container.
+//
+// ErrNotFound is only an answer that name itself is not there: a 404, or for a container
+// Podman's 500 (DockerError.Is) if that names it. The 500 can be about another container, one
+// that it depends on. And an answer without an id describes nothing: what has no labels in it
+// must not be taken for unlabelled.
+func inspected(err error, name, id string, container bool) error {
+	var answer *DockerError
+	switch {
+	case err == nil && id == "":
+		return fmt.Errorf("docker: the engine's answer about %q does not describe it", name)
+	case errors.As(err, &answer) && answer.Status != http.StatusNotFound && !(container && saysMissing(answer.Message, name)):
+		return &DockerError{Status: answer.Status, Message: answer.Message, notMissing: true}
+	case errors.Is(err, ErrNotFound):
+		return ErrNotFound
+	}
+	return err
+}
+
+// saysMissing reports whether message, a Podman error, says that the container name (or id) is
+// missing: it is named from the last "no container with" on, or anywhere if that is not there.
+func saysMissing(message, name string) bool {
+	message, name = strings.ToLower(message), strings.ToLower(name)
+	if i := strings.LastIndex(message, "no container with"); i >= 0 {
+		message = message[i:]
+	}
+	return slices.Contains(strings.FieldsFunc(message, func(r rune) bool {
+		return !('a' <= r && r <= 'z' || '0' <= r && r <= '9' || strings.ContainsRune("_.-", r))
+	}), name)
 }
 
 // hostCPUsError is that the engine makes no container with more CPUs than its host has, in
@@ -554,10 +590,7 @@ type VolumeInspect struct {
 func (c *DockerClient) InspectVolume(ctx context.Context, name string) (*VolumeInspect, error) {
 	var out VolumeInspect
 	_, err := c.doJSON(ctx, http.MethodGet, "/volumes/"+url.PathEscape(name), nil, nil, &out)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
+	if err := inspected(err, name, out.Name, false); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -582,10 +615,7 @@ type NetworkInspect struct {
 func (c *DockerClient) InspectNetwork(ctx context.Context, name string) (*NetworkInspect, error) {
 	var out NetworkInspect
 	_, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, nil, &out)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
+	if err := inspected(err, name, out.ID, false); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -791,10 +821,13 @@ func (c *DockerClient) InspectImage(ctx context.Context, image string) (*ImageIn
 	}
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-		return nil, &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+		return nil, inspected(&DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}, image, "", false)
 	}
 	var out ImageInspect
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if err := inspected(nil, image, out.ID, false); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -839,10 +872,7 @@ func (c *DockerClient) RemoveImage(ctx context.Context, image string, force bool
 func (c *DockerClient) InspectContainer(ctx context.Context, nameOrID string) (*ContainerInspect, error) {
 	var out ContainerInspect
 	_, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(nameOrID)+"/json", nil, nil, &out)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, ErrNotFound
-		}
+	if err := inspected(err, nameOrID, out.ID, true); err != nil {
 		return nil, err
 	}
 	return &out, nil

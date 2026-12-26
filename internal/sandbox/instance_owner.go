@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"syscall"
+	"time"
 )
 
 // ErrForeignInstance marks a Pod resource (container, network, volume or derived image)
@@ -25,6 +28,78 @@ func (e *foreignResourceError) Error() string {
 }
 
 func (e *foreignResourceError) Is(target error) bool { return target == ErrForeignInstance }
+
+// errOwnerUnknown marks a resource that was left alone because the engine did not say whose
+// it is.
+var errOwnerUnknown = errors.New("sandbox: owner unknown")
+
+// ownerUnknownError names the resource and why the engine did not say. It matches
+// errOwnerUnknown.
+type ownerUnknownError struct {
+	kind, name string
+	err        error
+}
+
+func (e *ownerUnknownError) Error() string {
+	return fmt.Sprintf("sandbox: %s %q was left alone, since the container engine did not say whose it is: %v", e.kind, e.name, e.err)
+}
+
+func (e *ownerUnknownError) Is(target error) bool { return target == errOwnerUnknown }
+func (e *ownerUnknownError) Unwrap() error        { return e.err }
+
+// lookFailed is the verdict on a resource that the engine could not inspect. One that is not
+// there is nobody's; of any other nothing is known, and it must not be taken for ours.
+func lookFailed(kind, name string, err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return &ownerUnknownError{kind: kind, name: name, err: err}
+}
+
+// ownerAskWaits are the pauses before each further try of askOwner. A variable for tests.
+var ownerAskWaits = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}
+
+// askOwner is inspect(ctx, name) for a decision that needs an answer (lookFailed): a hiccup of the
+// engine must not make a boot or a delete fail. It tries again after ownerAskWaits, only if the
+// engine answered with a server error or dropped the connection. One that did not answer in
+// time has had its time, and would keep whoever holds the Pod for as long again. It ends
+// with ctx, also during a pause.
+func askOwner[T any](ctx context.Context, inspect func(context.Context, string) (T, error), name string) (T, error) {
+	v, err := inspect(ctx, name)
+	for _, wait := range ownerAskWaits {
+		if !engineHiccup(err) {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return v, fmt.Errorf("%w (%v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+		v, err = inspect(ctx, name)
+	}
+	return v, err
+}
+
+// engineHiccup reports whether err is a server error of the engine's that does not say that the
+// thing is not there, or a connection that it dropped.
+func engineHiccup(err error) bool {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var answer *DockerError
+	if errors.As(err, &answer) {
+		return answer.Status >= 500
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// notOurs reports whether err is that a resource is another instance's, or that nobody knows
+// whose it is: it was not touched.
+func notOurs(err error) bool {
+	return errors.Is(err, ErrForeignInstance) || errors.Is(err, errOwnerUnknown)
+}
 
 // foreignResource returns a foreignResourceError when labels carry another
 // instance's InstanceLabel. A resource without the label (made before it, or
@@ -54,29 +129,45 @@ func (m *SandboxManager) ownsLabelled(labels map[string]string) bool {
 }
 
 // foreignContainer inspects the container name and returns
-// foreignResource's verdict on it. A missing container, or one the engine
-// cannot inspect, is not foreign: the caller goes on as it did before
-// (a later create by that name fails on its own if one is there). Without
-// an instance id it asks the engine nothing.
+// foreignResource's verdict on it. A missing container is not foreign; for one
+// the engine cannot inspect it returns an ownerUnknownError, so that the caller
+// neither removes nor replaces it. Without an instance id it asks the engine
+// nothing.
 func (m *SandboxManager) foreignContainer(ctx context.Context, kind, name string) error {
 	if m.cfg.InstanceID == "" || name == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, name)
+	insp, err := askOwner(ctx, m.docker.InspectContainer, name)
 	if err != nil {
-		return nil
+		return lookFailed(kind, name, err)
 	}
 	return m.foreignResource(kind, name, insp.Config.Labels)
 }
 
 // removeOwnedContainer removes the container name (forced) unless it is
-// labelled for another instance (foreignContainer), whose error it then
-// returns without removing anything.
+// labelled for another instance or the engine does not say (foreignContainer),
+// whose error it then returns without removing anything (notOurs). The one
+// exception is the crypt helper of a locked Pod (foreignLockedCryptHelper).
 func (m *SandboxManager) removeOwnedContainer(ctx context.Context, kind, name string) error {
 	if err := m.foreignContainer(ctx, kind, name); err != nil {
 		return err
 	}
 	return m.docker.RemoveContainer(ctx, name, true)
+}
+
+// foreignLockedCryptHelper is foreignContainer for the crypt helper of an encrypted Pod that is
+// being locked. Its removal is the only one that goes on when the engine does not say whose the
+// container is, or not within cryptLookTimeout (nil): the helper serves the Pod's plaintext, and a
+// lock must not leave that mounted because an inspection failed. If the helper is another
+// instance's after all, that one's workspace is unmounted, and it makes a new helper at the next
+// use. One that is known to be another instance's stays.
+func (m *SandboxManager) foreignLockedCryptHelper(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, cryptLookTimeout)
+	defer cancel()
+	if err := m.foreignContainer(ctx, kindCryptHelper, name); !errors.Is(err, errOwnerUnknown) {
+		return err
+	}
+	return nil
 }
 
 const (
@@ -95,15 +186,15 @@ func (m *SandboxManager) foreignNetwork(ctx context.Context, name string) error 
 	if m.cfg.InstanceID == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectNetwork(ctx, name)
+	insp, err := askOwner(ctx, m.docker.InspectNetwork, name)
 	if err != nil {
-		return nil
+		return lookFailed(kindPodNetwork, name, err)
 	}
 	return m.foreignResource(kindPodNetwork, name, insp.Labels)
 }
 
 // removeOwnedNetwork removes the network name unless it is labelled for
-// another instance.
+// another instance or the engine does not say.
 func (m *SandboxManager) removeOwnedNetwork(ctx context.Context, name string) error {
 	if err := m.foreignNetwork(ctx, name); err != nil {
 		return err
@@ -112,13 +203,18 @@ func (m *SandboxManager) removeOwnedNetwork(ctx context.Context, name string) er
 }
 
 // removeOwnedVolume removes the volume name unless it is labelled for
-// another instance: never another instance's workspace data.
+// another instance or the engine does not say: never another instance's
+// workspace data.
 func (m *SandboxManager) removeOwnedVolume(ctx context.Context, name string) error {
 	if m.cfg.InstanceID != "" {
-		if insp, err := m.docker.InspectVolume(ctx, name); err == nil {
-			if ferr := m.foreignResource(kindPodVolume, name, insp.Labels); ferr != nil {
-				return ferr
-			}
+		insp, err := askOwner(ctx, m.docker.InspectVolume, name)
+		if err != nil {
+			err = lookFailed(kindPodVolume, name, err)
+		} else {
+			err = m.foreignResource(kindPodVolume, name, insp.Labels)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return m.docker.RemoveVolume(ctx, name)
@@ -129,15 +225,15 @@ func (m *SandboxManager) foreignImage(ctx context.Context, tag string) error {
 	if m.cfg.InstanceID == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectImage(ctx, tag)
+	insp, err := askOwner(ctx, m.docker.InspectImage, tag)
 	if err != nil {
-		return nil
+		return lookFailed(kindPodImage, tag, err)
 	}
 	return m.foreignResource(kindPodImage, tag, insp.Config.Labels)
 }
 
 // removeOwnedImage removes the image tag (forced) unless it is labelled for
-// another instance.
+// another instance or the engine does not say.
 func (m *SandboxManager) removeOwnedImage(ctx context.Context, tag string) error {
 	if err := m.foreignImage(ctx, tag); err != nil {
 		return err

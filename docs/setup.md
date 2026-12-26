@@ -960,12 +960,24 @@ restart Ratchet: that locks all Pods.
 reset, so the key of a deleted Pod that was unlocked stays in its memory until the Pod's
 auto-lock time is over or the server is restarted.
 
-A Pod whose containers or volume cannot be removed, as when the container engine is down, is
-kept with its workspace, files and chats: the volume is not touched while a container of the
+A Pod whose containers or volume cannot be removed, as when the container engine is down or
+does not say whose they are, is kept with its workspace, files and chats: the volume is not touched while a container of the
 Pod is left. If only its record in the database cannot be deleted, its data is gone, but it is
 still listed. The command names such Pods with the reason and ends with status `3`, and no Vault is
 reset: the old security keys are still enrolled and still work until a later run succeeds.
 Run it again when the cause is repaired.
+
+The command goes by the same instance id as the server (`RATCHET_INSTANCE_ID`, else
+`<data dir>/instance-id`), so run it with the server's settings. What another Ratchet has on the
+same container engine under the name of one of the Pods, as when the database is a copy of
+that one's, is left there and named in the output.
+
+The command makes no id. If there are encrypted Pods to delete and the data directory has no
+id, or one that cannot be read, it changes nothing and ends with status `1`: no server has run
+with that data directory, or it is the wrong one, so the command cannot tell the resources of
+this Ratchet from another's. Start the server once with these settings, or set
+`RATCHET_DATA_DIR` to the server's data directory, and run it again. With no encrypted Pods, it
+resets the keys without an id.
 
 ## Events left by a budget pause
 
@@ -1061,6 +1073,14 @@ and that pause ends.
   use or remove it. Containers are recreated, and the first instance to boot a
   Pod labels its new containers with its own id; another instance with the
   same Pod then gets that error until the first one stops the Pod.
+  Deleting a Pod leaves the other instance's resources, and removes the Pod's
+  own by their labels, also containers that were renamed. If one of its
+  containers or its volume cannot be removed, for example because the other
+  instance's container uses the volume, the Pod stays and the error names what
+  is in the way. The same goes if the engine does not answer whose a resource
+  is, for example because it is overloaded: Ratchet leaves it, and deleting or
+  resetting the Pod fails with the name of the resource. Try again when the
+  engine answers.
   After an upgrade from a version that did not label images, each Pod with
   extra packages rebuilds its image once, at its first use; this needs the
   package mirrors, and if it fails it is retried at the next use. Upgrade

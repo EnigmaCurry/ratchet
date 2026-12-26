@@ -927,7 +927,8 @@ func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, 
 		if !m.containerStopped(ctx, PodContainerName(pod)) {
 			return fmt.Errorf("remove container: %w", rerr)
 		}
-		if !errors.Is(rerr, ErrForeignInstance) {
+		// What was left because the engine did not say whose it is can be ours, and there.
+		if !errors.Is(rerr, ErrForeignInstance) && (!errors.Is(rerr, errOwnerUnknown) || m.containersGone(ctx, pod, nil)) {
 			rerr = nil
 		}
 	}
@@ -937,14 +938,17 @@ func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, 
 }
 
 // containersGone reports whether the engine knows no container any more that has pod's
-// name or one of these ids.
+// name or one of these ids, and no crypt helper of the Pod's; another instance's does not
+// count.
 func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids []string) bool {
 	for _, target := range append(ids, PodContainerName(pod)) {
 		if _, err := m.docker.InspectContainer(ctx, target); !errors.Is(err, ErrNotFound) {
 			return false
 		}
 	}
-	return true
+	helper := PodCryptHelperName(pod)
+	insp, err := m.docker.InspectContainer(ctx, helper)
+	return errors.Is(err, ErrNotFound) || err == nil && m.foreignResource(kindCryptHelper, helper, insp.Config.Labels) != nil
 }
 
 // clearRunningPod gives back pod's place in its owner's quota. Call it only for a

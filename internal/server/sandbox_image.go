@@ -101,7 +101,7 @@ func (s *Server) applyPodSandboxImageChange(ctx context.Context, before, after m
 			}
 			s.ClosePodPreviewTunnels(after.ID)
 			s.ClosePodCDPSessions(after.ID)
-			_ = s.deps.Sandbox.ResetPodVM(ctx, after)
+			s.tryResetPodVM(ctx, after, "after its image was changed")
 		}
 	}
 	s.publishPodVMStatus(ctx, after)

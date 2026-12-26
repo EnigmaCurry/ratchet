@@ -663,8 +663,8 @@ func (m *SandboxManager) measureVolumeUsage(ctx context.Context, pod model.Pod, 
 // retrying once on a name conflict (an AutoRemove still in progress).
 func (m *SandboxManager) createVolumeUsageHelper(ctx context.Context, name string, cfg ContainerCreateConfig) (string, error) {
 	for attempt := 0; ; attempt++ {
-		// Not another instance's measurement (backlog #135).
-		if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); errors.Is(err, ErrForeignInstance) {
+		// Not another instance's measurement (backlog #135), or what can be one.
+		if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); notOurs(err) {
 			return "", err
 		}
 		cid, err := m.docker.CreateContainer(ctx, name, cfg)

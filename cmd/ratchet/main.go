@@ -86,11 +86,10 @@ func main() {
 			log.Fatalf("ratchet: create data dir %q: %v", dir, err)
 		}
 	}
-	instanceID, err := config.EnsureInstanceID(cfg.DataDir, cfg.InstanceID)
+	cfg, err := cfg.WithInstanceID()
 	if err != nil {
 		log.Fatalf("ratchet: instance id: %v", err)
 	}
-	cfg.InstanceID = instanceID
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -445,7 +444,7 @@ func main() {
 					continue // see LockedAtStart
 				}
 				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
-					_ = sb.ResetPodVM(ctx, p)
+					stopBotlessPod(ctx, sb.ResetPodVM, p)
 					continue
 				}
 				_, _ = sb.PodStatus(ctx, p)
@@ -590,6 +589,14 @@ func subcommand(args []string, envFile *string) func(args []string) int {
 	return nil
 }
 
+// stopBotlessPod removes, with reset, the container of a Pod that has no bots when the server
+// starts. If that fails, the idle reaper does it, so the error is only logged.
+func stopBotlessPod(ctx context.Context, reset func(context.Context, model.Pod) error, pod model.Pod) {
+	if err := reset(ctx, pod); err != nil {
+		log.Printf("ratchet [WARN] Pod %q: its container could not be stopped at the start, though it has no bots: %s", pod.Slug, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+}
+
 // vaultResetPodsKept is the exit status of vault-reset when it could not remove some of the
 // Pods, or their rows. Others can be gone, so scripts/deploy.sh restarts the server then too.
 const vaultResetPodsKept = 3
@@ -629,6 +636,20 @@ func runVaultReset(args []string) int {
 		}
 		if targetUser == "" || p.OwnerUserID == targetUser || p.CreatedBy == targetUser {
 			encPods = append(encPods, p)
+		}
+	}
+
+	if len(encPods) > 0 {
+		cfg, err = cfg.WithExistingInstanceID()
+		if errors.Is(err, config.ErrNoInstanceID) {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: the data directory %q has no instance id: no Ratchet server has run with it, or it is the wrong one. "+
+				"So this command cannot tell the containers and volumes of its %d encrypted Pod(s) from those of another Ratchet on the same engine. Nothing was changed.\n"+
+				"Start the server once with these settings, or set RATCHET_DATA_DIR to the server's data directory, and run this again.\n", cfg.DataDir, len(encPods))
+			return 1
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: instance id: %v\nNothing was changed: without its id, this command cannot tell its own containers and volumes from those of another Ratchet on the same engine.\n", err)
+			return 1
 		}
 	}
 

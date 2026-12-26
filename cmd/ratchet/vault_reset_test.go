@@ -16,10 +16,20 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/store"
 )
 
+// emptyEngine is a container engine that has nothing.
+var emptyEngine http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/containers/json" {
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	http.NotFound(w, r)
+}
+
 // vault-reset says to restart a running server if it has deleted encrypted Pods.
 func TestVaultResetSaysToRestart(t *testing.T) {
 	cfg := fidoConfig(t)
-	engine := httptest.NewServer(http.NotFoundHandler())
+	t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
+	engine := httptest.NewServer(emptyEngine)
 	defer engine.Close()
 	t.Setenv("RATCHET_DOCKER_HOST", engine.URL) // comes before all others
 	if got := config.FromEnv().DockerHost; got != engine.URL {
@@ -62,7 +72,7 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/volumes/"):
 			_, _ = w.Write([]byte(`{"Name":"v","Labels":{}}`))
 		default:
-			http.NotFound(w, r)
+			emptyEngine(w, r)
 		}
 	}))
 	defer withSidecar.Close()
@@ -71,7 +81,7 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 			http.Error(w, `{"message":"driver failed"}`, http.StatusInternalServerError)
 			return
 		}
-		http.NotFound(w, r)
+		emptyEngine(w, r)
 	}))
 	defer engine.Close()
 	for name, tc := range map[string]struct {
@@ -86,6 +96,7 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stuck = "stuck"
 			fidoConfig(t)
+			t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
 			t.Setenv("RATCHET_DOCKER_HOST", tc.host)
 			cfg := config.FromEnv()
 			if cfg.DockerHost != tc.host {
@@ -159,7 +170,8 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 // "still there", and the next one finishes it.
 func TestVaultResetSaysWhatIsLeftOfAPod(t *testing.T) {
 	cfg := fidoConfig(t)
-	engine := httptest.NewServer(http.NotFoundHandler())
+	t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
+	engine := httptest.NewServer(emptyEngine)
 	defer engine.Close()
 	t.Setenv("RATCHET_DOCKER_HOST", engine.URL)
 	if got := config.FromEnv().DockerHost; got != engine.URL {
