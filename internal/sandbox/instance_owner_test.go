@@ -205,11 +205,28 @@ func TestTeardownLeavesOtherInstancesResources(t *testing.T) {
 		f.mu.Lock()
 		f.containers[PodCryptHelperName(pod)].labels[InstanceLabel] = "inst-b"
 		f.mu.Unlock()
-		if err := mustFreshManager(t, m).RemovePodResources(ctx, pod, true); err != nil {
+		// It has joined our Pod container, which the engine does not remove then: the
+		// Pod is not gone, and keeps its volume.
+		fresh := mustFreshManager(t, m)
+		err := fresh.RemovePodResources(ctx, pod, true)
+		if err == nil || !strings.Contains(err.Error(), "container "+PodContainerName(pod)+" is still there") || !errors.Is(err, ErrForeignInstance) {
+			t.Errorf("RemovePodResources with our container left: %v", err)
+		}
+		if !f.has(PodCryptHelperName(pod)) || !f.has(PodContainerName(pod)) || !f.volumes[PodVolumeName(pod)] {
+			t.Error("the other instance's crypt helper, our container or our volume was removed")
+		}
+		// One that has not is not in the way.
+		f.mu.Lock()
+		f.containers[PodCryptHelperName(pod)].pidMode = ""
+		f.mu.Unlock()
+		if err := fresh.RemovePodResources(ctx, pod, true); err != nil {
 			t.Fatalf("RemovePodResources: %v", err)
 		}
 		if !f.has(PodCryptHelperName(pod)) {
 			t.Error("the other instance's crypt helper was removed")
+		}
+		if f.has(PodContainerName(pod)) || f.volumes[PodVolumeName(pod)] {
+			t.Error("our container or volume was left")
 		}
 	}
 

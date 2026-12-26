@@ -33,10 +33,6 @@ func newLabelledEngine(t *testing.T, has map[string]string) *labelledEngine {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		path := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if r.URL.Path == "/containers/json" {
-			_, _ = w.Write([]byte("[]"))
-			return
-		}
 		if len(path) < 2 {
 			http.NotFound(w, r)
 			return
@@ -44,7 +40,7 @@ func newLabelledEngine(t *testing.T, has map[string]string) *labelledEngine {
 		key := path[0] + "/" + path[1]
 		id, there := e.has[key]
 		if !there {
-			http.NotFound(w, r)
+			emptyEngine(w, r)
 			return
 		}
 		if r.Method == http.MethodDelete {

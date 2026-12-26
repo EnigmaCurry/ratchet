@@ -1063,6 +1063,11 @@ and that pause ends.
   use or remove it. Containers are recreated, and the first instance to boot a
   Pod labels its new containers with its own id; another instance with the
   same Pod then gets that error until the first one stops the Pod.
+  Deleting a Pod leaves the other instance's resources, and removes the Pod's
+  own by their labels, also containers that were renamed. If one of its
+  containers or its volume cannot be removed, for example because the other
+  instance's container uses the volume, the Pod stays and the error names what
+  is in the way.
   After an upgrade from a version that did not label images, each Pod with
   extra packages rebuilds its image once, at its first use; this needs the
   package mirrors, and if it fails it is retried at the next use. Upgrade

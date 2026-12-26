@@ -3,6 +3,7 @@ package sandbox
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -5750,25 +5751,50 @@ func warnForeignLeft(pod model.Pod, err error) {
 }
 
 // removeResourcesLocked removes pod's containers, network and, if asked, volume.
-// Resources labelled for another instance are left, with a warning (backlog #135);
-// the rest is removed. It returns an error if a container or the volume of the Pod can still
-// be there; the volume is not touched before the containers are gone, so that a Pod which is
-// not removed keeps its files. A network alone runs and holds nothing. ctx is a
-// removalContext. Caller must hold ps.mu.
+// The Pod's containers are those that this process knows, those labelled as the Pod's and
+// this instance's, whatever their names are (ownLabelledContainers), and those with the Pod's
+// names. Resources labelled for another instance are left, with a warning (backlog #135), and
+// change nothing about the rest. It returns an error if a container or the volume of the Pod
+// can still be there; the volume is not touched before the containers are known to be gone, so
+// that a Pod which is not removed keeps its files. A network alone runs and holds nothing.
+// ctx is a removalContext. Caller must hold ps.mu.
 func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState, pod model.Pod, removeVolume bool) error {
-	cerr, ferr := m.dropContainerLocked(ctx, ps, pod), m.removePodFirewallLocked(ctx, ps, pod)
-	warnForeignLeft(pod, cerr)
-	warnForeignLeft(pod, ferr)
-	// The container of another instance can keep ours, or our volume, from being removed.
-	foreign := errors.Is(cerr, ErrForeignInstance) || errors.Is(ferr, ErrForeignInstance)
+	targets := []string{PodContainerName(pod), PodCryptHelperName(pod), PodFirewallContainerName(pod)}
+	targets = append(targets, m.podContainerIDs(ps, pod)...)
+	if ps.fwContainerID != "" {
+		targets = append(targets, ps.fwContainerID)
+	}
 	var left []error
-	if cerr != nil && !foreign && ps.containerID != "" { // perhaps under another name than the Pod's
+	labelled, err := m.ownLabelledContainers(ctx, pod)
+	if err != nil {
+		left = append(left, fmt.Errorf("list the Pod's containers: %w", err))
+	}
+	targets = slices.Concat(targets, labelled.helpers, labelled.pods, labelled.sidecars)
+
+	// In the order of removePodContainersLocked: the helpers first.
+	for _, id := range labelled.helpers {
+		_ = m.removeOwnedContainer(ctx, kindCryptHelper, id)
+	}
+	cerr := m.dropContainerLocked(ctx, ps, pod, labelled.pods...)
+	warnForeignLeft(pod, cerr)
+	warnForeignLeft(pod, m.removePodFirewallLocked(ctx, ps, pod))
+	for _, id := range labelled.sidecars {
+		_ = m.removeOwnedContainer(ctx, kindFirewall, id)
+	}
+
+	if cerr != nil && ps.containerID != "" { // perhaps under another name than the Pod's
 		left = append(left, cerr)
 	}
-	for kind, name := range map[string]string{kindPodContainer: PodContainerName(pod), kindCryptHelper: PodCryptHelperName(pod), kindFirewall: PodFirewallContainerName(pod)} {
-		if there, err := m.ownContainerThere(ctx, kind, name); err != nil {
-			left = append(left, fmt.Errorf("inspect %s: %w", name, err))
-		} else if there && !foreign {
+	there := map[string]bool{} // by id: a container can be in targets by its name too
+	for _, target := range targets {
+		insp, err := m.docker.InspectContainer(ctx, target)
+		switch {
+		case errors.Is(err, ErrNotFound):
+		case err != nil:
+			left = append(left, fmt.Errorf("inspect %s: %w", target, err))
+		case m.foreignResource(kindPodContainer, target, insp.Config.Labels) == nil && !there[insp.ID]:
+			there[insp.ID] = true
+			name := cmp.Or(strings.TrimPrefix(insp.Name, "/"), target)
 			left = append(left, fmt.Errorf("container %s is still there", name))
 		}
 	}
@@ -5779,22 +5805,72 @@ func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState
 		release := m.lockVolumeUsageForRemoval(ctx, pod)
 		err := m.removeOwnedVolume(ctx, PodVolumeName(pod))
 		release()
-		warnForeignLeft(pod, err)
-		if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrForeignInstance) && !foreign {
-			left = append(left, fmt.Errorf("remove volume: %w", err))
+		if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrForeignInstance) {
+			user, ours := m.foreignVolumeUser(ctx, PodVolumeName(pod))
+			if user != nil && !ours {
+				err = fmt.Errorf("volume %s, which has no instance label, is in use: %w", PodVolumeName(pod), user)
+			} else {
+				left = append(left, errors.Join(fmt.Errorf("remove volume: %w", err), user))
+			}
 		}
+		warnForeignLeft(pod, err)
 	}
 	return errors.Join(left...)
 }
 
-// ownContainerThere reports whether the engine has a container of that name that is not
-// another instance's.
-func (m *SandboxManager) ownContainerThere(ctx context.Context, kind, name string) (bool, error) {
-	insp, err := m.docker.InspectContainer(ctx, name)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
+// labelledContainers are ids of containers, by what they are to their Pod.
+type labelledContainers struct{ pods, helpers, sidecars []string }
+
+// ownLabelledContainers lists the containers, stopped ones too, that are labelled as this
+// instance's and pod's: unlike their names, which someone can change and another instance's
+// container can have then, that proves whose they are. Without an instance id nothing does,
+// and it asks the engine nothing.
+func (m *SandboxManager) ownLabelledContainers(ctx context.Context, pod model.Pod) (own labelledContainers, err error) {
+	key := podResourceKey(pod)
+	if m.cfg.InstanceID == "" || key == "" {
+		return own, nil
 	}
-	return err == nil && m.foreignResource(kind, name, insp.Config.Labels) == nil, err
+	list, err := m.docker.containersWith(ctx, "label", InstanceLabel+"="+m.cfg.InstanceID)
+	if err != nil {
+		return own, err
+	}
+	for _, c := range list {
+		switch {
+		case !m.ownsLabelled(c.Labels):
+		case c.Labels[podContainerLabel] == key:
+			own.pods = append(own.pods, c.ID)
+		case c.Labels["ratchet.pod"] != key:
+		case c.Labels["ratchet.role"] == cryptHelperRole:
+			own.helpers = append(own.helpers, c.ID)
+		case c.Labels["ratchet.role"] == firewallSidecarRole:
+			own.sidecars = append(own.sidecars, c.ID)
+		}
+	}
+	return own, nil
+}
+
+// foreignVolumeUser returns the foreignResourceError of a container of another instance that
+// has the volume, or nil if none is known to. ours reports whether the volume is labelled as
+// this instance's.
+func (m *SandboxManager) foreignVolumeUser(ctx context.Context, volume string) (user error, ours bool) {
+	if m.cfg.InstanceID == "" {
+		return nil, false
+	}
+	insp, err := m.docker.InspectVolume(ctx, volume)
+	if err != nil {
+		return nil, false
+	}
+	users, _ := m.docker.containersWith(ctx, "volume", volume)
+	for _, c := range users {
+		name := c.ID
+		if len(c.Names) > 0 {
+			name = strings.TrimPrefix(c.Names[0], "/")
+		}
+		if user = m.foreignResource("container", name, c.Labels); user != nil {
+			break
+		}
+	}
+	return user, m.ownsLabelled(insp.Labels)
 }
 
 // sweepLateCreatesLocked is for a Pod whose resources a delete just removed: if the

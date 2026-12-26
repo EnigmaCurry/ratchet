@@ -170,7 +170,7 @@ func FindOrphans(ctx context.Context, dc *DockerClient, instanceID string, pods 
 			}
 			if r.kind == "volume" {
 				unknown.total++
-				users, err := dc.containersWithVolume(ctx, r.name)
+				users, err := dc.containersWith(ctx, "volume", r.name)
 				if err != nil {
 					unknown.add(r.name, err)
 					continue
@@ -221,12 +221,13 @@ func (f *failures) err() error {
 	return fmt.Errorf("%d of %d %s, first %w", f.n, f.total, f.what, f.first)
 }
 
-// containersWithVolume lists the containers, stopped ones too, that have the volume.
-func (c *DockerClient) containersWithVolume(ctx context.Context, volume string) (out []ContainerSummary, err error) {
+// containersWith lists the containers, stopped ones too, that the engine's filter of that
+// name, as "volume" or "label", has for the value.
+func (c *DockerClient) containersWith(ctx context.Context, filter, value string) (out []ContainerSummary, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err // no request for each of the rest
 	}
-	filters, err := json.Marshal(map[string][]string{"volume": {volume}})
+	filters, err := json.Marshal(map[string][]string{filter: {value}})
 	if err != nil {
 		return nil, err
 	}

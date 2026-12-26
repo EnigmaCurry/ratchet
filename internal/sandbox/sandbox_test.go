@@ -806,10 +806,25 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 	}
 	if len(segs) == 2 && segs[1] == "json" && r.Method == http.MethodGet {
 		all := r.URL.Query().Get("filters") != `{"status":["running"]}`
+		var filters struct{ Label, Volume []string }
+		_ = json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters)
+		passes := func(c *fakeContainer) bool {
+			for _, l := range filters.Label {
+				if k, v, _ := strings.Cut(l, "="); c.labels[k] != v {
+					return false
+				}
+			}
+			for _, v := range filters.Volume {
+				if !slices.ContainsFunc(c.binds, func(b string) bool { return strings.HasPrefix(b, v+":") }) {
+					return false
+				}
+			}
+			return true
+		}
 		list := []map[string]any{}
 		f.mu.Lock()
 		for _, c := range f.containers {
-			if all || c.running {
+			if (all || c.running) && passes(c) {
 				list = append(list, map[string]any{"Id": c.id, "Names": []string{"/" + c.name}, "Labels": c.labels})
 			}
 		}

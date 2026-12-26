@@ -455,6 +455,9 @@ func parseNameserverAddrs(s string) []netip.Addr {
 	return addrs
 }
 
+// firewallSidecarRole is the sidecar's ratchet.role label.
+const firewallSidecarRole = "firewall"
+
 func (m *SandboxManager) bootFirewallSidecarLocked(
 	ctx context.Context,
 	ps *podState,
@@ -476,6 +479,7 @@ func (m *SandboxManager) bootFirewallSidecarLocked(
 		Entrypoint: []string{"sleep"},
 		Cmd:        []string{"infinity"},
 		User:       sandboxRootUserSpec,
+		Labels:     map[string]string{"ratchet.pod": podResourceKey(pod), "ratchet.role": firewallSidecarRole},
 		HostConfig: HostConfig{
 			Init:           rt.UseInit(),
 			NetworkMode:    netName,
