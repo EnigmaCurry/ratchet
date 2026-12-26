@@ -728,7 +728,15 @@ func TestDisablingAgain(t *testing.T) {
 // cutOff ends a request of member while its handler works.
 type cutOff struct {
 	model.Store
-	during func()
+	first, during func() // first: before they are read
+}
+
+func (s *cutOff) GetUser(ctx context.Context, id string) (model.User, error) {
+	if f := s.first; f != nil && id == "u-member" {
+		s.first = nil
+		f()
+	}
+	return s.Store.GetUser(ctx, id)
 }
 
 func (s *cutOff) ListSSHAuthorizedKeys(ctx context.Context, user string) ([]model.SSHAuthorizedKey, error) {
@@ -749,6 +757,14 @@ func TestDisabledDuringARequest(t *testing.T) {
 			t.Errorf("%d %s", code, body)
 		}
 		st.during = func() {}
+		e.disable("member", false)
+		if mode == "fido" {
+			e.login("member")
+		}
+		st.first = func() { e.disable("member", true) }
+		if code, body := e.do(e.header("member"), "GET", "/api/ssh/keys", ""); code != 403 {
+			t.Errorf("before they are read: %d %s", code, body)
+		}
 		if code, _ := e.do(e.header("boss"), "GET", "/api/ssh/keys", ""); code != 200 {
 			t.Errorf("another: %d", code)
 		}

@@ -63,10 +63,11 @@ func (o *openRequests) endAll(userID string) {
 func (s *Server) admitRequest(w http.ResponseWriter, r *http.Request, userID string, next http.HandlerFunc) {
 	ctx, done := s.openRequests.begin(r.Context(), userID)
 	defer done()
+	aw := &admittedWriter{ResponseWriter: w, ctx: ctx}
 	if s.deps.Store != nil {
 		u, err := model.FindUser(ctx, s.deps.Store, userID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) { // currentUser makes the row of a new user
-			s.writeStoreError(w, err)
+			s.writeStoreError(aw, err)
 			return
 		}
 		if u.Disabled {
@@ -78,7 +79,6 @@ func (s *Server) admitRequest(w http.ResponseWriter, r *http.Request, userID str
 			return
 		}
 	}
-	aw := &admittedWriter{ResponseWriter: w, ctx: ctx}
 	next(aw, r.WithContext(ctx))
 	if !aw.begun && aw.cutOff() {
 		aw.WriteHeader(http.StatusInternalServerError)
