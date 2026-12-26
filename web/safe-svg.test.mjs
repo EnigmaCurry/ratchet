@@ -195,18 +195,19 @@ test("the drawing's own style sheet becomes attributes", () => {
 test("style sheets that cost too much are left out, the drawing stays", () => {
   globalThis.CSSStyleSheet = StyleSheet;
   try {
-    const drawn = (rules, shapes, more = "") => sanitizeSVG(`<svg><style>${rules}</style>${more}${'<rect class="a" width="1"/>'.repeat(shapes)}</svg>`);
+    const drawn = (rules, shapes, deep = 0) => sanitizeSVG(`<svg><style>${rules}</style>${"<g>".repeat(deep)}${'<rect class="a" width="1"/>'.repeat(shapes)}${"</g>".repeat(deep)}</svg>`);
     const many = (n, rule) => Array.from({ length: n }, (_, i) => rule(i)).join("");
     // An ordinary large drawing: 60 classes, 2,000 shapes.
     assert.equal(drawn(many(60, (i) => `.${i ? "c" + i : "a"}{fill:red}`), 2000).match(/<rect width="1" fill="red">/g).length, 2000);
     // More than 500 rules are no trouble by themselves.
     assert.match(drawn(many(600, (i) => `.c${i}{fill:blue}`) + ".a{fill:red}", 3), /fill="red"/);
+    assert.match(drawn("g rect{fill:red}", 3, 5), /fill="red"/);
     for (const [what, out] of [
       ["500 rules for 1,000 shapes", drawn(many(500, (i) => `rect{fill:#${100000 + i}}`), 1000)],
       ["3,000 rules that name no shape", drawn(many(3000, () => ".zz{fill:red}") + ".a{fill:red}", 1000)],
       ["one with 3,000 selectors", drawn("a,".repeat(3000) + ".a{fill:red}", 1000)],
       ["one long value", drawn(`.a{font-family:${"x".repeat(5000)}}`, 1000)],
-      ["shapes deep in others", drawn(many(40, () => "g rect{fill:red}"), 500, "<g>".repeat(900) + "</g>".repeat(900))],
+      ["shapes deep in others", drawn(many(80, () => "g rect{fill:red}"), 500, 700)],
       [":has()", drawn("rect:has(a){fill:red}", 1)],
     ]) {
       assert.doesNotMatch(out, /fill=|font-family=/, what);
