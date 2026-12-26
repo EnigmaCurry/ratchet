@@ -15,6 +15,11 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// The tests do not wait as long between the tries of askOwner.
+var realOwnerAskWaits = ownerAskWaits
+
+func init() { ownerAskWaits = []time.Duration{time.Millisecond, time.Millisecond} }
+
 // unknownOwner is an encrypted, running Pod on an engine that can fail to inspect.
 type unknownOwner struct {
 	m    *SandboxManager // inst-a

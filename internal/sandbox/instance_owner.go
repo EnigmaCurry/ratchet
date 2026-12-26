@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"syscall"
+	"time"
 )
 
 // ErrForeignInstance marks a Pod resource (container, network, volume or derived image)
@@ -53,6 +56,45 @@ func lookFailed(kind, name string, err error) error {
 	return &ownerUnknownError{kind: kind, name: name, err: err}
 }
 
+// ownerAskWaits are the pauses before each further try of askOwner. A variable for tests.
+var ownerAskWaits = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}
+
+// askOwner is inspect(ctx, name) for a decision that needs an answer (lookFailed): a hiccup of the
+// engine must not make a boot or a delete fail. It tries again after ownerAskWaits, only if the
+// engine answered with a server error or dropped the connection. One that did not answer in
+// time has had its time, and would keep whoever holds the Pod for as long again. It ends
+// with ctx, also during a pause.
+func askOwner[T any](ctx context.Context, inspect func(context.Context, string) (T, error), name string) (T, error) {
+	v, err := inspect(ctx, name)
+	for _, wait := range ownerAskWaits {
+		if !engineHiccup(err) {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return v, fmt.Errorf("%w (%v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+		v, err = inspect(ctx, name)
+	}
+	return v, err
+}
+
+// engineHiccup reports whether err is a server error of the engine's that does not say that the
+// thing is not there, or a connection that it dropped.
+func engineHiccup(err error) bool {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var answer *DockerError
+	if errors.As(err, &answer) {
+		return answer.Status >= 500
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // notOurs reports whether err is that a resource is another instance's, or that nobody knows
 // whose it is: it was not touched.
 func notOurs(err error) bool {
@@ -95,7 +137,7 @@ func (m *SandboxManager) foreignContainer(ctx context.Context, kind, name string
 	if m.cfg.InstanceID == "" || name == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, name)
+	insp, err := askOwner(ctx, m.docker.InspectContainer, name)
 	if err != nil {
 		return lookFailed(kind, name, err)
 	}
@@ -142,7 +184,7 @@ func (m *SandboxManager) foreignNetwork(ctx context.Context, name string) error 
 	if m.cfg.InstanceID == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectNetwork(ctx, name)
+	insp, err := askOwner(ctx, m.docker.InspectNetwork, name)
 	if err != nil {
 		return lookFailed(kindPodNetwork, name, err)
 	}
@@ -163,7 +205,7 @@ func (m *SandboxManager) removeOwnedNetwork(ctx context.Context, name string) er
 // workspace data.
 func (m *SandboxManager) removeOwnedVolume(ctx context.Context, name string) error {
 	if m.cfg.InstanceID != "" {
-		insp, err := m.docker.InspectVolume(ctx, name)
+		insp, err := askOwner(ctx, m.docker.InspectVolume, name)
 		if err != nil {
 			err = lookFailed(kindPodVolume, name, err)
 		} else {
@@ -181,7 +223,7 @@ func (m *SandboxManager) foreignImage(ctx context.Context, tag string) error {
 	if m.cfg.InstanceID == "" {
 		return nil
 	}
-	insp, err := m.docker.InspectImage(ctx, tag)
+	insp, err := askOwner(ctx, m.docker.InspectImage, tag)
 	if err != nil {
 		return lookFailed(kindPodImage, tag, err)
 	}
