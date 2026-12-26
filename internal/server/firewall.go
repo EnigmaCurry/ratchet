@@ -258,6 +258,10 @@ func firewallErrorStatus(err error) int {
 func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -302,7 +306,9 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 
 	applied, err := s.applyFirewallWrite(r.Context(), updated, write)
 	if err != nil {
-		writeError(w, firewallErrorStatus(err), fmt.Sprintf("failed to apply pod firewall: %v", err))
+		if s.stillOwnerOrAnswer(w, r, u.ID, pod.ID) {
+			writeError(w, firewallErrorStatus(err), fmt.Sprintf("failed to apply pod firewall: %v", err))
+		}
 		return
 	}
 

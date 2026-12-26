@@ -646,7 +646,10 @@ func TestStage2R2Regression_AccountLLMUpdatedSSEScopedToOwnerAndLiveGrantees(t *
 		n := 0
 		for {
 			select {
-			case ev := <-ch:
+			case ev, open := <-ch:
+				if !open {
+					return n
+				}
 				if ev.Type == "account_llm_updated" {
 					n++
 				}
@@ -709,14 +712,20 @@ func TestStage2R2Regression_AccountLLMUpdatedSSEScopedToOwnerAndLiveGrantees(t *
 	}
 
 	// Case C: Disabling/re-enabling grantor notifies grantor + live grantees ONLY, never bystander.
+	// The disabling itself closes the grantor's stream.
 	if rec := doAsUser(t, srv, superAdmin.ID, http.MethodPut, "/api/admin/users/"+owner.ID, map[string]any{"disabled": true}); rec.Code != http.StatusOK {
 		t.Fatalf("disable owner: %d %s", rec.Code, rec.Body.String())
 	}
+	if n := drainCount(ownerCh); n != 0 {
+		t.Fatalf("the disabled owner got %d events", n)
+	}
+	_, ownerCh, unsubOwner = hub.SubscribeClientWithRole(owner.ID, false)
+	defer unsubOwner()
 	if rec := doAsUser(t, srv, superAdmin.ID, http.MethodPut, "/api/admin/users/"+owner.ID, map[string]any{"disabled": false}); rec.Code != http.StatusOK {
 		t.Fatalf("re-enable owner: %d %s", rec.Code, rec.Body.String())
 	}
-	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 2 || g != 2 || b != 0 {
-		t.Fatalf("Case C (grantor disable/enable): got owner=%d grantee=%d bystander=%d, want 2/2/0", o, g, b)
+	if o, g, b := drainCount(ownerCh), drainCount(granteeCh), drainCount(bystanderCh); o != 1 || g != 2 || b != 0 {
+		t.Fatalf("Case C (grantor disable/enable): got owner=%d grantee=%d bystander=%d, want 1/2/0", o, g, b)
 	}
 
 	// Deleting the shared endpoint notifies owner + live grantee ONLY, never bystander.

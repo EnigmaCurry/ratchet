@@ -37,6 +37,9 @@ func newPushStore(t *testing.T) *store.SQLiteStore {
 	}
 	sealWithTestKey(t, st)
 	t.Cleanup(func() { st.Close() })
+	if _, err := st.EnsureUser(t.Context(), testUser, testUser, ""); err != nil { // as the page does first
+		t.Fatal(err)
+	}
 	return st
 }
 

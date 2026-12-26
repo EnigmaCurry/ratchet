@@ -279,7 +279,11 @@ func (p *previewProxy) sessionValid(ctx context.Context, sess previewSession) bo
 // authenticate finds a valid preview session on the request for exactly this
 // Pod and port. Either cookie will do; when both are valid (the same-site
 // layout sends both) the iframe session wins.
-func (p *previewProxy) authenticate(r *http.Request, pod model.Pod, port int) (previewSession, bool) {
+//
+// The request is registered in openRequests before its user is checked, as in admitRequest,
+// which preview hosts never reach: a tunnel that is opened after the user's were closed is
+// found by nobody. It goes on with ctx, and the caller calls done.
+func (p *previewProxy) authenticate(r *http.Request, pod model.Pod, port int) (_ previewSession, ctx context.Context, done func(), ok bool) {
 	for _, name := range []string{previewCookieIframe, previewCookieTab} {
 		c, err := r.Cookie(name)
 		if err != nil {
@@ -289,13 +293,15 @@ func (p *previewProxy) authenticate(r *http.Request, pod model.Pod, port int) (p
 		if !ok || sess.podID != pod.ID || sess.port != port {
 			continue
 		}
-		if !p.sessionValid(r.Context(), sess) {
+		ctx, done := p.s.openRequests.begin(r.Context(), sess.userID)
+		if !p.sessionValid(ctx, sess) {
+			done()
 			p.auth.drop(hash)
 			continue
 		}
-		return sess, true
+		return sess, ctx, done, true
 	}
-	return previewSession{}, false
+	return previewSession{}, nil, nil, false
 }
 
 func (p *previewProxy) podLockedOrMissing(ctx context.Context, podID string) bool {
@@ -462,11 +468,12 @@ func (p *previewProxy) serveEnter(w http.ResponseWriter, r *http.Request, pod mo
 			p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
 			return
 		}
-		sess, authed := p.authenticate(r, pod, target.port)
+		sess, _, done, authed := p.authenticate(r, pod, target.port)
 		if !authed {
 			p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
 			return
 		}
+		defer done()
 		if p.s.isPodLocked(pod) {
 			p.auth.dropPod(pod.ID)
 			p.tunnels.closePod(pod.ID)

@@ -131,7 +131,7 @@ func (s *Server) ClosePodSSHSessions(podID string) {
 
 // authenticateSSHClient validates an Authorization: Bearer <client_id>.<client_secret>
 // header against the stored SHA-256 secret hash, updating last_used_at on
-// success. It writes a 401 and returns false on failure.
+// success. It writes a 401, or a 403 if the user is disabled, and returns false on failure.
 func (s *Server) authenticateSSHClient(w http.ResponseWriter, r *http.Request) (*model.SSHClient, bool) {
 	auth := r.Header.Get("Authorization")
 	const prefix = "Bearer "
@@ -156,6 +156,9 @@ func (s *Server) authenticateSSHClient(w http.ResponseWriter, r *http.Request) (
 	}
 	if subtle.ConstantTimeCompare([]byte(sha256Hex(clientSecret)), []byte(client.SecretHash)) != 1 {
 		writeError(w, http.StatusUnauthorized, "invalid ssh client credentials")
+		return nil, false
+	}
+	if !s.requireActiveOwner(w, r, client.UserID) {
 		return nil, false
 	}
 	_ = s.deps.Store.TouchSSHClient(r.Context(), client.ID, time.Now().UTC())
@@ -411,6 +414,9 @@ func (s *Server) handleSSHClientRegister(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		s.sshRateLimit.record(ip)
 		writeError(w, http.StatusUnauthorized, "invalid or expired pairing code")
+		return
+	}
+	if !s.requireActiveOwner(w, r, pc.UserID) {
 		return
 	}
 
@@ -701,6 +707,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.admitRequest(w, r, client.UserID, func(w http.ResponseWriter, r *http.Request) {
+		s.connectPodSSH(w, r, client)
+	})
+}
+
+func (s *Server) connectPodSSH(w http.ResponseWriter, r *http.Request, client *model.SSHClient) {
 	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)

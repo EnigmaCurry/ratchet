@@ -48,6 +48,7 @@ type EventHub struct {
 	subs      map[chan model.SSEEvent]*hubSubscriber
 	presence  map[string]*presenceSlot // clientID -> focused-view slot
 	podAccess func(userID, podID string) bool
+	disabled  map[string]bool // users who get nothing; see SetUserDisabled
 }
 
 // NewEventHub creates an empty EventHub.
@@ -55,6 +56,7 @@ func NewEventHub() *EventHub {
 	return &EventHub{
 		subs:     make(map[chan model.SSEEvent]*hubSubscriber),
 		presence: make(map[string]*presenceSlot),
+		disabled: make(map[string]bool),
 	}
 }
 
@@ -64,6 +66,25 @@ func (h *EventHub) SetPodAccessChecker(fn func(userID, podID string) bool) {
 	h.mu.Lock()
 	h.podAccess = fn
 	h.mu.Unlock()
+}
+
+// SetUserDisabled closes the streams of a user who was disabled. Until they are enabled
+// again no event is for them, not even on a stream that is opened after this. The hub keeps
+// that in memory, so that it need not ask the store for each event; it does not know who
+// was disabled before the server started, whom the server lets open none.
+func (h *EventHub) SetUserDisabled(userID string, disabled bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !disabled {
+		delete(h.disabled, userID)
+		return
+	}
+	h.disabled[userID] = true
+	for _, sub := range h.subs {
+		if sub.userID == userID {
+			h.evictLocked(sub)
+		}
+	}
 }
 
 // Publish fans the event out to every authorized subscriber without blocking.
@@ -128,7 +149,7 @@ func (h *EventHub) Publish(ev model.SSEEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, sub := range eligible {
-		if _, stillOpen := h.subs[sub.ch]; !stillOpen {
+		if _, stillOpen := h.subs[sub.ch]; !stillOpen || h.disabled[sub.userID] {
 			continue
 		}
 		if delta {

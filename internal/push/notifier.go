@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -62,6 +63,8 @@ type Notifier struct {
 
 	backoff []time.Duration // retry delays (injectable for fast unit tests)
 }
+
+var errUserInactive = errors.New("push: the user of this device is disabled")
 
 type pushJob struct {
 	device  model.PushDevice
@@ -157,6 +160,9 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 		if len(allowedUsers) > 0 && !allowedUsers[dev.User] {
 			continue
 		}
+		if !n.userActive(ctx, dev.User) {
+			continue
+		}
 		prefs := model.DefaultPushPreferences()
 		if us, err := n.store.GetUserSettings(ctx, dev.User); err == nil && us != nil {
 			prefs = model.NormalizePushPreferences(us.PushPrefsJSON)
@@ -193,7 +199,7 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 // carries no bot or Pod identifiers.
 func (n *Notifier) NotifyUserEvent(ctx context.Context, userID string, payload model.PushPayload) {
 	userID = strings.TrimSpace(userID)
-	if n.store == nil || userID == "" {
+	if n.store == nil || userID == "" || !n.userActive(ctx, userID) {
 		return
 	}
 	prefs := model.DefaultPushPreferences()
@@ -238,6 +244,12 @@ func (n *Notifier) NotifyUserEvent(ctx context.Context, userID string, payload m
 		}
 		n.enqueue(pushJob{device: dev, payload: payload})
 	}
+}
+
+// userActive reports whether userID may be told anything: they exist and are not disabled.
+func (n *Notifier) userActive(ctx context.Context, userID string) bool {
+	u, err := model.FindUser(ctx, n.store, userID)
+	return err == nil && !u.Disabled
 }
 
 type userPresenceChecker interface {
@@ -432,6 +444,10 @@ func (n *Notifier) sendOne(ctx context.Context, device model.PushDevice, payload
 			}
 		}
 		retryAfter = 0
+		// They can have been disabled while this waited, in the queue or for another attempt.
+		if !n.userActive(ctx, device.User) {
+			return errUserInactive
+		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, pushTimeout)
 		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodPost, device.Endpoint, bytes.NewReader(ct))

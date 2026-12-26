@@ -946,6 +946,12 @@ type cdpTestEnv struct {
 
 func newCDPTestEnv(t *testing.T, authMode, previewDomain string) *cdpTestEnv {
 	t.Helper()
+	return newCDPTestEnvWith(t, authMode, previewDomain, nil)
+}
+
+// newCDPTestEnvWith is newCDPTestEnv with another store in front of the server's.
+func newCDPTestEnvWith(t *testing.T, authMode, previewDomain string, wrap func(*store.SQLiteStore) model.Store) *cdpTestEnv {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -1025,9 +1031,13 @@ func newCDPTestEnv(t *testing.T, authMode, previewDomain string) *cdpTestEnv {
 		mw = auth.DevMiddleware(previewTestUser)
 	}
 
+	var seen model.Store = st
+	if wrap != nil {
+		seen = wrap(st)
+	}
 	e.srv = server.New(server.Deps{
 		Cfg:             cfg,
-		Store:           st,
+		Store:           seen,
 		Sandbox:         sb,
 		Vault:           vt,
 		Hub:             hub,
@@ -1717,6 +1727,85 @@ func (l *scriptedPreviewLLM) CompleteStream(_ context.Context, req model.ChatReq
 		Content:      "Opened live preview and captured exact mobile screenshot.",
 		FinishReason: "stop",
 	}, nil
+}
+
+func TestPreviewCDPEndsWhenTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"dev", "fido"} { // to the server, dev is as proxy: there is no login session
+		t.Run(mode, func(t *testing.T) {
+			e := newCDPTestEnv(t, mode, "")
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "another", Role: model.UserRoleAdmin}); err != nil {
+				t.Fatal(err)
+			}
+			pod := e.createPod("alpha", e.userID, false)
+			e.sb.attachFakeBrowser(pod, newFakeCDPBrowser(t))
+			ws, code, _ := e.dialCDPWS(pod.ID, "port=3000", previewMainOrigin)
+			if code != http.StatusSwitchingProtocols {
+				t.Fatalf("WS upgrade = %d", code)
+			}
+			defer ws.close()
+			readWSUntilType(t, ws, "status", func(m map[string]any) bool { return m["status"] == "live" })
+			if rr := e.doMain(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`); rr.Code != http.StatusOK {
+				t.Fatalf("disable: %d %s", rr.Code, rr.Body)
+			}
+			_ = ws.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.Copy(io.Discard, ws.br); err != nil {
+				t.Errorf("the viewer is still open: %v", err)
+			}
+			if again, code, _ := e.dialCDPWS(pod.ID, "port=3000", previewMainOrigin); again != nil || (code != http.StatusForbidden && code != http.StatusUnauthorized) {
+				t.Errorf("a new viewer: %d", code)
+			}
+		})
+	}
+}
+
+// ownerSteps calls after once, after the next check of who owns a Pod.
+type ownerSteps struct {
+	*store.SQLiteStore
+	after atomic.Pointer[func()]
+}
+
+func (s *ownerSteps) CheckPodAccess(ctx context.Context, userID, podID string, role model.PodRole) (bool, error) {
+	ok, err := s.SQLiteStore.CheckPodAccess(ctx, userID, podID, role)
+	if f := s.after.Swap(nil); f != nil {
+		(*f)()
+	}
+	return ok, err
+}
+
+// The user is disabled after they were checked, and before there is a viewer or a browser
+// session that could be closed.
+func TestPreviewCDPThatOpensWhileTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"dev", "fido"} {
+		t.Run(mode, func(t *testing.T) {
+			st := &ownerSteps{}
+			e := newCDPTestEnvWith(t, mode, "", func(real *store.SQLiteStore) model.Store { st.SQLiteStore = real; return st })
+			e.srv.SetPreviewCDPIdleGrace(20 * time.Millisecond)
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "another", Role: model.UserRoleAdmin}); err != nil {
+				t.Fatal(err)
+			}
+			pod := e.createPod("alpha", e.userID, false)
+			e.sb.attachFakeBrowser(pod, newFakeCDPBrowser(t))
+			disable := func() {
+				if rr := e.doMain(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`); rr.Code != http.StatusOK {
+					t.Errorf("disable: %d %s", rr.Code, rr.Body)
+				}
+			}
+			st.after.Store(&disable)
+			ws, code, _ := e.dialCDPWS(pod.ID, "port=3000", previewMainOrigin)
+			if ws == nil {
+				if code != http.StatusForbidden {
+					t.Errorf("answered %d", code)
+				}
+			} else {
+				defer ws.close()
+				_ = ws.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				if _, err := io.Copy(io.Discard, ws.br); err != nil {
+					t.Errorf("still open: %v", err)
+				}
+			}
+			waitUntil(t, 5*time.Second, func() bool { return e.srv.OpenRequests() == 0 }, "the viewer to end")
+		})
+	}
 }
 
 func TestPreviewCDPFullBotTurnEndToEndAndResetDeleteTeardown(t *testing.T) {

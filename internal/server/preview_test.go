@@ -102,6 +102,12 @@ const previewMainOrigin = "https://ratchet.test"
 // real login session, whose cookie main-host requests carry.
 func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 	t.Helper()
+	return newPreviewEnvWith(t, authMode, nil)
+}
+
+// newPreviewEnvWith is newPreviewEnv with another store in front of the real one.
+func newPreviewEnvWith(t *testing.T, authMode string, wrap func(*store.SQLiteStore) model.Store) *previewEnv {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -144,9 +150,13 @@ func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 	default:
 		mw = auth.DevMiddleware(previewTestUser)
 	}
+	var seen model.Store = st
+	if wrap != nil {
+		seen = wrap(st)
+	}
 	e.srv = server.New(server.Deps{
 		Cfg:             cfg,
-		Store:           st,
+		Store:           seen,
 		Sandbox:         e.sb,
 		Vault:           e.vt,
 		AuthMiddleware:  mw,
@@ -479,6 +489,107 @@ func TestPreviewEndsWhenTheUserIsDisabled(t *testing.T) {
 		t.Fatalf("disable user: %v", err)
 	}
 	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+}
+
+// Nor does a preview that is open, such as the WebSocket of an app, outlive it.
+func TestOpenPreviewEndsWhenTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"proxy", "fido"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newPreviewEnv(t, mode)
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "other@localhost", Role: model.UserRoleAdmin}); err != nil {
+				t.Fatal(err)
+			}
+			pod, key := e.pod("alpha", e.userID)
+			e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+			session := e.open(pod, 3000, "iframe")
+			body := openStream(t, e, previewHost(3000, key), session)
+			if rr := e.main(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`, e.login); rr.Code != http.StatusOK {
+				t.Fatalf("disable: %d %s", rr.Code, rr.Body)
+			}
+			wantStreamEnds(t, body, "disabling the user")
+			wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+		})
+	}
+}
+
+// previewSteps calls at before the nth answer about a Pod by its preview key, and with 0
+// before one about who owns it, which is the last check of a session.
+type previewSteps struct {
+	*store.SQLiteStore
+	mu sync.Mutex
+	n  int
+	at func(n int)
+}
+
+func (s *previewSteps) GetPodByPreviewKey(ctx context.Context, key string) (model.Pod, error) {
+	pod, err := s.SQLiteStore.GetPodByPreviewKey(ctx, key)
+	s.mu.Lock()
+	s.n++
+	n, at := s.n, s.at
+	s.mu.Unlock()
+	if at != nil {
+		at(n)
+	}
+	return pod, err
+}
+
+func (s *previewSteps) CheckPodAccess(ctx context.Context, userID, podID string, role model.PodRole) (bool, error) {
+	ok, err := s.SQLiteStore.CheckPodAccess(ctx, userID, podID, role)
+	s.mu.Lock()
+	at := s.at
+	s.mu.Unlock()
+	if at != nil {
+		at(0)
+	}
+	return ok, err
+}
+
+// The user is disabled while a preview opens: before or as they are checked, or after that and
+// before the tunnel into the Pod is made, when closing the Pod's tunnels finds none.
+func TestPreviewThatOpensWhileTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"proxy", "fido"} {
+		for _, at := range []int{1, 0, 2} {
+			t.Run(fmt.Sprint(mode, at), func(t *testing.T) {
+				st := &previewSteps{}
+				e := newPreviewEnvWith(t, mode, func(real *store.SQLiteStore) model.Store { st.SQLiteStore = real; return st })
+				if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "other@localhost", Role: model.UserRoleAdmin}); err != nil {
+					t.Fatal(err)
+				}
+				pod, key := e.pod("alpha", e.userID)
+				e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+				session := e.open(pod, 3000, "iframe")
+				disabled := make(chan struct{})
+				var once sync.Once
+				st.mu.Lock()
+				st.n, st.at = 0, func(n int) {
+					if n != at {
+						return
+					}
+					once.Do(func() {
+						if rr := e.main(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`, e.login); rr.Code != http.StatusOK {
+							t.Errorf("disable: %d %s", rr.Code, rr.Body)
+						}
+						close(disabled)
+					})
+				}
+				st.mu.Unlock()
+				conn, br := previewRaw(t, e, "GET /events HTTP/1.1\r\nHost: "+previewHost(3000, key)+"\r\n"+cookieHeader(session)+"\r\n")
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				<-disabled
+				if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+					t.Errorf("answered %d and still open: %v", resp.StatusCode, err)
+				}
+				if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Ratchet-Preview-Error") != "auth_required" {
+					t.Errorf("answered %d", resp.StatusCode)
+				}
+				waitUntil(t, 5*time.Second, func() bool { return e.srv.OpenRequests() == 0 }, "the request to be forgotten")
+			})
+		}
+	}
 }
 
 func TestPreviewTicketRules(t *testing.T) {

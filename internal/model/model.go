@@ -180,6 +180,19 @@ func (u User) IsAdmin() bool {
 	return !u.Disabled && strings.EqualFold(strings.TrimSpace(u.Role), UserRoleAdmin)
 }
 
+// FindUser returns the user whom a login or a paired device names: by ID or, as with a proxy
+// that knows only that, by username.
+func FindUser(ctx context.Context, st interface {
+	GetUser(ctx context.Context, id string) (User, error)
+	GetUserByUsername(ctx context.Context, username string) (User, error)
+}, name string) (User, error) {
+	u, err := st.GetUser(ctx, name)
+	if errors.Is(err, ErrNotFound) {
+		return st.GetUserByUsername(ctx, name)
+	}
+	return u, err
+}
+
 // PodMember records a user's membership and role on a Pod.
 // In single-owner Pods (current branch), creating a Pod inserts one "owner" row;
 // future multi-user Pod sharing adds additional members without changing ACL checks.

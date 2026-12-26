@@ -111,6 +111,9 @@ type Server struct {
 
 	firewallWrites firewallWrites
 
+	openRequests openRequests
+	userAccessMu sync.Mutex // held while applyUserAccess applies the user as stored
+
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
@@ -456,7 +459,7 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	protected := s.deps.AuthMiddleware(s.csrfGuard(authed))
+	protected := s.deps.AuthMiddleware(s.csrfGuard(s.admitUsers(authed)))
 	s.mux.Handle("/", protected)
 }
 
@@ -1042,6 +1045,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "event hub unavailable")
 		return
 	}
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1051,7 +1058,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	var clientID string
 	var ch <-chan model.SSEEvent
 	var unsub func()
-	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	if roleSub, ok := s.deps.Presence.(interface {
 		SubscribeClientWithRole(userID string, isAdmin bool) (string, <-chan model.SSEEvent, func())
 	}); ok {
@@ -1081,7 +1087,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, "event: ping\ndata: {}\n\n")
 			flusher.Flush()
 		case ev, open := <-ch:
-			if !open {
+			if !open || r.Context().Err() != nil { // what is left in ch is no longer for them
 				return
 			}
 			s.completeEvent(&ev)
@@ -2077,7 +2083,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
 					failure = "the other settings were saved, but the firewall policy was not applied"
 				}
-				writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("%s: %v", failure, ferr))
+				if s.stillOwnerOrAnswer(w, r, u.ID, updated.ID) {
+					writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("%s: %v", failure, ferr))
+				}
 				return
 			}
 		}
@@ -2127,19 +2135,28 @@ func (s *Server) publishSavedPod(ctx context.Context, pod model.Pod) {
 	}
 }
 
+// stillOwnerOrAnswer is stillOwner before an answer with the engine's words: it can have
+// taken long, and they are for the Pod's owner only. Another is answered here.
+func (s *Server) stillOwnerOrAnswer(w http.ResponseWriter, r *http.Request, userID, podID string) bool {
+	err := s.stillOwner(context.WithoutCancel(r.Context()), userID, podID)
+	var lost *accessLostError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &lost):
+		writeError(w, lost.status, lost.text)
+	default:
+		s.writeStoreError(w, err)
+	}
+	return false
+}
+
 // writeStoredLimitsError is writeLimitsError for limits that are stored. firewallErr is the
 // error of the firewall policy of the same request, if that was not applied either.
 // The other windows are shown what is stored.
 func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err, firewallErr error) {
 	s.publishSavedPod(r.Context(), pod)
-	// The engine can have taken long, and its words are for the Pod's owner only.
-	if oerr := s.stillOwner(context.WithoutCancel(r.Context()), userID, pod.ID); oerr != nil {
-		var lost *accessLostError
-		if errors.As(oerr, &lost) {
-			writeError(w, lost.status, lost.text)
-		} else {
-			s.writeStoreError(w, oerr)
-		}
+	if !s.stillOwnerOrAnswer(w, r, userID, pod.ID) {
 		return
 	}
 	before := "everything was saved, but the limits were not applied: "
