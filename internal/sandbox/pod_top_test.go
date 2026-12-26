@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -81,8 +80,10 @@ func TestSlowTopHoldsUpNothing(t *testing.T) {
 	}
 }
 
-// TestTopOfAContainerReplacedMeanwhile: what was listed is not told as of the new container.
+// TestTopOfAContainerReplacedMeanwhile: what was listed is not told as of the new container. It is
+// replaced here without ps.mu being free in between, so the Pod is never seen stopped.
 func TestTopOfAContainerReplacedMeanwhile(t *testing.T) {
+	ctx := context.Background()
 	for _, removed := range []bool{false, true} {
 		h := newBootHarness(t)
 		h.g.gated = false
@@ -91,7 +92,7 @@ func TestTopOfAContainerReplacedMeanwhile(t *testing.T) {
 		slowTopScript(h.f, running, hold)
 		top := make(chan model.PodVMStatus, 1)
 		go func() {
-			st, err := h.m.PodTop(context.Background(), h.pod)
+			st, err := h.m.PodTop(ctx, h.pod)
 			if err != nil {
 				t.Error(err)
 			}
@@ -100,23 +101,24 @@ func TestTopOfAContainerReplacedMeanwhile(t *testing.T) {
 		<-running
 		want := ""
 		if removed {
-			if err := h.m.ResetPodVM(context.Background(), h.pod); err != nil {
+			if err := h.m.ResetPodVM(ctx, h.pod); err != nil {
 				t.Fatal(err)
 			}
-		} else if want = h.start(); want == old {
-			t.Fatal("not replaced")
-		}
-		var once sync.Once
-		release := func() { once.Do(func() { close(hold) }) }
-		release()
-		st := <-top
-		if !removed && st.State == "reaped" { // told between the removal and the start of the new one
-			var err error
-			if st, err = h.m.PodTop(context.Background(), h.pod); err != nil {
-				t.Error(err)
+		} else {
+			ps := h.m.getPodState(podKey(h.pod))
+			lctx, unlock := ps.lock(ctx)
+			err := h.m.removePodContainersLocked(lctx, ps, h.pod)
+			if err == nil {
+				ps.containerID = ""
+				want, err = h.m.ensureLocked(lctx, ps, h.pod)
+			}
+			unlock()
+			if err != nil || want == old {
+				t.Fatalf("container %q, %v", want, err)
 			}
 		}
-		if st.ContainerID != want || (st.State == "reaped") != removed {
+		close(hold)
+		if st := <-top; st.ContainerID != want || (st.State == "reaped") != removed {
 			t.Errorf("removed %v: %+v, want container %q", removed, st, want)
 		}
 	}
