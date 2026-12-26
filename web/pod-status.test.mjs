@@ -15,8 +15,21 @@ const code = [
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
 
+const esc = vm.runInNewContext(`${slice("const ESC_MAP = ", "function num(")}; esc`);
+
+// element is one with the innerHTML of a browser, which has quotes in a text as they are.
+function element() {
+  let html = "";
+  const unquoted = (text) => text.replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'");
+  return {
+    get innerHTML() { return html; },
+    set innerHTML(to) { html = to.replace(/(^|>)[^<]+/g, unquoted); },
+    get textContent() { return unquoted(html.replace(/<[^>]*>/g, "")).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"); },
+  };
+}
+
 function page(pods = [], more = "") {
-  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc: String, escAttr: String, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
+  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc, escAttr: esc, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
   for (const name of ["RUNNING", "IDLE", "LOCKED", "UNLOCKED"]) p[`POD_${name}_EMOJI`] = name;
   p.handlePodVMStatus = (ev) => {
     p.told.push(ev);
@@ -112,7 +125,7 @@ function open(status, { live = true, tab = false } = {}) {
   const p = page([pod], "0");
   const els = {};
   const cells = [];
-  for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = { innerHTML: "" };
+  for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = element();
   const pane = { dataset: {} };
   const root = { querySelector: (sel) => (tab && (!sel.includes("[data-last-known]") || pane.dataset.lastKnown) ? pane : null) };
   Object.assign(p, {
@@ -537,4 +550,25 @@ test("a paused live top gets one list from after a kill by itself", async () => 
   r.timers[0]();
   await settle();
   assert.equal(r.asked, 1);
+});
+
+test("a failure with quotes in its text leaves the age of the list there", async () => {
+  const p = open({ state: "active" });
+  const why = `exec: "bash" can't <start> & "go"`;
+  const api = p.api;
+  p.api = async () => { throw new Error(why); };
+  const note = () => p.els["#pod-top-note"].textContent;
+  await p.fetchPodTop("p");
+  assert.equal(note(), `Could not gather the processes: ${why}`);
+  p.api = api;
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  p.podTop.vm.processes_at -= 7000;
+  p.api = async () => { throw new Error(why); };
+  await p.fetchPodTop("p");
+  assert.equal(note(), `Could not gather the processes: ${why} · gathering… (list 7 s old)`);
+  const locked = open({ state: "locked", locked: true });
+  await locked.ask({ state: "locked", locked: true });
+  locked.api = async () => { throw new Error(why); };
+  await locked.fetchPodTop("p");
+  assert.equal(locked.els["#pod-top-note"].textContent, `Could not gather the processes: ${why}`, "where no list is shown");
 });

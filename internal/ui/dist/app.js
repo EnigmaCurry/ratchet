@@ -22413,7 +22413,8 @@ function withListTime(podId, vm) {
   return { ...vm, processes: vm.processes || [], processes_at: Date.now() - (vm.processes_age_seconds || 0) * 1000 };
 }
 
-const noListText = (why) => `Could not gather the processes: ${esc(why)}`;
+const NO_LIST = "Could not gather the processes: ";
+const noListText = (why) => `${NO_LIST}${esc(why)}`;
 
 // podTopNotes says what is special about the list of processes of vm.
 function podTopNotes(vm) {
@@ -22555,8 +22556,8 @@ async function fetchPodTop(podId) {
       renderPodTopUI();
     }
     const note = $("#pod-top-note");
-    const says = noListText(e.message);
-    if (note && !note.innerHTML.includes(says)) note.innerHTML = `<span class="muted small">${says}</span>`;
+    // Not its innerHTML, where the browser has the text escaped in another way.
+    if (note && !note.textContent.includes(NO_LIST + e.message)) note.innerHTML = `<span class="muted small">${noListText(e.message)}</span>`;
   } finally {
     podTop.inflight = false;
   }
