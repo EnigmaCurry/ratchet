@@ -1284,6 +1284,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   and task threads (Started / Completed / Closed / Reopened / Renamed), with a
   non-clickable `(deleted)` card when the task no longer exists and a bottom
   **completion card** on a closed task's own thread (summary + facts + Reopen).
+  The deliverable on both cards is rendered as Markdown, sanitised like a bot's
+  reply; its copy button gives the Markdown source. Summary and facts are plain
+  text.
 - **Close Task modal:** Close in the task's ⋯ menu (on its tile title bar or
   its sidebar row) opens a **Close Task** modal with a `Notify parent bot`
   checkbox (unchecked by default, so ongoing tasks close quietly with one

@@ -7163,7 +7163,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   color: var(--text-dim);
   line-height: 1.5;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
   max-height: 420px;
   overflow-y: auto;
 }

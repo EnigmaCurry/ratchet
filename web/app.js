@@ -9609,6 +9609,19 @@ function renderCompactText(s) {
   return esc(String(s ?? "")).replace(/\n/g, "<br>");
 }
 
+// A task's deliverable is Markdown from a model: rendered and sanitised as a bot's reply is.
+function renderTaskOutputBody(cls, output) {
+  return `<div class="${cls} msg-content">${renderMarkdown(output)}</div>`;
+}
+
+// A click in a deliverable that is on none of its own buttons.
+function isPlainTaskOutputClick(target) {
+  const output = target.closest(".task-event-output");
+  if (!output) return false;
+  const el = target.closest("[data-action]");
+  return !el || !output.contains(el);
+}
+
 function renderTaskEventMetaRows(p) {
   const rows = [];
   if (Array.isArray(p.cancelled_timers) && p.cancelled_timers.length) {
@@ -9635,12 +9648,12 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   if (p.summary) details += `<div class="task-event-summary">${renderCompactText(p.summary)}</div>`;
   // Show the complete deliverable inside the green completion card when it is
   // non-empty and differs (trimmed) from the summary, so the user sees it
-  // cleanly without the parent repeating it. Escaped via renderCompactText.
+  // cleanly without the parent repeating it.
   const summaryTrim = String(p.summary || "").trim();
   const outputTrim = String(p.output || "").trim();
   if (outputTrim && outputTrim !== summaryTrim) {
     const outputCopyBtn = renderBotOutputCopyButton({ kind: "task-event-output", msgSeq: m.seq, label: "Copy deliverable" });
-    details += `<details open class="task-event-output"><summary><span>Deliverable</span>${outputCopyBtn}</summary><div class="task-event-output-body">${renderCompactText(outputTrim)}</div></details>`;
+    details += `<details open class="task-event-output"><summary><span>Deliverable</span>${outputCopyBtn}</summary>${renderTaskOutputBody("task-event-output-body", outputTrim)}</details>`;
   }
   if (p.facts) details += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(p.facts)}</div>`;
   details += renderTaskEventMetaRows(p);
@@ -9690,7 +9703,7 @@ function renderTaskBottomSummaryCard(bot, thread) {
   html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span>${renderBotOutputCopyButton({ kind: "task-bottom", botId: bot.id, label: "Copy task summary", extraClass: "push-right" })}</div>`;
   if (summary) html += `<div class="task-completion-summary">${renderCompactText(summary)}</div>`;
   if (payload && payload.output) {
-    html += `<details class="task-completion-output"><summary><span>Task output</span>${renderBotOutputCopyButton({ kind: "task-bottom-output", botId: bot.id, label: "Copy task output" })}</summary><div class="task-completion-output-body">${renderCompactText(payload.output)}</div></details>`;
+    html += `<details class="task-completion-output"><summary><span>Task output</span>${renderBotOutputCopyButton({ kind: "task-bottom-output", botId: bot.id, label: "Copy task output" })}</summary>${renderTaskOutputBody("task-completion-output-body", payload.output)}</details>`;
   }
   if (payload && payload.facts) html += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(payload.facts)}</div>`;
   html += renderTaskEventMetaRows(payload || {});
@@ -42945,7 +42958,8 @@ document.addEventListener("click", (e) => {
   }
   // Selecting/copying text or toggling <details> inside a task deliverable
   // output block must never trigger the card's select-bot navigation.
-  if (e.target.closest(".task-event-output") && !e.target.closest('[data-action="copy-bot-output"]')) return;
+  // The buttons inside it (copy, code blocks, diagrams, images) do work.
+  if (isPlainTaskOutputClick(e.target)) return;
   const el = e.target.closest("[data-action]");
   if (!el) {
     const stepEl = e.target.closest ? e.target.closest(".activity-step") : null;
