@@ -383,6 +383,16 @@ func TestR4_NoticeDedupAndModelSwitchProbes(t *testing.T) {
 			PauseReason: model.BudgetPauseReasonInFlight, ReserveNeeded: 1500,
 			Reason: "in-flight calls are holding remaining budget headroom",
 		})
+		// No call runs here and the budget is used up, so the pause is one for that by now. Put
+		// it back as it is while other calls still run.
+		held, err := f.st.GetBotBudgetPause(ctx, bot2.ID)
+		if err != nil || held == nil || held.PauseReason != model.BudgetPauseReasonExhausted {
+			t.Fatalf("a pause for calls that have ended: %+v, %v", held, err)
+		}
+		held.PauseReason = model.BudgetPauseReasonInFlight
+		if err := f.st.UpsertBotBudgetPause(ctx, *held); err != nil {
+			t.Fatal(err)
+		}
 		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{budgetChanges: f.eng.budgetChanges.Load()}, &model.GrantBudgetExceededError{
 			BotID: bot2.ID, ModelRowID: f.modelA.ID, BudgetPeriod: model.BudgetPeriodDay,
 			TokenLimit: 2000, TokensUsed: 2200, ResetAt: now.Add(time.Hour),

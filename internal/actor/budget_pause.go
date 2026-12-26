@@ -440,7 +440,9 @@ func (e *Engine) pauseBotForBudget(
 		},
 	})
 	// A budget raised (or a model changed) before the pause was stored found no pause to end.
-	if e.budgetChanges.Load() != turnEv.budgetChanges {
+	// Nor did a call that has ended since this one was refused, which waits for just that.
+	// One that ends from here on finds the pause.
+	if e.budgetChanges.Load() != turnEv.budgetChanges || pause.PauseReason == model.BudgetPauseReasonInFlight {
 		e.tryResumeBudgetPausedBot(ctx, pause, false)
 	}
 	return false
@@ -664,7 +666,8 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 }
 
 // resumeBudgetPause does what tryResumeBudgetPausedBot says, once. It returns changed if
-// the pause is not as given any more, so that it is to be looked at again.
+// the pause is not as given any more, or is now one of another model, so that it is to be
+// looked at again.
 func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPause, forceIfNoResolver bool) (resumed, changed bool) {
 	if e.isHeld(pause.BotID) {
 		return false, false
@@ -780,12 +783,15 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 								PausedAt:     pause.PausedAt,
 							},
 						})
+						// A call to the new model that has ended meanwhile did not find
+						// the pause among those of that model.
+						changed = modelChanged
 					}
 					if modelChanged || nextReason != model.BudgetPauseReasonInFlight {
 						e.forgetInFlightReserveNeeded(pause)
 					}
 				}
-				return false, false
+				return false, changed
 			}
 			if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
 				return false, false

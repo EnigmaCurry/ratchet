@@ -666,6 +666,7 @@ type pauseStore struct {
 	afterRead   func()       // a pause that is there was read
 	onUpsert    func() error // before a pause is stored
 	afterUpsert func()
+	onReplace   func()       // before a pause is changed
 	onEnd       func()       // before a pause is ended
 	afterEnd    func()       // of a pause
 	endReports  atomic.Int32 // the first ends that report an error all the same
@@ -697,6 +698,13 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 		s.afterUpsert()
 	}
 	return err
+}
+
+func (s *pauseStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model.BotBudgetPause) (bool, error) {
+	if s.onReplace != nil {
+		s.onReplace()
+	}
+	return s.SQLiteStore.ReplaceBotBudgetPause(ctx, prev, next)
 }
 
 func (s *pauseStore) EndBudgetPause(ctx context.Context, p model.BotBudgetPause) (int, bool, error) {
