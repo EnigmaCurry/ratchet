@@ -92,6 +92,8 @@ class MiniFormData {
 
 const sb = {
   FormData: MiniFormData,
+  setTimeout,
+  clearTimeout,
   POD_LOCKED_EMOJI: "L",
   location: { pathname: "/", search: "", hash: "" },
   history: {
@@ -456,6 +458,8 @@ class MiniFormData {
 
 const sb = {
   FormData: MiniFormData,
+  setTimeout,
+  clearTimeout,
   window: {
     innerWidth: 390,
     addEventListener: (type, fn) => { if (listeners[type]) listeners[type].push(fn); },

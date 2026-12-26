@@ -5023,10 +5023,14 @@ async function saveEditTask(form) {
   }
 }
 
-const closingTasks = new Set(); // the ids of the tasks the server is closing for this page
+// The tasks the server is closing for this page: id -> the last attempt, which
+// is waited for (waiting) until it has not answered for CLOSE_TASK_WAIT_MS.
+const closingTasks = new Map();
+const CLOSE_TASK_WAIT_MS = 30000;
+const isClosingTask = (taskId) => Boolean(closingTasks.get(taskId)?.waiting);
 
 function taskCloseAction(taskId, opts = {}) {
-  if (closingTasks.has(taskId)) {
+  if (isClosingTask(taskId)) {
     toast("This task is being closed", "info");
     return;
   }
@@ -5049,7 +5053,9 @@ function openCloseTaskModal(task, opts = {}) {
       </div>
       <div class="task-cross-endpoint-warn" id="task-close-error" role="alert" hidden></div>
     </form>`, {
-    footerHTML: `<button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+      <button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
     onMount: (root) => {
       const cb = root.querySelector('input[name="notify_parent"]');
       const fields = root.querySelector(".task-close-notify-fields");
@@ -5065,20 +5071,24 @@ function openCloseTaskModal(task, opts = {}) {
   });
 }
 
-// setCloseTaskBusy shows in the dialog that the server is closing the task, or no longer.
+// setCloseTaskBusy shows in the dialog that the server is closing the task, or no longer. The
+// button is not disabled, only says so (a second click does nothing, see saveCloseTask): a
+// disabled one would drop the focus out of the dialog.
 function setCloseTaskBusy(form, btn, busy) {
-  for (const el of form.elements || []) el.disabled = busy;
+  for (const el of form.elements || []) if (el !== btn) el.disabled = busy;
   if (!btn) return;
-  btn.disabled = busy;
+  btn.focus({ preventScroll: true });
   const label = esc(btn.textContent.trim());
   btn.innerHTML = busy ? `<span class="spinner" aria-hidden="true"></span> ${label}` : label;
-  if (busy) btn.setAttribute("aria-busy", "true");
-  else btn.removeAttribute("aria-busy");
+  for (const name of ["aria-busy", "aria-disabled"]) {
+    if (busy) btn.setAttribute(name, "true");
+    else btn.removeAttribute(name);
+  }
 }
 
 async function saveCloseTask(form) {
   const taskId = form.dataset.taskId;
-  if (closingTasks.has(taskId)) return;
+  if (isClosingTask(taskId)) return;
   const tileId = form.dataset.tileId || "";
   const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
   const summary = String(new FormData(form).get("summary") || "").trim();
@@ -5088,10 +5098,25 @@ async function saveCloseTask(form) {
   if (errEl) errEl.hidden = true;
   // The dialog can be dismissed meanwhile, and another one be open.
   const dismissed = () => form.isConnected === false;
-  closingTasks.add(taskId);
+  // The dialog can be used again, and says why.
+  const giveBack = (why) => {
+    if (dismissed()) return;
+    setCloseTaskBusy(form, btn, false);
+    if (errEl) {
+      errEl.textContent = why;
+      errEl.hidden = false;
+    }
+  };
+  const attempt = { waiting: true };
+  closingTasks.set(taskId, attempt);
   setCloseTaskBusy(form, btn, true);
+  const timer = setTimeout(() => {
+    attempt.waiting = false;
+    giveBack(`The server has not answered for ${CLOSE_TASK_WAIT_MS / 1000} seconds. It may still close the task: this dialog closes when it does. You can also try again, or close the dialog.`);
+  }, CLOSE_TASK_WAIT_MS);
   try {
     await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
+    if (!closingTasks.delete(taskId)) return; // another attempt closed it
     toast(notifyParent ? "Task closed & parent notified" : "Task closed", "ok");
     if (!dismissed()) closeModal();
     if (tileId && typeof closeTile === "function") {
@@ -5099,16 +5124,12 @@ async function saveCloseTask(form) {
       if (typeof findTileLeafById !== "function" || (leaf && leaf.botId === taskId)) closeTile(tileId);
     }
   } catch (e) {
-    toast(e.message, "error");
-    if (dismissed()) return;
-    setCloseTaskBusy(form, btn, false);
-    if (errEl) {
-      errEl.textContent = e.message;
-      errEl.hidden = false;
-    }
-    if (btn) btn.focus({ preventScroll: true }); // which it lost when it was disabled
-  } finally {
+    if (closingTasks.get(taskId) !== attempt) return; // another attempt closed it, or is under way
     closingTasks.delete(taskId);
+    toast(e.message, "error");
+    giveBack(e.message);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

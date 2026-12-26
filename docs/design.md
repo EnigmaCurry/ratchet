@@ -1297,9 +1297,11 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   fields appear (the output placeholder notes the latest reply is auto-captured
   when blank); the submit button reads *Close Task* or *Close & Notify Parent*
   and posts `{ notify_parent, summary, output }`. Until the server
-  answers the button is disabled with a spinner; the dialog can be dismissed,
-  but not opened again for that task. A failure is shown in the dialog, or only
-  as a toast if it was dismissed.
+  answers the button has a spinner and does nothing more, and keeps the focus;
+  the dialog can be dismissed (Cancel, ×, Escape: the close goes on), but not
+  opened again for that task. A failure is shown in the dialog, or only as a
+  toast if it was dismissed. After 30 seconds without an answer the dialog says
+  so and can be used again; the answer still counts when it comes.
 - **Whitelisted composer slash commands:** the composer matches only the
   whitelisted `/task` and `/interview` commands (plus autocomplete); any other
   `/`-prefixed text (`/workspace/…`, `/etc/hosts`, `/unknown`) is passed straight
