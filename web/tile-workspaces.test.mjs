@@ -345,6 +345,23 @@ test("findTileWorkspaceForBot and removeBotFromOtherTileWorkspaces keep conversa
   assert.equal(W.removeBotFromOtherTileWorkspaces(moved, "bot-b", "w2"), moved, "already unique: unchanged");
 });
 
+test("findTileWorkspaceForTool finds a Pod's tool tile by the rule for chats", () => {
+  const tool = (id, kind, podId) => ({ type: "leaf", id, kind, podId });
+  const doc = {
+    workspaces: [
+      { id: "ws1", tileRoot: tool("f1", "files", "p1") },
+      { id: "w2", tileRoot: split("s1", "horizontal", 0.5, tool("t1", "terminal", "p1"), tool("t2", "terminal", "p1")) },
+      { id: "w3", tileRoot: tool("t3", "terminal", "p1") },
+    ],
+  };
+  const hit = W.findTileWorkspaceForTool(doc, "terminal", "p1");
+  assert.deepEqual([hit.workspace.id, hit.leaf.id], ["w2", "t1"]);
+  assert.equal(W.findTileWorkspaceForTool(doc, "terminal", "p1", "w2").workspace.id, "w3");
+  assert.equal(W.findTileWorkspaceForTool(doc, "terminal", "p2"), null);
+  assert.equal(W.findTileWorkspaceForTool(doc, "terminal", ""), null);
+  assert.equal(W.findTileWorkspaceForTool(null, "terminal", "p1"), null);
+});
+
 test("per-workspace arrangeAlgo persists, defaults to grid, and follows rename/move/close", () => {
   // Legacy workspaces without arrangeAlgo load unchanged and default to grid.
   const legacy = { v: 1, workspaces: [{ id: "ws1", name: "Main", tileRoot: leaf("a", "bot-a"), focusedTileId: "a" }], closed: [] };

@@ -1336,11 +1336,16 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     the tiles while the Pod is locked) and the tile switcher's "＋ … tile"
     entries when tiles are collapsed. A new tool tile stays bound to its Pod
     and goes beside the focused tile (or fills the grid in an empty workspace).
-    A Pod row's green `>_` focuses (or, on a narrow window, shows) the Pod's
-    terminal tile, picking the focused one for that Pod first, else its first
-    terminal tile, and adds one when none is open (including in an empty
-    workspace with no chat tile).
-    **Shift+click** on `>_` always adds a new terminal tile. None of these
+    A Pod row's `>_` follows the rule of a click on a conversation (see
+    "Sticky conversations"): it focuses (or, on a narrow window, shows) the
+    Pod's terminal tile in the active workspace, picking the focused one for
+    that Pod first, else its first terminal tile; when that workspace has none,
+    it switches to the first workspace in tab order that has one and focuses
+    its first there (that tile keeps the keyboard while the other terminals of
+    that workspace connect); and it adds one to the active workspace when none
+    is open anywhere (including in an empty workspace with no chat tile).
+    **Shift+click** on `>_` always adds a new terminal tile to the active
+    workspace. None of these
     starts tmux or wakes the container: the tile's own **Start** does.
   - **The old sidebar's layout moves in once:** a browser that had the right
     sidebar open keeps its tools. On the first Pod refresh that finds a chat

@@ -149,6 +149,7 @@ import {
   tileWorkspaceMarks,
   tileWorkspaceLeaves,
   findTileWorkspaceForBot,
+  findTileWorkspaceForTool,
   removeBotFromOtherTileWorkspaces,
   neighborTileId,
   tileShortcutOf,
@@ -14281,9 +14282,11 @@ function terminalTilesOfPod(podId) {
   return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
 }
 
-// The Pod row's >_ button: focuses the Pod's terminal tile, or adds one to the
-// current workspace when it has none (Shift+click: always a new one). It never
-// starts tmux or the container by itself: the tile's own Start does.
+// The Pod row's >_ button, by the rule of a click on a chat (selectBot): focuses
+// the Pod's terminal tile in the current workspace; else switches to the
+// workspace that has one and focuses it there; else adds one to the current
+// workspace (Shift+click: always a new one here). It never starts tmux or the
+// container by itself: the tile's own Start does.
 function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
   if (!pod) return;
@@ -14293,8 +14296,17 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     return;
   }
   if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
-  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
-  const existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
+  let existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
+  if (!existing && !opts.newTile) {
+    const hit = findTileWorkspaceForTool(currentTileWorkspaces(), "terminal", pod.id, activeTileWorkspaceId);
+    // Switching leaves a maximized tile by itself.
+    if (hit && switchTileWorkspace(hit.workspace.id)) {
+      existing = terminalTilesOfPod(pod.id)[0] || null;
+      if (!existing) return; // closed there by another tab meanwhile
+      pickedTerminalTileId = existing.id;
+    }
+  }
+  if (isAnyTileMaximized()) leaveMaximizedTile();
   if (!existing) {
     openTerminalTileForPod(pod.id);
     return;
@@ -38593,6 +38605,20 @@ function terminalSessionHTML(pod, ctrl) {
     </div>`;
 }
 
+// The terminal tile the >_ button went to in another workspace. The terminals
+// of that workspace connect at the same time, and each takes the keyboard once
+// it is ready: while the picked tile holds the focus, the others do not
+// (takeTerminalKeyboard).
+let pickedTerminalTileId = "";
+
+// A terminal that is ready takes the keyboard.
+function takeTerminalKeyboard(ctrl) {
+  if (!ctrl.term) return;
+  const picked = pickedTerminalTileId;
+  if (picked && picked === state.focusedToolTileId && ctrl.tileId !== terminalViewIdForTile(picked)) return;
+  ctrl.term.focus();
+}
+
 function renderTerminalActive(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
   const stage = terminalSlot(host, "stage");
@@ -38610,7 +38636,7 @@ function renderTerminalActive(host, pod, ctrl) {
   }
   requestAnimationFrame(() => {
     fitTerminalCtrl(ctrl);
-    if (ctrl.term) ctrl.term.focus();
+    takeTerminalKeyboard(ctrl);
     startTerminalCountdown(ctrl, pod);
   });
 }
@@ -41224,7 +41250,7 @@ function handleTerminalTextMessage(pod, ctrl, data) {
       updateTerminalToolbar(pod, ctrl);
       requestAnimationFrame(() => {
         fitTerminalCtrl(ctrl, { force: true });
-        if (ctrl.term) ctrl.term.focus();
+        takeTerminalKeyboard(ctrl);
         startTerminalCountdown(ctrl, pod);
       });
       break;

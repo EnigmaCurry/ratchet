@@ -18,7 +18,7 @@
 // app.js): a workspace that was stored once and is gone was closed, however
 // long ago, and no tab brings it back.
 
-import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves, findTileLeafByBotId, removeTileLeafById, DEFAULT_TILE_ARRANGE_ALGO, normalizeTileArrangeAlgo } from "./tiles.js";
+import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves, findTileLeafByBotId, findToolTileLeaf, removeTileLeafById, DEFAULT_TILE_ARRANGE_ALGO, normalizeTileArrangeAlgo } from "./tiles.js";
 
 export const TILE_WORKSPACES_VERSION = 1;
 // The version a document is stored as while any of its trees has a Webview
@@ -271,17 +271,31 @@ export function tileWorkspaceLeaves(doc, id) {
   return w ? collectTileLeaves(w.tileRoot) : [];
 }
 
-// Finds the first workspace (other than `skipId`, when given) whose tree holds
-// a chat tile for `botId`, returning `{ workspace, leaf }` or `null`.
-export function findTileWorkspaceForBot(doc, botId, skipId = "") {
-  const bid = String(botId || "");
-  if (!bid || !doc || !Array.isArray(doc.workspaces)) return null;
+// Finds the first workspace in tab order (other than `skipId`, when given) in
+// whose tree `findLeaf(tileRoot)` finds a tile, returning
+// `{ workspace, leaf }` or `null`: the rule by which a click in the sidebar
+// goes to a tile that is open in a workspace not shown.
+function findTileWorkspaceWithLeaf(doc, findLeaf, skipId) {
+  if (!doc || !Array.isArray(doc.workspaces)) return null;
   for (const w of doc.workspaces) {
     if (skipId && w.id === skipId) continue;
-    const leaf = findTileLeafByBotId(w.tileRoot, bid);
+    const leaf = findLeaf(w.tileRoot);
     if (leaf) return { workspace: w, leaf };
   }
   return null;
+}
+
+// The workspace holding a chat tile for `botId` (findTileWorkspaceWithLeaf).
+export function findTileWorkspaceForBot(doc, botId, skipId = "") {
+  const bid = String(botId || "");
+  return bid ? findTileWorkspaceWithLeaf(doc, (root) => findTileLeafByBotId(root, bid), skipId) : null;
+}
+
+// The workspace holding a tool tile of `kind` for the Pod `podId`, by the same
+// rule; `leaf` is the first such tile in the tree.
+export function findTileWorkspaceForTool(doc, kind, podId, skipId = "") {
+  const pid = String(podId || "");
+  return kind && pid ? findTileWorkspaceWithLeaf(doc, (root) => findToolTileLeaf(root, kind, pid), skipId) : null;
 }
 
 // Removes any chat leaf for `botId` from every workspace in `doc` except
