@@ -111,6 +111,9 @@ type Server struct {
 
 	firewallWrites firewallWrites
 
+	openRequests openRequests
+	userAccessMu sync.Mutex // held while applyUserAccess applies the user as stored
+
 	// Which container of each Pod has had the owner's pronunciation guide
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
@@ -456,7 +459,7 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	protected := s.deps.AuthMiddleware(s.csrfGuard(authed))
+	protected := s.deps.AuthMiddleware(s.csrfGuard(s.admitUsers(authed)))
 	s.mux.Handle("/", protected)
 }
 
@@ -1042,6 +1045,10 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "event hub unavailable")
 		return
 	}
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1051,7 +1058,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	var clientID string
 	var ch <-chan model.SSEEvent
 	var unsub func()
-	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	if roleSub, ok := s.deps.Presence.(interface {
 		SubscribeClientWithRole(userID string, isAdmin bool) (string, <-chan model.SSEEvent, func())
 	}); ok {
@@ -1081,7 +1087,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, "event: ping\ndata: {}\n\n")
 			flusher.Flush()
 		case ev, open := <-ch:
-			if !open {
+			if !open || r.Context().Err() != nil { // what is left in ch is no longer for them
 				return
 			}
 			s.completeEvent(&ev)

@@ -46,14 +46,14 @@ func (s *Server) currentUser(w http.ResponseWriter, r *http.Request) (model.User
 		}
 	}
 	if u.Disabled {
-		writeError(w, http.StatusForbidden, "account is disabled")
+		writeError(w, http.StatusForbidden, msgAccountDisabled)
 		return model.User{}, false
 	}
 	return u, true
 }
 
 // resolveUserReadOnly looks up the user without writing an HTTP error (used by
-// GET /api/me and SSE subscribe).
+// GET /api/me).
 func (s *Server) resolveUserReadOnly(ctx context.Context, userID string) model.User {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -145,7 +145,7 @@ func (s *Server) stillOwner(ctx context.Context, userID, podID string) error {
 		return err
 	}
 	if u.Disabled {
-		return &accessLostError{http.StatusForbidden, "account is disabled"}
+		return &accessLostError{http.StatusForbidden, msgAccountDisabled}
 	}
 	if ok, err := s.mayImport(ctx, u, podID); err != nil {
 		return err
@@ -437,6 +437,12 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			s.writeStoreError(w, err)
 		}
 		return
+	}
+	// The rest belongs to the change, also if the client leaves, or if this admin has just
+	// ended their own requests.
+	r = r.WithContext(context.WithoutCancel(r.Context()))
+	if updated.Disabled || before.Disabled {
+		s.applyUserAccess(r.Context(), updated)
 	}
 	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil || req.Disabled != nil) {
 		if eps, eerr := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), updated.ID); eerr == nil {

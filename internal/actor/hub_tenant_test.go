@@ -66,3 +66,49 @@ func TestEventHubTenantIsolationAndAdminLogs(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 }
+
+// TestHubDisabledUser: the streams of a disabled user are closed, and a stream that is
+// opened all the same gets nothing, of any kind, until they are enabled again.
+func TestHubDisabledUser(t *testing.T) {
+	hub := NewEventHub()
+	hub.SetPodAccessChecker(func(string, string) bool { return true })
+	events := []model.SSEEvent{{Type: "pod", PodID: "p"}, {Type: "user", UserID: "u"}, {Type: "admin", AdminOnly: true}, {Type: "all"}, {Type: "token_delta", PodID: "p"}}
+	_, open, stop := hub.SubscribeClientWithRole("u", true)
+	defer stop()
+	_, other, stopOther := hub.SubscribeClientWithRole("other", true)
+	defer stopOther()
+	all, stopAll := hub.Subscribe()
+	defer stopAll()
+
+	hub.SetUserDisabled("u", true)
+	_, late, stopLate := hub.SubscribeClientWithRole("u", true)
+	defer stopLate()
+	for _, ev := range events {
+		hub.Publish(ev)
+	}
+	if ev, isOpen := <-open; isOpen {
+		t.Errorf("the open stream got %v", ev)
+	}
+	if len(late) != 0 || len(other) != len(events)-1 || len(all) != len(events) {
+		t.Errorf("the disabled user got %d, another %d, the server %d", len(late), len(other), len(all))
+	}
+	hub.SetUserDisabled("u", false)
+	for _, ev := range events {
+		hub.Publish(ev)
+	}
+	if len(late) != len(events) {
+		t.Errorf("enabled again they got %d", len(late))
+	}
+}
+
+// TestHubDisabledMeanwhile: a user is disabled while an event asks for their access.
+func TestHubDisabledMeanwhile(t *testing.T) {
+	hub := NewEventHub()
+	hub.SetPodAccessChecker(func(user, _ string) bool { hub.SetUserDisabled(user, true); return true })
+	_, open, stop := hub.SubscribeClient("u")
+	defer stop()
+	hub.Publish(model.SSEEvent{Type: "pod", PodID: "p"})
+	if ev, isOpen := <-open; isOpen {
+		t.Errorf("they got %v", ev)
+	}
+}

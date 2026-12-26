@@ -178,6 +178,9 @@ func newLockHarness(t *testing.T) *lockHarness {
 	h.srv = server.New(server.Deps{Cfg: config.Config{AuthMode: "proxy", DataDir: filepath.Join(tmp, "data"), WebAuthnRPID: lockRPID, WebAuthnOrigin: "https://" + lockRPID}, Store: lockFaultStore{st, h.lockFaults},
 		Sandbox: lockFaultSandbox{h.sb, h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
 	st.SetKeyring(h.vt)
+	if _, err := st.EnsureUser(t.Context(), "u@example.com", "", ""); err != nil {
+		t.Fatal(err)
+	}
 	h.pod = model.Pod{ID: "p", Slug: "p", CreatedBy: "u@example.com", Encrypted: true, EncryptedDEK: "x", AutoLockSeconds: 3600}
 	h.vt.UnlockPodWithDEK(h.pod, h.dek)
 	if h.pod, err = st.CreatePod(t.Context(), h.pod); err != nil {

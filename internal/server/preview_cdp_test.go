@@ -1719,6 +1719,35 @@ func (l *scriptedPreviewLLM) CompleteStream(_ context.Context, req model.ChatReq
 	}, nil
 }
 
+func TestPreviewCDPEndsWhenTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"dev", "fido"} { // to the server, dev is as proxy: there is no login session
+		t.Run(mode, func(t *testing.T) {
+			e := newCDPTestEnv(t, mode, "")
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "another", Role: model.UserRoleAdmin}); err != nil {
+				t.Fatal(err)
+			}
+			pod := e.createPod("alpha", e.userID, false)
+			e.sb.attachFakeBrowser(pod, newFakeCDPBrowser(t))
+			ws, code, _ := e.dialCDPWS(pod.ID, "port=3000", previewMainOrigin)
+			if code != http.StatusSwitchingProtocols {
+				t.Fatalf("WS upgrade = %d", code)
+			}
+			defer ws.close()
+			readWSUntilType(t, ws, "status", func(m map[string]any) bool { return m["status"] == "live" })
+			if rr := e.doMain(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`); rr.Code != http.StatusOK {
+				t.Fatalf("disable: %d %s", rr.Code, rr.Body)
+			}
+			_ = ws.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.Copy(io.Discard, ws.br); err != nil {
+				t.Errorf("the viewer is still open: %v", err)
+			}
+			if again, code, _ := e.dialCDPWS(pod.ID, "port=3000", previewMainOrigin); again != nil || (code != http.StatusForbidden && code != http.StatusUnauthorized) {
+				t.Errorf("a new viewer: %d", code)
+			}
+		})
+	}
+}
+
 func TestPreviewCDPFullBotTurnEndToEndAndResetDeleteTeardown(t *testing.T) {
 	e := newCDPTestEnv(t, "fido", "")
 

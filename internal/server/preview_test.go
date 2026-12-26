@@ -481,6 +481,27 @@ func TestPreviewEndsWhenTheUserIsDisabled(t *testing.T) {
 	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
 }
 
+// Nor does a preview that is open, such as the WebSocket of an app, outlive it.
+func TestOpenPreviewEndsWhenTheUserIsDisabled(t *testing.T) {
+	for _, mode := range []string{"proxy", "fido"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newPreviewEnv(t, mode)
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: e.otherID, Username: "other@localhost", Role: model.UserRoleAdmin}); err != nil {
+				t.Fatal(err)
+			}
+			pod, key := e.pod("alpha", e.userID)
+			e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+			session := e.open(pod, 3000, "iframe")
+			body := openStream(t, e, previewHost(3000, key), session)
+			if rr := e.main(http.MethodPut, "/api/admin/users/"+e.userID, `{"disabled":true}`, e.login); rr.Code != http.StatusOK {
+				t.Fatalf("disable: %d %s", rr.Code, rr.Body)
+			}
+			wantStreamEnds(t, body, "disabling the user")
+			wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+		})
+	}
+}
+
 func TestPreviewTicketRules(t *testing.T) {
 	e := newPreviewEnv(t, "")
 	pod, key := e.pod("alpha", e.userID)

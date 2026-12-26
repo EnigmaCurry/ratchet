@@ -48,6 +48,9 @@ func newSSHTestEnv(t *testing.T) *sshTestEnv {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { st.Close() })
+	if _, err := st.EnsureUser(t.Context(), "ryan@rymcg.tech", "", ""); err != nil { // as the page does first
+		t.Fatal(err)
+	}
 	cfg := config.Config{
 		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
