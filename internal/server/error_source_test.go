@@ -130,7 +130,7 @@ func TestLogNamesWhatFailed(t *testing.T) {
 			{"database/sql's", closed, false, "store", 500},
 			{"the client left", fmt.Errorf("inspect: %w", context.Canceled), true, "", 500},
 			{"the client left, as text", errors.New("inspect: context canceled"), true, "", 500},
-			{"another error once the client left", errors.New("connection refused"), true, site.source, 500},
+			{"another error once the client left", errors.New("connection reset"), true, site.source, 500},
 			{"cancelled by the server", context.Canceled, false, site.source, 500},
 			{"the store's refusal", errors.New("store: invalid name"), false, "", 400},
 		} {
@@ -158,6 +158,9 @@ func TestLogNamesWhatFailed(t *testing.T) {
 				continue
 			}
 			message := "Operation failed"
+			if strings.HasSuffix(site.path, "/top") {
+				message = "Could not list the processes of a Pod"
+			}
 			if tc.source == "store" {
 				message = "Database error"
 			}

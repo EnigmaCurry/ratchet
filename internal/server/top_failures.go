@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,20 +21,24 @@ import (
 // live top asks every 2 s.
 var topFailureEvery = 5 * time.Minute
 
+// topFailuresKept is how many different failures of a Pod are remembered.
+const topFailuresKept = 8
+
 // topFailures are the last logged failures to list the processes of each Pod.
 type topFailures struct {
 	mu sync.Mutex
-	of map[string]*topFailure
+	of map[string][]*topFailure // the last seen one last
 }
 
 type topFailure struct {
 	text string
-	at   time.Time
-	more int // the same since, not logged
+	at   time.Time // when it was logged
+	more int       // the same since, not logged
 }
 
-// Exec and container IDs, ports and the like are others each time.
-var topFailureVaries = regexp.MustCompile(`[0-9a-f]{12,}|[0-9]+`)
+// What differs each time: UUIDs and other IDs, durations, and numbers such as ports and PIDs.
+// Short numbers stay, as those are what tells an HTTP or an exit status from another.
+var topFailureVaries = regexp.MustCompile(`[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{12,}|\b([0-9]+(\.[0-9]+)?(ns|µs|ms|s|m|h))+\b|[0-9]{4,}`)
 
 // due counts a failure of a Pod with text, and reports whether to log it, with how many of the
 // same were not logged since the last one that was.
@@ -41,18 +46,23 @@ func (f *topFailures) due(podID, text string) (more int, ok bool) {
 	text = topFailureVaries.ReplaceAllString(text, "#")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	last := f.of[podID]
-	if last != nil && last.text == text {
-		if time.Since(last.at) < topFailureEvery {
-			last.more++
-			return 0, false
-		}
-		more = last.more
-	}
 	if f.of == nil {
-		f.of = map[string]*topFailure{}
+		f.of = map[string][]*topFailure{}
 	}
-	f.of[podID] = &topFailure{text: text, at: time.Now()}
+	list, now := f.of[podID], time.Now()
+	last := &topFailure{text: text}
+	if i := slices.IndexFunc(list, func(o *topFailure) bool { return o.text == text }); i >= 0 {
+		last = list[i]
+		list = slices.Delete(list, i, i+1)
+	} else if len(list) >= topFailuresKept {
+		list = slices.Delete(list, 0, 1)
+	}
+	f.of[podID] = append(list, last)
+	if !last.at.IsZero() && now.Sub(last.at) < topFailureEvery {
+		last.more++
+		return 0, false
+	}
+	more, last.more, last.at = last.more, 0, now
 	return more, true
 }
 
@@ -88,7 +98,8 @@ func (s *Server) logTopFailure(ctx context.Context, pod model.Pod, last actor.La
 	if !ok {
 		return
 	}
-	source, message, details := "sandbox", "Operation failed", err.Error()
+	// An admin sees the message at once, also right after a kill that worked.
+	source, message, details := "sandbox", "Could not list the processes of a Pod", err.Error()
 	if store.IsStoreError(err) {
 		source, message = "store", "Database error"
 	}
