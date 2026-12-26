@@ -110,6 +110,12 @@ func TestTopOfAContainerReplacedMeanwhile(t *testing.T) {
 		release := func() { once.Do(func() { close(hold) }) }
 		release()
 		st := <-top
+		if !removed && st.State == "reaped" { // told between the removal and the start of the new one
+			var err error
+			if st, err = h.m.PodTop(context.Background(), h.pod); err != nil {
+				t.Error(err)
+			}
+		}
 		if st.ContainerID != want || (st.State == "reaped") != removed {
 			t.Errorf("removed %v: %+v, want container %q", removed, st, want)
 		}
