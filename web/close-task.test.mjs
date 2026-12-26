@@ -42,7 +42,7 @@ function dialog({ notify = false } = {}) {
     error,
     dataset: { taskId: "task-1", tileId: "tile-1" },
     isConnected: true,
-    elements: [checkbox],
+    elements: [checkbox, btn], // the button stands in the footer, but is the form's
     querySelector: (sel) => ({ 'input[name="notify_parent"]': checkbox, "#task-close-error": error })[sel] || null,
   };
 }
@@ -97,6 +97,7 @@ for (const notify of [false, true]) {
     sb.calls[0].ok({});
     await done;
     assert.equal(sb.calls[0].body.notify_parent, notify);
+    assert.deepEqual(sb.timers.map((t) => Boolean(t.cleared)), [true], "the 30 seconds still run");
     assert.equal(sb.modalsClosed, 1);
     assert.deepEqual(sb.tilesClosed, ["tile-1"]);
   });
@@ -133,6 +134,7 @@ test("a failure is shown in the dialog, whose button can be used again", async (
   assert.equal(form.btn.focused, 2);
   assert.equal(sb.modalsClosed, 0);
   assert.deepEqual(sb.tilesClosed, []);
+  assert.equal(sb.timers[0].cleared, true, "the 30 seconds still run");
 
   done = sb.saveCloseTask(form);
   assert.equal(form.error.hidden, true, "the old error stays");
