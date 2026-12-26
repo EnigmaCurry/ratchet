@@ -107,7 +107,7 @@ test("the page itself has no Mermaid, and shows what comes back only as an image
   sb.paintMermaid({ dataset: {}, querySelector: () => box }, '<svg viewBox="0 0 9 9"><script>1</script></svg><img src=x onerror=1>');
   assert.match(box.innerHTML, /^<img class="svg-image" src="data:image\/svg\+xml,[^"<>\s]*" width="9" height="9" alt="Diagram">$/);
   let shown = "";
-  const card = { dataset: { mermaid: "x", svg: btoa("<svg><script>1</script></svg>") } };
+  const card = { classList: { contains: (c) => c === "mermaid-card" }, dataset: { mermaid: "x", svg: btoa("<svg><script>1</script></svg>") } };
   const lb = { b64: 1, atob, escape, svgImageHTML, openSVGLightbox: (h) => (shown = h), card, el: { closest: () => card } };
   vm.createContext(lb);
   vm.runInContext(slice("function b64decode(", "const LOGO_SVG") + slice("function visualSVGString(", "function downloadText(") + `switch ("expand-visual") {${slice('case "expand-visual": {', 'case "download-svg": {')}}`, lb);

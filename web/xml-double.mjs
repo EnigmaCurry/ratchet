@@ -32,10 +32,17 @@ class Node {
   getElementsByTagName() {
     return this.descendants();
   }
-  // "*", names, .class and #id, with commas.
+  // "*", names, .class and #id, with commas; "a b" too, and any :has() is true.
   matches(sel) {
     return sel.split(",").some((s) => {
-      const m = /^\s*(\*|[\w-]+)?(?:\.([\w-]+))?(?:#([\w-]+))?\s*$/.exec(s);
+      const around = s.trim().split(/\s+/);
+      const last = around.pop();
+      if (around.length) {
+        let up = this.parentNode;
+        while (up && up.nodeType === 1 && !up.matches(around.join(" "))) up = up.parentNode;
+        return Boolean(up && up.nodeType === 1) && this.matches(last);
+      }
+      const m = /^\s*(\*|[\w-]+)?(?:\.([\w-]+))?(?:#([\w-]+))?\s*$/.exec(s.replace(/:has\(.*?\)/g, ""));
       if (!m) throw new Error("selector " + s);
       return (!m[1] || m[1] === "*" || m[1] === this.localName) && (!m[2] || (this.getAttribute("class") || "").split(/\s+/).includes(m[2])) && (!m[3] || this.getAttribute("id") === m[3]);
     });
