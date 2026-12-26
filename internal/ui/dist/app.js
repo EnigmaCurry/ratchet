@@ -166,6 +166,8 @@ import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
+import { sanitizeSVG, svgImageHTML } from "/safe-svg.js";
+import { mermaidRenderer } from "/mermaid-frame.js";
 import { limitHint, stepFor, syncLimitHints } from "/podlimits.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -250,7 +252,6 @@ const DRAW_TOOLS = [
 ];
 
 const MERMAID_ERROR_SENTINEL = "__mermaid_error__";
-let mermaidSeq = 0;
 
 // Minimum horizontal space inside .shell (after accounting for the left Pods
 // sidebar when expanded) required to keep Chat and the /workspace quickbar
@@ -2816,9 +2817,16 @@ function configureMarkdown() {
   window.marked.use({ gfm: true, breaks: false, renderer });
 }
 
-function configureMermaid() {
-  if (!window.mermaid) return;
-  window.mermaid.initialize({
+// Mermaid draws in a sandboxed frame (mermaid-frame.js), never in the page.
+let mermaidDrawing = null;
+const drawMermaid = (source) => (mermaidDrawing ||= mermaidRenderer(MERMAID)).render(source);
+const MERMAID = {
+  loadLibrary: async () => {
+    const res = await fetch("/vendor/mermaid.min.js");
+    if (!res.ok) throw new Error(`Mermaid did not load (${res.status})`);
+    return res.text();
+  },
+  config: {
     startOnLoad: false,
     securityLevel: "strict",
     theme: "dark",
@@ -2830,8 +2838,8 @@ function configureMermaid() {
       primaryBorderColor: "#3b82f6",
       lineColor: "#6e829e",
     },
-  });
-}
+  },
+};
 
 function renderMarkdown(text) {
   const s = String(text ?? "");
@@ -3251,42 +3259,6 @@ function buildMermaidCard(source) {
   return el;
 }
 
-function sanitizeSVG(source) {
-  try {
-    const doc = new DOMParser().parseFromString(String(source), "image/svg+xml");
-    if (doc.querySelector("parsererror")) return null;
-    const rootEl = doc.documentElement;
-    if (!rootEl || rootEl.tagName.toLowerCase() !== "svg") return null;
-    const banned = new Set(["script", "foreignobject", "iframe", "object", "embed"]);
-    for (const el of [...doc.getElementsByTagName("*")]) {
-      const tag = el.tagName.toLowerCase();
-      if (banned.has(tag)) {
-        el.remove();
-        continue;
-      }
-      for (const attr of [...el.attributes]) {
-        const name = attr.name.toLowerCase();
-        if (name.startsWith("on")) {
-          el.removeAttribute(attr.name);
-          continue;
-        }
-        if ((name === "href" || name === "xlink:href" || name === "src") && /^\s*(javascript:|data:text\/html)/i.test(attr.value)) {
-          el.removeAttribute(attr.name);
-        }
-      }
-    }
-    rootEl.setAttribute("preserveAspectRatio", rootEl.getAttribute("preserveAspectRatio") || "xMidYMid meet");
-    rootEl.setAttribute("width", "100%");
-    if (rootEl.getAttribute("viewBox")) rootEl.removeAttribute("height");
-    else rootEl.setAttribute("height", "auto");
-    const style = rootEl.getAttribute("style") || "";
-    rootEl.setAttribute("style", `${style} max-width:100%; height:auto;`);
-    return new XMLSerializer().serializeToString(rootEl);
-  } catch {
-    return null;
-  }
-}
-
 function sanitizeSVGCached(source) {
   if (!state.svgCache.has(source)) state.svgCache.set(source, sanitizeSVG(source));
   return state.svgCache.get(source);
@@ -3352,7 +3324,7 @@ function shouldSuppressCaption(alt) {
 
 function processImages(root, pod) {
   for (const img of [...root.querySelectorAll("img")]) {
-    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head") || img.closest(".md-figure")) continue;
+    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head") || img.closest(".md-figure, .visual-card")) continue;
     const orig = img.getAttribute("src") || "";
     const resolved = resolveImageSrc(orig, pod);
     if (resolved !== orig) img.setAttribute("src", resolved);
@@ -3379,7 +3351,7 @@ function processImages(root, pod) {
 
 function paintMermaid(card, svg) {
   const renderEl = card.querySelector(".mermaid-render");
-  if (renderEl) renderEl.innerHTML = svg;
+  if (renderEl) renderEl.innerHTML = svgImageHTML(svg, "Diagram");
   card.dataset.svg = b64encode(svg);
 }
 
@@ -3406,18 +3378,14 @@ async function renderMermaidCard(card) {
   }
   let promise = state.mermaidInflight.get(source);
   if (!promise) {
-    promise = window.mermaid
-      .render("mmd" + ++mermaidSeq, source)
-      .then((r) => {
-        const svg = r && r.svg ? r.svg : "";
+    promise = drawMermaid(source)
+      .then((svg) => {
         if (svg) state.mermaidCache.set(source, svg);
         else state.mermaidCache.set(source, MERMAID_ERROR_SENTINEL);
         return svg;
       })
-      .catch(() => {
-        state.mermaidCache.set(source, MERMAID_ERROR_SENTINEL);
-        return "";
-      })
+      // Mermaid did not load or answer: the source shows, and a later look tries again.
+      .catch(() => "")
       .finally(() => state.mermaidInflight.delete(source));
     state.mermaidInflight.set(source, promise);
   }
@@ -3432,7 +3400,6 @@ async function renderMermaidCard(card) {
 }
 
 async function hydrateMermaid(root) {
-  if (!window.mermaid) return;
   const cards = [...root.querySelectorAll(".mermaid-card")];
   // Cached items paint synchronously so already-rendered diagrams never flicker.
   for (const card of cards) {
@@ -16731,7 +16698,8 @@ function setupTwaPttBridge() {
   }
   window.addEventListener("message", (event) => {
     const port = event.ports && event.ports[0];
-    if (!port) return;
+    // The Android app is not a frame of this page; a Pod's preview is.
+    if (!port || (event.source && event.source.parent !== event.source)) return;
     adoptTwaPort(port, event.data);
   });
 }
@@ -19169,13 +19137,14 @@ function openImageLightbox(src) {
   });
 }
 
-function openSVGLightbox(svg) {
+// graphic: an image of the drawing, or what sanitizeSVG made of it.
+function openSVGLightbox(graphic) {
   stopPodTopPolling();
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
-      <div class="lightbox-stage svg">${svg}</div>
+      <div class="lightbox-stage svg">${graphic}</div>
       <button class="lightbox-close" data-action="close-modal">×</button>
     </div>`;
   const bd = root.querySelector(".lightbox-backdrop");
@@ -42893,10 +42862,7 @@ function switchVisualTab(el) {
 }
 
 function visualSVGString(card) {
-  if (card.dataset.svg) return b64decode(card.dataset.svg);
-  const svgEl = card.querySelector(".mermaid-render svg");
-  if (svgEl) return svgEl.outerHTML;
-  return "";
+  return card.dataset.svg ? b64decode(card.dataset.svg) : "";
 }
 
 function downloadText(filename, text, mime) {
@@ -44509,7 +44475,8 @@ document.addEventListener("click", (e) => {
     case "expand-visual": {
       const card = el.closest(".visual-card");
       const svg = visualSVGString(card);
-      if (svg) openSVGLightbox(svg);
+      // A diagram is not cleaned markup, only fit for an image.
+      if (svg) openSVGLightbox(card.dataset.mermaid ? svgImageHTML(svg, "Diagram") : svg);
       break;
     }
     case "download-svg": {
@@ -45437,7 +45404,6 @@ async function init() {
   wireChatTileDragAndFocus();
   setupChatTileResizers();
   configureMarkdown();
-  configureMermaid();
   initPrimaryAudioCoordinator();
 
   // Clear unread for all visible tiles when the tab becomes visible again,

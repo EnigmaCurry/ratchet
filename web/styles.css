@@ -2548,7 +2548,7 @@ button.turn-live-status:hover {
 .visual-body.source pre { margin: 0; padding: 0; background: transparent; font-family: var(--mono); font-size: calc(12px * var(--chat-text-scale)); overflow-x: auto; }
 .visual-body.source code { background: transparent; padding: 0; color: var(--text-dim); }
 .mermaid-render { display: flex; justify-content: center; overflow-x: auto; }
-.mermaid-render svg { max-width: 100%; height: auto; }
+.mermaid-render img { max-width: 100%; height: auto; }
 .visual-loading { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 12.5px; }
 .visual-error { color: var(--amber); font-size: 12.5px; padding: 4px 0; }
 .svg-render { display: flex; justify-content: center; }
