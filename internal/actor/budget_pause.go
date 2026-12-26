@@ -434,7 +434,10 @@ func (e *Engine) pauseBotForBudget(
 // the row, not by what the caller did, since others can have changed it meanwhile; and one
 // call for a bot waits for the other, so that the last event always tells what is stored. If
 // the row cannot be read, the next sweep publishes it.
-func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setState bool) {
+//
+// It returns the place of the state that the bot has instead if it is not paused, so that the
+// state of a later pause stays, and 0 if it is paused or that is not known.
+func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setState bool) (rest stateSeq) {
 	ctx = context.WithoutCancel(ctx) // the change is stored, whatever becomes of the request
 	order := e.stateOrder(botID)
 	order.pauseMu.Lock()
@@ -445,7 +448,7 @@ func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setSt
 		return err
 	}); err != nil {
 		e.retryLater(botID)
-		return
+		return 0
 	}
 	payload := budgetPauseSSEPayload{BotID: botID, PodID: podID}
 	if pause != nil {
@@ -468,8 +471,11 @@ func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setSt
 			}
 			e.setState(ctx, podID, botID, model.BotStatePausedBudget, activity)
 		}
+	} else {
+		rest = e.nextStateSeq()
 	}
 	e.publish(model.SSEEvent{Type: "bot_budget_pause", PodID: podID, BotID: botID, Payload: payload})
+	return rest
 }
 
 // resumeIfNotPaused is for whoever has just parked an event of botID as paused_budget. If
@@ -788,7 +794,8 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 						pause.ResetAt = gbe.ResetAt.UTC()
 						pause.PauseReason = nextReason
 						if ok, err := e.deps.Store.ReplaceBotBudgetPause(ctx, prev, pause); err != nil {
-							return false, false // the next sweep tries again
+							e.retryLater(bot.ID) // it may be changed all the same: the next sweep would find nothing to tell then
+							return false, false
 						} else if !ok {
 							return false, true
 						}
@@ -837,7 +844,12 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 	}
 	e.forgetInFlightReserveNeeded(pause)
 
-	e.showBudgetPause(ctx, pod.ID, bot.ID, false)
+	rest := e.showBudgetPause(ctx, pod.ID, bot.ID, false)
+	setState := func(state string) {
+		if rest != 0 { // else whoever has paused it again sets the state, or the next sweep
+			e.setStateAt(ctx, rest, pod.ID, bot.ID, state, "")
+		}
+	}
 
 	if !shouldWake {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)
@@ -845,7 +857,7 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 		if pausedHops, perr := e.deps.Store.ListPausedMailbox(ctx, bot.ID); perr == nil && len(pausedHops) > 0 {
 			nextState = model.BotStatePausedHops
 		}
-		e.setState(ctx, pod.ID, bot.ID, nextState, "")
+		setState(nextState)
 		return true, false
 	}
 
@@ -856,14 +868,14 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 		}
 	}
 	if hasPending {
-		e.setState(ctx, pod.ID, bot.ID, model.BotStateSleeping, "")
+		setState(model.BotStateSleeping)
 		e.wake(bot.ID)
 	} else {
 		nextState := model.BotStateSleeping
 		if pausedHops, perr := e.deps.Store.ListPausedMailbox(ctx, bot.ID); perr == nil && len(pausedHops) > 0 {
 			nextState = model.BotStatePausedHops
 		}
-		e.setState(ctx, pod.ID, bot.ID, nextState, "")
+		setState(nextState)
 	}
 	return true, false
 }

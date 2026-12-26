@@ -662,17 +662,19 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 // pauseStore calls its hooks around accesses to budget pauses.
 type pauseStore struct {
 	*store.SQLiteStore
-	onRead       func(ctx context.Context) error
-	afterRead    func()       // a pause that is there was read
-	onUpsert     func() error // before a pause is stored
-	afterUpsert  func()
-	onReplace    func() // before a pause is changed
-	afterReplace func()
-	onEnd        func()       // before a pause is ended
-	afterEnd     func()       // of a pause
-	endReports   atomic.Int32 // the first ends that report an error all the same
-	failResume   atomic.Int32 // the first calls that fail
-	failGetBot   atomic.Int32
+	onRead         func(ctx context.Context) error
+	afterRead      func()       // a pause that is there was read
+	onUpsert       func() error // before a pause is stored
+	afterUpsert    func()
+	onReplace      func() // before a pause is changed
+	afterReplace   func()
+	onPending      func()       // before the bots with queued events are listed
+	onEnd          func()       // before a pause is ended
+	afterEnd       func()       // of a pause
+	replaceReports atomic.Int32 // the first changes that report an error all the same
+	endReports     atomic.Int32 // the first ends that report an error all the same
+	failResume     atomic.Int32 // the first calls that fail
+	failGetBot     atomic.Int32
 }
 
 func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
@@ -709,6 +711,9 @@ func (s *pauseStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model
 	if s.afterReplace != nil {
 		s.afterReplace()
 	}
+	if s.replaceReports.Add(-1) >= 0 {
+		return false, errBrokenStore
+	}
 	return ok, err
 }
 
@@ -727,6 +732,13 @@ func (s *pauseStore) EndBudgetPause(ctx context.Context, p model.BotBudgetPause)
 		return 0, false, errBrokenStore
 	}
 	return n, ended, err
+}
+
+func (s *pauseStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	if s.onPending != nil {
+		s.onPending()
+	}
+	return s.SQLiteStore.ListBotsWithPendingMailbox(ctx)
 }
 
 func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {

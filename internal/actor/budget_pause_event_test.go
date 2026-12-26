@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -140,5 +141,147 @@ func TestLastBudgetPauseEventAgreesWithTheStore(t *testing.T) {
 				t.Errorf("events paused %v, want the last to be %v", got, tc.paused)
 			}
 		})
+	}
+}
+
+// pausedBot is a bot that a spent budget has paused; more spends tokens of that budget.
+func pausedBot(t *testing.T) (f *budgetActorFixture, st *pauseStore, raise func() int, more func(tokens int64)) {
+	t.Helper()
+	ctx := context.Background()
+	f, st, raise = newSpentBudget(t)
+	if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	f.waitLoopEnd(t)
+	return f, st, raise, func(tokens int64) {
+		if err := f.st.InsertLLMUsageBatch(ctx, []model.LLMUsageEvent{{
+			SpenderUserID: f.grantee.ID, EndpointOwnerUserID: f.owner.ID, LLMModelID: f.modelA.ID, BotID: f.bot.ID,
+			Purpose: model.UsagePurposeTurn, PromptTokens: tokens, Day: "2026-06-10", CreatedAt: f.eng.now(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// lastPauseEvent returns the last event of ch about a pause, or nil.
+func lastPauseEvent(ch <-chan model.SSEEvent) (last *budgetPauseSSEPayload) {
+	for len(ch) > 0 {
+		if p, ok := (<-ch).Payload.(budgetPauseSSEPayload); ok {
+			last = &p
+		}
+	}
+	return last
+}
+
+// The figures of a pause are told also if their write reports an error, or if the request
+// that brought them has ended.
+func TestChangedBudgetPauseIsTold(t *testing.T) {
+	t.Run("the write reports an error", func(t *testing.T) {
+		f, st, _, more := pausedBot(t)
+		more(5)
+		ch, stop := f.hub.Subscribe()
+		defer stop()
+		st.replaceReports.Store(1)
+		for range 2 {
+			f.eng.SweepBudgetPauses(context.Background())
+		}
+		if p := lastPauseEvent(ch); p == nil || !p.Paused || p.TokensUsed != 1105 {
+			t.Errorf("last event %+v, want 1105 tokens used", p)
+		}
+	})
+	t.Run("the request has ended", func(t *testing.T) {
+		f, st, _, more := pausedBot(t)
+		more(5)
+		ch, stop := f.hub.Subscribe()
+		defer stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		st.afterReplace = cancel
+		f.eng.SweepBudgetPauses(ctx)
+		if p := lastPauseEvent(ch); p == nil || !p.Paused || p.TokensUsed != 1105 {
+			t.Errorf("last event %+v, want 1105 tokens used", p)
+		}
+	})
+}
+
+// What a paused bot is said to wait for changes with the reason of its pause.
+func TestActivityFollowsTheReasonOfAPause(t *testing.T) {
+	ctx := context.Background()
+	f, _, _, _ := pausedBot(t)
+	p, err := f.st.GetBotBudgetPause(ctx, f.bot.ID)
+	if err != nil || p == nil {
+		t.Fatalf("%+v, %v", p, err)
+	}
+	p.PauseReason = model.BudgetPauseReasonInFlight
+	if err := f.st.UpsertBotBudgetPause(ctx, *p); err != nil {
+		t.Fatal(err)
+	}
+	f.eng.showBudgetPause(ctx, f.pod.ID, f.bot.ID, true)
+	for _, want := range []string{"Paused: waiting for model budget headroom", "Paused: model budget reached"} {
+		if s, ok := f.eng.LiveState(f.bot.ID); !ok || s.State != model.BotStatePausedBudget || s.CurrentActivity != want {
+			t.Errorf("state %q, %q; want %q", s.State, s.CurrentActivity, want)
+		}
+		f.eng.SweepBudgetPauses(ctx) // the budget is spent
+	}
+}
+
+// A bot that is paused again while the end of its last pause is told stays paused: before the
+// event of that end, or after it. A bot without events has no loop that would correct it.
+func TestEndOfAPauseKeepsTheStateOfTheNext(t *testing.T) {
+	ctx := context.Background()
+	for _, afterEvent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after the event %v", afterEvent), func(t *testing.T) {
+			f, st, raise, _ := pausedBot(t)
+			evs, err := f.st.ListBudgetPausedMailbox(ctx, f.bot.ID)
+			if err != nil || len(evs) != 1 {
+				t.Fatalf("%d parked events, %v", len(evs), err)
+			}
+			if err := f.st.UpdateMailboxStatus(ctx, evs[0].ID, model.MailboxDone); err != nil {
+				t.Fatal(err)
+			}
+			later, err := f.st.GetBotBudgetPause(ctx, f.bot.ID)
+			if err != nil || later == nil {
+				t.Fatalf("%+v, %v", later, err)
+			}
+			later.PausedAt = later.PausedAt.Add(time.Second)
+			again := func() {
+				if err := f.st.UpsertBotBudgetPause(ctx, *later); err != nil {
+					t.Error(err)
+				}
+				f.eng.showBudgetPause(ctx, f.pod.ID, f.bot.ID, true)
+			}
+			if afterEvent {
+				st.onPending = func() { st.onPending = nil; again() } // the end looks for events after its own
+			} else {
+				st.afterEnd = again
+			}
+			if n := raise(); n != 1 {
+				t.Errorf("%d resumed, want 1", n)
+			}
+			f.waitLoopEnd(t)
+			if p, err := f.st.GetBotBudgetPause(ctx, f.bot.ID); err != nil || p == nil {
+				t.Errorf("the pause: %+v, %v", p, err)
+			}
+			if b, err := f.st.GetBot(ctx, f.bot.ID); err != nil || b.State != model.BotStatePausedBudget {
+				t.Errorf("state %q, %v; want %q", b.State, err, model.BotStatePausedBudget)
+			}
+		})
+	}
+}
+
+// The sweep that takes up a bot after an error leaves the state of a bot that runs alone.
+func TestSweepKeepsTheStateOfARunningBot(t *testing.T) {
+	ctx := context.Background()
+	f, _, _ := newSpentBudget(t)
+	for _, state := range []string{model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting, model.BotStateWaitingInput} {
+		f.eng.setState(ctx, f.pod.ID, f.bot.ID, state, "busy")
+		f.eng.retryLater(f.bot.ID)
+		f.eng.SweepBudgetPauses(ctx)
+		if b, err := f.st.GetBot(ctx, f.bot.ID); err != nil || b.State != state {
+			t.Errorf("state %q, %v; want %q", b.State, err, state)
+		}
+		if s, _ := f.eng.LiveState(f.bot.ID); s.CurrentActivity != "busy" {
+			t.Errorf("%s: activity %q", state, s.CurrentActivity)
+		}
 	}
 }
