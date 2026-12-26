@@ -4255,6 +4255,7 @@ func (m *SandboxManager) ensureStatsSeededLocked(ctx context.Context, ps *podSta
 
 // resetStatsLocked clears cached container/per-process stats. Caller holds ps.mu.
 func resetStatsLocked(ps *podState) {
+	maps.DeleteFunc(ps.topExecs, func(_ string, ex *topExec) bool { return ex.cid != ps.containerID })
 	ps.lastStatsAt = time.Time{}
 	ps.lastCPUTotal = 0
 	ps.lastCPUSystem = 0
@@ -4297,7 +4298,7 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 // group: the engines begin an exec as the leader of one. Where it is not, only the script is
 // ended. The watch reads from a pipe that only the script has open, and so ends with it. What
 // blocks holds nothing of the exec open: its stdout is a pipe of the script's, its stderr null.
-// A process of the Pod's user can still stop both (SIGSTOP): see topRunsLocked.
+// A process of the Pod's user can still stop both (SIGSTOP): see podState.topRuns.
 //
 // It reads /proc, or $RATCHET_TOP_PROC in tests, for up to $RATCHET_TOP_SECS there (the exec's
 // env is empty).
@@ -4601,6 +4602,18 @@ func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st mode
 	}
 	ps.seePod(pod)
 
+	// Whether an earlier script still runs. The engine is asked without ps.mu, as it can hang.
+	if ids := ps.topExecsToAsk(insp.ID, false); len(ids) > 0 {
+		unlock()
+		answers := m.askTopExecs(callCtx, ids)
+		ctx, unlock = ps.lock(callCtx)
+		if ps.containerID != insp.ID {
+			return model.PodVMStatus{}, true, nil
+		}
+		ps.takeTopAnswers(answers)
+	}
+	runs := ps.topRuns(insp.ID)
+
 	m.updateStatsLocked(ctx, ps, insp.ID)
 	now := time.Now()
 
@@ -4618,13 +4631,12 @@ func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st mode
 	var stdout []byte
 	code := 0
 	execID := ""
-	runs := m.topRunsLocked(ctx, ps, insp.ID)
 	if !runs {
 		createCtx, createCancel := context.WithTimeout(ctx, serverExecTimeout) // a teardown ends it
 		execID, err = m.docker.CreateExec(createCtx, insp.ID, cfg)
 		createCancel()
 	}
-	if (runs || err != nil) && ctx.Err() != nil && callCtx.Err() == nil {
+	if err != nil && ctx.Err() != nil && callCtx.Err() == nil {
 		return model.PodVMStatus{}, true, nil
 	}
 	if !runs && err == nil {
@@ -6974,6 +6986,66 @@ type topExec struct {
 	self int
 	left bool // nobody waits for it any more, but it may still run
 	head []byte
+
+	asked  time.Time // when the engine was last asked about it
+	silent bool      // and did not answer in topAskLimit
+}
+
+// topAskLimit is how long the engine has to tell of the execs of procTopScript, all together.
+// Mostly ps.mu is held meanwhile, so one about which it said nothing is asked for again only
+// after topAskPause.
+const (
+	topAskLimit = time.Second
+	topAskPause = 15 * time.Second
+)
+
+// topAnswer is what the engine told of an exec.
+type topAnswer struct {
+	insp   *ExecInspect
+	err    error
+	silent bool // nothing, in topAskLimit
+}
+
+// askTopExecs asks the engine about ids. ps.mu need not be held.
+func (m *SandboxManager) askTopExecs(callCtx context.Context, ids []string) map[string]topAnswer {
+	ctx, cancel := context.WithTimeout(callCtx, topAskLimit)
+	defer cancel()
+	answers := map[string]topAnswer{}
+	for _, id := range ids {
+		insp, err := m.docker.InspectExec(ctx, id)
+		answers[id] = topAnswer{insp, err, err != nil && ctx.Err() != nil && callCtx.Err() == nil}
+	}
+	return answers
+}
+
+// topExecsToAsk are the ids of the execs in container cid about which the engine is to be asked,
+// or only of those of which it has not told the PID. Caller must hold ps.mu.
+func (ps *podState) topExecsToAsk(cid string, unknown bool) (ids []string) {
+	for id, ex := range ps.topExecs {
+		known := ex.pid > 0 && (unknown || time.Since(ex.asked) < topAskLimit)
+		if ex.cid == cid && !known && !(ex.silent && time.Since(ex.asked) < topAskPause) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// takeTopAnswers keeps the PIDs, and forgets the scripts that were left and have ended. Caller
+// must hold ps.mu.
+func (ps *podState) takeTopAnswers(answers map[string]topAnswer) {
+	for id, a := range answers {
+		ex := ps.topExecs[id]
+		if ex == nil {
+			continue
+		}
+		ex.asked, ex.silent = time.Now(), a.silent
+		switch {
+		case ex.left && (errors.Is(a.err, ErrNotFound) || (a.err == nil && !a.insp.Running)):
+			delete(ps.topExecs, id)
+		case a.err == nil && a.insp.Running:
+			ex.pid = a.insp.Pid
+		}
+	}
 }
 
 // topSelfWait is how long a list of processes waits for a script that has just begun to tell
@@ -6999,13 +7071,10 @@ func (ex *topExec) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// topRunsLocked reports whether a procTopScript still runs in container cid: one that did not
-// end in its time, as it cannot be ended from outside. Another one would do no better, and they
-// would pile up. While the engine does not tell, it runs. What is of another container went with
-// it. Caller must hold ps.mu.
-func (m *SandboxManager) topRunsLocked(ctx context.Context, ps *podState, cid string) bool {
-	maps.DeleteFunc(ps.topExecs, func(_ string, ex *topExec) bool { return ex.left && ex.cid != cid })
-	m.findTopExecsLocked(ctx, ps, false)
+// topRuns reports whether a procTopScript still runs in container cid: one that did not end in
+// its time, as it cannot be ended from outside. Another one would do no better, and they would
+// pile up. While the engine does not tell, it runs. Caller must hold ps.mu.
+func (ps *podState) topRuns(cid string) bool {
 	for _, ex := range ps.topExecs {
 		if ex.cid == cid {
 			return true
@@ -7036,7 +7105,7 @@ func (ex *topExec) in(script map[string]bool) string {
 // known by the PID of the exec, from the engine and from the script's own output; a process
 // cannot make itself one of them. Caller must hold ps.mu.
 func (m *SandboxManager) containerTopLocked(ctx context.Context, ps *podState, cid string) (*ContainerTopResponse, error) {
-	m.findTopExecsLocked(ctx, ps, false)
+	ps.takeTopAnswers(m.askTopExecs(ctx, ps.topExecsToAsk(cid, false)))
 	top, err := m.docker.ContainerTop(ctx, cid)
 	if err != nil {
 		return nil, err
@@ -7044,7 +7113,7 @@ func (m *SandboxManager) containerTopLocked(ctx context.Context, ps *podState, c
 	if len(ps.topExecs) == 0 {
 		return top, nil
 	}
-	m.findTopExecsLocked(ctx, ps, true) // one that began in between
+	ps.takeTopAnswers(m.askTopExecs(ctx, ps.topExecsToAsk(cid, true))) // one that began in between
 	script := withTopScriptMark(top)
 	ours := map[string]bool{}
 	var wait <-chan time.Time
@@ -7081,23 +7150,6 @@ func withTopScriptMark(top *ContainerTopResponse) map[string]bool {
 		}
 	}
 	return pids
-}
-
-// findTopExecsLocked asks the engine for the PIDs of ps.topExecs, or only for those not known
-// yet, and forgets the ones that were left and have ended.
-func (m *SandboxManager) findTopExecsLocked(ctx context.Context, ps *podState, unknown bool) {
-	for id, ex := range ps.topExecs {
-		if unknown && ex.pid > 0 {
-			continue
-		}
-		insp, err := m.docker.InspectExec(ctx, id)
-		switch {
-		case ex.left && (errors.Is(err, ErrNotFound) || (err == nil && !insp.Running)):
-			delete(ps.topExecs, id)
-		case err == nil && insp.Running:
-			ex.pid = insp.Pid
-		}
-	}
 }
 
 // withoutTopScript leaves out the processes with a PID of ours and their descendants.

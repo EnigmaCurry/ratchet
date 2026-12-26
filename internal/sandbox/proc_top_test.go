@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,6 +54,7 @@ func TestProcTopScriptReadsStatFields(t *testing.T) {
 
 	cmd := exec.Command(bash, "-c", procTopScript)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RATCHET_TOP_PROC=" + root}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // which it can kill
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("procTopScript: %v\n%s", err, out)

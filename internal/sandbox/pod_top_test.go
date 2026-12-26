@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -414,6 +415,7 @@ func TestHangingTopDoesNotHoldUpReset(t *testing.T) {
 func TestTopScriptTellsItsPID(t *testing.T) {
 	cmd := exec.Command("bash", "-c", procTopScript)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RATCHET_TOP_PROC=" + t.TempDir()}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // which it can kill
 	out := &topExec{told: make(chan struct{})}
 	cmd.Stdout = out
 	if err := cmd.Start(); err != nil {

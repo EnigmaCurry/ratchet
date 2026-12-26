@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -16,15 +18,21 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// runTopScript runs procTopScript on this machine with proc as its /proc, as the leader of a
-// process group or not. Nobody is to have its output open after it.
+// runTopScript runs procTopScript on this machine with proc as its /proc: as the leader of its
+// process group, as an exec is, or as the child of a shell that leads it and then prints "status "
+// and its exit code. The script can kill its group, so it is never that of the tests. Nobody is
+// to have its output open after it.
 func runTopScript(t *testing.T, proc, secs string, leader bool) (out string, cmd *exec.Cmd, err error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	cmd = exec.CommandContext(ctx, "bash", "-c", procTopScript)
+	args := []string{"-c", procTopScript}
+	if !leader {
+		args = []string{"-c", `bash -c "$1"; echo "status $?"`, "bash", procTopScript}
+	}
+	cmd = exec.CommandContext(ctx, "bash", args...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RATCHET_TOP_PROC=" + proc, "RATCHET_TOP_SECS=" + secs}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: leader}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -38,9 +46,7 @@ func runTopScript(t *testing.T, proc, secs string, leader bool) (out string, cmd
 	}
 	all := make(chan []byte, 1)
 	go func() { b, _ := io.ReadAll(r); all <- b }()
-	if leader {
-		t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
-	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	err = cmd.Wait()
 	if ctx.Err() != nil {
 		t.Error("the script did not end")
@@ -104,14 +110,17 @@ func TestTopScriptEndsWhenAReadBlocks(t *testing.T) {
 				if took := time.Since(began); took < 900*time.Millisecond || took > 9*time.Second {
 					t.Errorf("it took %v", took)
 				}
-				if st, _ := cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !st.Signaled() || st.Signal() != syscall.SIGKILL {
-					t.Errorf("%v: %q", err, out)
-				}
 				if strings.Contains(out, "work 8") {
 					t.Errorf("it went on: %q", out)
 				}
 				if !leader {
+					if err != nil || !strings.HasSuffix(out, "status 137\n") {
+						t.Errorf("%v: %q, want only the script killed", err, out)
+					}
 					return
+				}
+				if st, _ := cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !st.Signaled() || st.Signal() != syscall.SIGKILL {
+					t.Errorf("%v: %q", err, out)
 				}
 				for syscall.Kill(-cmd.Process.Pid, 0) == nil { // until init has reaped them
 					if time.Since(began) > 10*time.Second {
@@ -121,6 +130,13 @@ func TestTopScriptEndsWhenAReadBlocks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestTopScriptHasTheTimeOfItsExec: the watch waits as long as the server does.
+func TestTopScriptHasTheTimeOfItsExec(t *testing.T) {
+	if want := fmt.Sprintf(`-t "${RATCHET_TOP_SECS:-%d}"`, int(serverExecTimeout.Seconds())); !strings.Contains(procTopScript, want) {
+		t.Errorf("no %s in the script", want)
 	}
 }
 
@@ -299,5 +315,188 @@ func TestTeardownEndsWaitForTopScript(t *testing.T) {
 			continue
 		}
 		close(hold)
+	}
+}
+
+// hangTopInspect has the engine not answer about the exec of procTopScript until release. asked
+// gets each question.
+func hangTopInspect(t *testing.T, h *bootHarness) (asked chan struct{}, release func()) {
+	t.Helper()
+	asked = make(chan struct{}, 100)
+	hang := make(chan struct{})
+	h.f.mu.Lock()
+	h.f.execInspectHook = func(ex *fakeExec) (int, string) {
+		if ex.cfg.Cmd[len(ex.cfg.Cmd)-1] == procTopScript {
+			asked <- struct{}{}
+			<-hang
+		}
+		return 0, ""
+	}
+	h.f.mu.Unlock()
+	released := false
+	release = func() {
+		if !released {
+			released = true
+			close(hang)
+		}
+	}
+	t.Cleanup(release)
+	return asked, release
+}
+
+// TestHangingTopInspectHoldsUpLittle: while the engine does not tell whether an earlier script still
+// runs, a list asks it once, shortly, and does not hold up the Pod's other work. A status, which
+// does, asks again only after a while.
+func TestHangingTopInspectHoldsUpLittle(t *testing.T) {
+	h, begun, _ := stuckTop(t)
+	asked, _ := hangTopInspect(t, h)
+	ps := h.m.getPodState(podKey(h.pod))
+	pauseOver := func() {
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		for _, ex := range ps.topExecs {
+			ex.asked = time.Time{}
+		}
+	}
+	pauseOver()
+	write := func(when string, most time.Duration) {
+		t.Helper()
+		at := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if ok, err := h.m.WriteFileBytesIfActive(ctx, h.pod, "/workspace/x", []byte("x")); !ok || err != nil {
+			t.Errorf("%s: %v %v", when, ok, err)
+		}
+		if d := time.Since(at); d > most {
+			t.Errorf("%s: a write waited %v", when, d)
+		}
+	}
+
+	gaveUp, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, _ = h.m.PodTop(gaveUp, h.pod) // which tells nothing of the engine
+	cancel()
+	<-asked
+	list := make(chan model.PodVMStatus, 1)
+	at := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		st, err := h.m.PodTop(ctx, h.pod)
+		if err != nil {
+			t.Error(err)
+		}
+		list <- st
+	}()
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the list did not ask")
+	}
+	write("a list asks", topAskLimit/2)
+	if st := <-list; !st.ProcessesFromEngine || len(st.Processes) == 0 {
+		t.Errorf("%+v", st)
+	}
+	if d := time.Since(at); d > 3*topAskLimit {
+		t.Errorf("the list took %v", d)
+	}
+	h.listOf(t, true)
+	if _, err := h.m.PodStatus(context.Background(), h.pod); err != nil {
+		t.Error(err)
+	}
+	if n := len(asked); n != 0 {
+		t.Errorf("%d more questions within the pause", n)
+	}
+
+	pauseOver()
+	status := make(chan struct{})
+	go func() {
+		defer close(status)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = h.m.PodStatus(ctx, h.pod)
+	}()
+	<-asked
+	write("a status asks", 2*topAskLimit)
+	<-status
+	if n := len(asked); n != 0 {
+		t.Errorf("the status asked %d times more", n)
+	}
+	if n := begun(); n != 1 {
+		t.Errorf("%d scripts", n)
+	}
+}
+
+// TestTeardownWhileEarlierTopScriptRuns: a list that asks about an earlier script holds up no
+// teardown, and then tells that the Pod is stopped.
+func TestTeardownWhileEarlierTopScriptRuns(t *testing.T) {
+	h, _, _ := stuckTop(t)
+	asked, release := hangTopInspect(t, h)
+	list := make(chan string, 1)
+	go func() {
+		st, err := h.m.PodTop(context.Background(), h.pod)
+		list <- fmt.Sprint(st.State, " ", err)
+	}()
+	<-asked
+	at := time.Now()
+	if err := h.m.ResetPodVM(context.Background(), h.pod); err != nil {
+		t.Error(err)
+	}
+	if d := time.Since(at); d > topAskLimit/2 {
+		t.Errorf("the reset waited %v", d)
+	}
+	release()
+	if got := <-list; got != "reaped <nil>" {
+		t.Error(got)
+	}
+	ps := h.m.getPodState(podKey(h.pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if n := len(ps.topExecs); n != 0 {
+		t.Errorf("%d scripts of the old container are kept", n)
+	}
+}
+
+// countedCtx counts who waits for its end by context.AfterFunc.
+type countedCtx struct {
+	context.Context
+	done chan struct{}
+	n    *atomic.Int32
+}
+
+func (c countedCtx) Done() <-chan struct{} { return c.done }
+
+func (c countedCtx) AfterFunc(func()) (stop func() bool) {
+	c.n.Add(1)
+	return func() bool { c.n.Add(-1); return true }
+}
+
+// TestOnTeardown: the next teardown calls it, also if one gave up waiting before, and nothing
+// stays of a list that is done.
+func TestOnTeardown(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	h.start()
+	ps := h.m.getPodState(podKey(h.pod))
+	_, unlock := ps.lock(context.Background())
+	ps.abortHolders()() // gave up
+	called := make(chan struct{})
+	ps.onTeardown(func() { close(called) })
+	done := ps.abortHolders()
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Error("it is not called")
+	}
+	unlock()
+	done()
+
+	listsInPod(h.f, topScriptRow)
+	waiting := countedCtx{context.Background(), make(chan struct{}), &atomic.Int32{}}
+	ps.abortMu.Lock()
+	ps.abortCtx, ps.abortCancel = waiting, func() {}
+	ps.abortMu.Unlock()
+	h.listOf(t, false)
+	if n := waiting.n.Load(); n != 0 {
+		t.Errorf("%d still wait for a teardown", n)
 	}
 }
