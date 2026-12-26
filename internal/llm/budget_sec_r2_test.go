@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -171,8 +172,6 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 1000, model.BudgetPeriodDay)
 	_, _ = st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, bob.ID, 100000, model.BudgetPeriodDay)
 
-	router.SetBudgetWaitTimeout(250 * time.Millisecond)
-
 	aliceTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "pa", OwnerUserID: alice.ID}, model.Bot{ID: "ba", PodID: "pa"}, "chat")
 	bobTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "pb", OwnerUserID: bob.ID}, model.Bot{ID: "bb", PodID: "pb"}, "chat")
 	ownerTarget, _ := router.ResolveBotModel(ctx, model.Pod{ID: "po", OwnerUserID: owner.ID}, model.Bot{ID: "bo", PodID: "po"}, "chat")
@@ -197,94 +196,182 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 	}()
 	<-firstEntered
 
-	// Park 32 concurrent Alice waiters (testing wake storm + context deadlines).
-	const numWaiters = 32
-	var timedOut atomic.Int32
-	var canceled atomic.Int32
-	waiterStart := time.Now()
-	var waiterWG sync.WaitGroup
-	for i := 0; i < numWaiters; i++ {
-		waiterWG.Add(1)
-		go func(idx int) {
-			defer waiterWG.Done()
-			wctx := ctx
-			var cancel context.CancelFunc
-			if idx%4 == 0 {
-				wctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
-				defer cancel()
-			}
-			_, cerr := router.CompleteStream(wctx, model.ChatRequest{
-				UserID: alice.ID, BotID: fmt.Sprintf("ba-%d", idx+1), Target: aliceTarget, MaxTokens: 1000,
-				Messages: []model.ChatMessage{{Role: "user", Content: "alice-wait"}},
-			}, nil)
-			if errors.Is(cerr, model.ErrGrantBudgetExceeded) {
-				var gbe *model.GrantBudgetExceededError
-				if !errors.As(cerr, &gbe) || gbe.PauseReason != model.BudgetPauseReasonInFlight {
-					t.Errorf("waiter %d expected PauseReason=in_flight, got %v", idx, cerr)
+	// park starts as many of Alice's calls as may wait at once, some of them with a deadline.
+	const numWaiters = maxBudgetReserveWaiters
+	park := func(ctx context.Context, deadline time.Duration) (done chan struct{}, timedOut, canceled *atomic.Int32) {
+		done, timedOut, canceled = make(chan struct{}), new(atomic.Int32), new(atomic.Int32)
+		var waiters sync.WaitGroup
+		for idx := range numWaiters {
+			waiters.Go(func() {
+				wctx := ctx
+				if idx%4 == 0 && deadline > 0 {
+					var cancel context.CancelFunc
+					wctx, cancel = context.WithTimeout(ctx, deadline)
+					defer cancel()
 				}
-				timedOut.Add(1)
-			} else if errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, context.Canceled) {
-				if errors.Is(cerr, model.ErrBotModelUnavailable) {
-					t.Errorf("waiter %d context error must never match ErrBotModelUnavailable: %v", idx, cerr)
+				_, cerr := router.CompleteStream(wctx, model.ChatRequest{
+					UserID: alice.ID, BotID: fmt.Sprintf("ba-%d", idx+1), Target: aliceTarget, MaxTokens: 1000,
+					Messages: []model.ChatMessage{{Role: "user", Content: "alice-wait"}},
+				}, nil)
+				if errors.Is(cerr, model.ErrGrantBudgetExceeded) {
+					var gbe *model.GrantBudgetExceededError
+					if !errors.As(cerr, &gbe) || gbe.PauseReason != model.BudgetPauseReasonInFlight {
+						t.Errorf("waiter %d expected PauseReason=in_flight, got %v", idx, cerr)
+					}
+					timedOut.Add(1)
+				} else if errors.Is(cerr, context.DeadlineExceeded) || errors.Is(cerr, context.Canceled) {
+					if errors.Is(cerr, model.ErrBotModelUnavailable) {
+						t.Errorf("waiter %d context error must never match ErrBotModelUnavailable: %v", idx, cerr)
+					}
+					canceled.Add(1)
+				} else {
+					t.Errorf("waiter %d unexpected err: %v", idx, cerr)
 				}
-				canceled.Add(1)
-			} else {
-				t.Errorf("waiter %d unexpected err: %v", idx, cerr)
-			}
-		}(i)
+			})
+		}
+		go func() { waiters.Wait(); close(done) }()
+		return done, timedOut, canceled
 	}
-
-	// Launch wake storm: 20 rapid NotifyGrantChanged + NotifyModelGrantsChanged while waiters are parked.
-	stormDone := make(chan struct{})
-	go func() {
-		defer close(stormDone)
-		for i := 0; i < 20; i++ {
+	gs := router.budget.stateFor(budgetGrantKey{spenderUserID: alice.ID, modelRowID: m.ID})
+	parked := func() int {
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		return int(gs.waiters)
+	}
+	// storm wakes the waiters so many times, or until stop is closed.
+	storm := func(times int, stop chan struct{}) {
+		for i := range times {
 			router.NotifyGrantChanged(alice.ID, m.ID)
 			if i%5 == 0 {
 				router.NotifyModelGrantsChanged(m.ID)
 			}
-			time.Sleep(8 * time.Millisecond)
+			select {
+			case <-stop:
+				return
+			case <-time.After(8 * time.Millisecond):
+			}
 		}
-	}()
+	}
 
-	// Meanwhile, Owner and Bob MUST both complete quickly without starvation.
+	// Owner and Bob complete while Alice's call and all her waiters stay, so they do not
+	// wait for any of them.
+	router.SetBudgetWaitTimeout(time.Hour)
+	parkCtx, parkCancel := context.WithCancel(ctx)
+	defer parkCancel()
+	waitersDone, timedOut, canceled := park(parkCtx, 0)
+	for deadline := time.Now().Add(30 * time.Second); parked() != numWaiters; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d waiters parked, want %d", parked(), numWaiters)
+		}
+	}
+	var storms sync.WaitGroup
+	stopStorm := make(chan struct{})
+	storms.Go(func() { storm(20, stopStorm) }) // each one also sends Bob back to look at his grant
+calls:
 	for i := 0; i < 5; i++ {
-		octx, ocancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		if _, err := router.CompleteStream(octx, model.ChatRequest{
-			UserID: owner.ID, BotID: "bo", Target: ownerTarget, MaxTokens: 128,
-			Messages: []model.ChatMessage{{Role: "user", Content: "owner-call"}},
-		}, nil); err != nil {
-			ocancel()
-			t.Fatalf("owner call %d starved during Alice wake storm: %v", i, err)
+		for _, call := range []struct {
+			who, userID, botID string
+			target             *model.LLMTarget
+		}{{"owner", owner.ID, "bo", ownerTarget}, {"bob", bob.ID, "bb", bobTarget}} {
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			_, err := router.CompleteStream(cctx, model.ChatRequest{
+				UserID: call.userID, BotID: call.botID, Target: call.target, MaxTokens: 128,
+				Messages: []model.ChatMessage{{Role: "user", Content: call.who + "-call"}},
+			}, nil)
+			cancel()
+			if err != nil {
+				t.Errorf("%s call %d starved during Alice wake storm: %v", call.who, i, err)
+				break calls
+			}
 		}
-		ocancel()
-
-		bctx, bcancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		if _, err := router.CompleteStream(bctx, model.ChatRequest{
-			UserID: bob.ID, BotID: "bb", Target: bobTarget, MaxTokens: 128,
-			Messages: []model.ChatMessage{{Role: "user", Content: "bob-call"}},
-		}, nil); err != nil {
-			bcancel()
-			t.Fatalf("bob call %d starved during Alice wake storm: %v", i, err)
-		}
-		bcancel()
+	}
+	close(stopStorm)
+	storms.Wait()
+	if n := parked(); n != numWaiters {
+		t.Errorf("%d of Alice's %d calls still wait", n, numWaiters)
+	}
+	parkCancel()
+	<-waitersDone
+	if timedOut.Load() != 0 || canceled.Load() != numWaiters {
+		t.Errorf("expected all %d waiters canceled, got timedOut=%d canceled=%d", numWaiters, timedOut.Load(), canceled.Load())
 	}
 
-	waiterWG.Wait()
-	waiterElapsed := time.Since(waiterStart)
-	<-stormDone
+	if t.Failed() {
+		closeGateOnce()
+		wg.Wait()
+		return
+	}
+
+	// Being woken does not restart a waiter's time: the storm goes on until all have ended.
+	router.SetBudgetWaitTimeout(250 * time.Millisecond)
+	waitersDone, timedOut, canceled = park(ctx, 100*time.Millisecond)
+	stopStorm = make(chan struct{})
+	storms.Go(func() { storm(math.MaxInt, stopStorm) })
+	select {
+	case <-waitersDone:
+	case <-time.After(30 * time.Second):
+		t.Errorf("%d waiters are still there after 30s of wakes, with a wait of 250ms", parked())
+	}
+	close(stopStorm)
+	storms.Wait()
 	closeGateOnce()
+	<-waitersDone
 	wg.Wait()
-
-	// Verify wake storm did NOT reset the 250ms waitTimeout.
-	if waiterElapsed > 1500*time.Millisecond {
-		t.Errorf("wake storm extended waiter lifetime far beyond 250ms waitTimeout: %v", waiterElapsed)
-	}
 	if timedOut.Load()+canceled.Load() != numWaiters {
 		t.Errorf("expected all %d waiters refused/canceled, got timedOut=%d canceled=%d", numWaiters, timedOut.Load(), canceled.Load())
 	}
 	if ownerHits.Load() != 5 || bobHits.Load() != 5 {
 		t.Errorf("owner=%d bob=%d, want 5/5", ownerHits.Load(), bobHits.Load())
+	}
+}
+
+// TestR2_WaitEndsInItsTime: a call that waits for budget alone gives up after the wait
+// timeout, not before it and not much later. If the machine stalls one wait, another is
+// timed; one that is too long by itself is so each time.
+func TestR2_WaitEndsInItsTime(t *testing.T) {
+	ctx := context.Background()
+	gate, entered := make(chan struct{}), make(chan struct{})
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		close(entered) // the only call that gets here
+		<-gate
+		writeSSEUsageResponse(w, "done", 100, 50, 0)
+	})
+	if _, err := st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 1000, model.BudgetPeriodDay); err != nil {
+		t.Fatal(err)
+	}
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(ctx context.Context) error {
+		_, err := router.CompleteStream(ctx, model.ChatRequest{UserID: alice.ID, BotID: "b", Target: target, MaxTokens: 1000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil)
+		return err
+	}
+	var holder sync.WaitGroup
+	holder.Go(func() { _ = call(ctx) })
+	defer holder.Wait()
+	defer close(gate)
+	<-entered
+
+	const wait = 500 * time.Millisecond
+	router.SetBudgetWaitTimeout(wait)
+	for try := 1; ; try++ {
+		wctx, cancel := context.WithTimeout(ctx, 4*wait)
+		at := time.Now()
+		err := call(wctx)
+		took := time.Since(at)
+		cancel()
+		inTime := errors.Is(err, model.ErrGrantBudgetExceeded)
+		if !inTime && !errors.Is(err, context.DeadlineExceeded) || inTime && took < wait {
+			t.Fatalf("a wait of %v ended after %v with %v", wait, took, err)
+		}
+		if inTime {
+			return
+		}
+		if try == 3 {
+			t.Fatalf("a wait of %v was not over after %v, %d times", wait, took, try)
+		}
 	}
 }
 

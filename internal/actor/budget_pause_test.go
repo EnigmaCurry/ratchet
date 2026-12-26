@@ -39,6 +39,16 @@ type budgetActorFixture struct {
 	now     *time.Time
 }
 
+// waitTurnEnded waits until nothing works on the bot's events.
+func (f *budgetActorFixture) waitTurnEnded(t *testing.T, botID string) {
+	t.Helper()
+	waitUntil(t, 30*time.Second, "the turn to end", func() bool {
+		f.eng.mu.Lock()
+		defer f.eng.mu.Unlock()
+		return !f.eng.running[botID]
+	})
+}
+
 func setupBudgetActorFixture(t *testing.T, onReq func(w http.ResponseWriter, r *http.Request, hit int32)) *budgetActorFixture {
 	t.Helper()
 	ctx := context.Background()

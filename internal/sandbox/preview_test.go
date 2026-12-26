@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -224,12 +226,7 @@ func TestPodPortRelayScripts(t *testing.T) {
 
 	// echoServer answers each connection's first line in upper case and then
 	// keeps the connection open, like a keep-alive HTTP server.
-	echoServer := func(t *testing.T, network, addr string) int {
-		t.Helper()
-		ln, err := net.Listen(network, addr)
-		if err != nil {
-			t.Skipf("cannot listen on %s %s: %v", network, addr, err)
-		}
+	echoServer := func(t *testing.T, ln net.Listener) int {
 		t.Cleanup(func() { _ = ln.Close() })
 		go func() {
 			for {
@@ -251,13 +248,63 @@ func TestPodPortRelayScripts(t *testing.T) {
 		return ln.Addr().(*net.TCPAddr).Port
 	}
 
+	// refusing returns a port of addr that nothing listens on and, as the test holds it,
+	// nothing else can: a connection to it is refused.
+	refusing := func(t *testing.T, family int, addr syscall.Sockaddr) (port int, err error) {
+		fd, err := syscall.Socket(family, syscall.SOCK_STREAM, 0)
+		if err != nil {
+			return 0, err
+		}
+		syscall.CloseOnExec(fd)
+		t.Cleanup(func() { _ = syscall.Close(fd) })
+		if err := syscall.Bind(fd, addr); err != nil {
+			return 0, err
+		}
+		name, err := syscall.Getsockname(fd)
+		if err != nil {
+			return 0, err
+		}
+		if in4, ok := name.(*syscall.SockaddrInet4); ok {
+			return in4.Port, nil
+		}
+		return name.(*syscall.SockaddrInet6).Port, nil
+	}
+	// refusing4 is such a port of 127.0.0.1 for which then does not say that it is in use.
+	refusing4 := func(t *testing.T, then func(port int) error) (int, error) {
+		t.Helper()
+		for try := 0; ; try++ {
+			port, err := refusing(t, syscall.AF_INET, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = then(port); !errors.Is(err, syscall.EADDRINUSE) || try == 20 {
+				return port, err
+			}
+		}
+	}
+
 	for name, relay := range relays {
 		for _, target := range []struct{ family, network, addr string }{
-			{"ipv4", "tcp4", "127.0.0.1:0"},
-			{"ipv6", "tcp6", "[::1]:0"},
+			{"ipv4", "tcp4", "127.0.0.1:%d"},
+			{"ipv6", "tcp6", "[::1]:%d"},
 		} {
 			t.Run(name+"/"+target.family, func(t *testing.T) {
-				port := echoServer(t, target.network, target.addr)
+				var ln net.Listener
+				listen := func(port int) (err error) {
+					ln, err = net.Listen(target.network, fmt.Sprintf(target.addr, port))
+					return err
+				}
+				var err error
+				if target.family == "ipv4" {
+					err = listen(0)
+				} else {
+					// The relay asks 127.0.0.1 first, where the port could be another program's.
+					_, err = refusing4(t, listen)
+				}
+				if err != nil {
+					t.Skipf("cannot listen on %s: %v", target.network, err)
+				}
+				port := echoServer(t, ln)
 				cmd := relay(port)
 				stdin, _ := cmd.StdinPipe()
 				stdout, _ := cmd.StdoutPipe()
@@ -293,13 +340,13 @@ func TestPodPortRelayScripts(t *testing.T) {
 		}
 
 		t.Run(name+"/refused", func(t *testing.T) {
-			// Reserve a port, then free it so nothing is listening there.
-			ln, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
+			port, err := refusing4(t, func(port int) error {
+				_, err := refusing(t, syscall.AF_INET6, &syscall.SockaddrInet6{Addr: [16]byte{15: 1}, Port: port})
+				return err
+			})
+			if errors.Is(err, syscall.EADDRINUSE) { // any other: there is no ::1 to connect to
+				t.Fatal(err)
 			}
-			port := ln.Addr().(*net.TCPAddr).Port
-			_ = ln.Close()
 
 			out, err := relay(port).Output()
 			if err != nil {

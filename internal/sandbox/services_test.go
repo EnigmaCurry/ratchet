@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"sort"
 	"strings"
@@ -880,6 +881,7 @@ func TestServicesEventCarriesNoText(t *testing.T) {
 func TestServicesSlowPodDoesNotStallOthers(t *testing.T) {
 	rt := newFakeSvcRuntime()
 	rt.block = map[string]chan struct{}{"slow": make(chan struct{})}
+	rt.blocked = make(chan string, 1)
 	rt.setConfig("slow", svcFile)
 	rt.setConfig("fast", svcFile)
 	sv := newServiceSupervisor(rt)
@@ -891,40 +893,31 @@ func TestServicesSlowPodDoesNotStallOthers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sv.tickAsync(ctx, slow, "slow") // blocks reading its file
+	select {
+	case <-rt.blocked:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the slow tick did not begin")
+	}
 	for i := 0; i < 3; i++ {
 		sv.tickAsync(ctx, slow, "slow") // skipped: still in flight
 	}
 	sv.tickAsync(ctx, fast, "fast")
-	deadline := time.Now().Add(5 * time.Second)
-	for rt.launchCount("web") == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the fast pod was not supervised while the slow one hung")
-		}
-		time.Sleep(5 * time.Millisecond)
+	inFlight := func() string {
+		sv.flightMu.Lock()
+		defer sv.flightMu.Unlock()
+		return fmt.Sprint(sv.inflight)
+	}
+	waitFor(t, 30*time.Second, "the fast pod's tick to end while the slow one hangs", func() bool {
+		return inFlight() == fmt.Sprint(map[string]bool{podKey(slow): true})
+	})
+	if n := rt.launchCount("web"); n != 1 {
+		t.Fatalf("web was started %d times, want only the fast pod's", n)
 	}
 	if !sv.known(slow) {
 		t.Fatal("known() must not wait on a busy pod")
 	}
-	sv.flightMu.Lock()
-	n := len(sv.inflight)
-	sv.flightMu.Unlock()
-	if n != 1 {
-		t.Fatalf("%d ticks in flight, want only the slow pod's", n)
-	}
 	close(rt.block["slow"])
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		sv.flightMu.Lock()
-		n = len(sv.inflight)
-		sv.flightMu.Unlock()
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the slow tick never finished")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, 30*time.Second, "the slow tick to end", func() bool { return inFlight() == "map[]" })
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if len(rt.launches) != 4 { // web and job in each pod, once

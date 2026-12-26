@@ -191,7 +191,7 @@ func TestCaramelStreamSpeechPayloadAndVoiceAliases(t *testing.T) {
 }
 
 func TestCaramelChunkedStreamingFlushingAndCancellation(t *testing.T) {
-	chunkWritten := make(chan struct{})
+	firstPassedOn := make(chan struct{})
 	upstreamCanceled := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -201,11 +201,14 @@ func TestCaramelChunkedStreamingFlushingAndCancellation(t *testing.T) {
 		if fl != nil {
 			fl.Flush()
 		}
+		select { // two that arrive together can be passed on together
+		case <-firstPassedOn:
+		case <-r.Context().Done():
+		}
 		_, _ = w.Write(make([]byte, 3072))
 		if fl != nil {
 			fl.Flush()
 		}
-		close(chunkWritten)
 		<-r.Context().Done()
 		close(upstreamCanceled)
 	}))
@@ -221,23 +224,22 @@ func TestCaramelChunkedStreamingFlushingAndCancellation(t *testing.T) {
 		doneErr <- c.StreamSpeech(ctx, model.SpeechRequest{Text: "long speech"}, &dst)
 	}()
 
-	select {
-	case <-chunkWritten:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for initial streamed chunks")
+	// Each chunk is written and then flushed, the first before there is a second.
+	passedOn := func(bytes, flushes int) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); len(dst.Bytes()) < bytes || dst.FlushCount() < flushes; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d bytes and %d flushes before cancel, want %d and at least %d", len(dst.Bytes()), dst.FlushCount(), bytes, flushes)
+			}
+		}
+		if n := len(dst.Bytes()); n != bytes {
+			t.Fatalf("streamed bytes before cancel = %d, want %d", n, bytes)
+		}
 	}
-
-	// Wait briefly for client to read and flush the two chunks before cancelling.
-	deadline := time.Now().Add(2 * time.Second)
-	for len(dst.Bytes()) < 6144 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if len(dst.Bytes()) != 6144 {
-		t.Fatalf("streamed bytes before cancel = %d, want 6144", len(dst.Bytes()))
-	}
-	if dst.FlushCount() < 2 {
-		t.Fatalf("expected flush per chunk (>=2), got %d", dst.FlushCount())
-	}
+	passedOn(3072, 1)
+	first := dst.FlushCount()
+	close(firstPassedOn)
+	passedOn(6144, first+1)
 
 	cancel()
 
