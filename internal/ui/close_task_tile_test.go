@@ -72,7 +72,7 @@ const disposedTiles = [];
 const makeForm = (html) => {
   const taskMatch = html.match(/data-task-id="([^"]*)"/);
   const tileMatch = html.match(/data-tile-id="([^"]*)"/);
-  const submitBtn = { disabled: false, textContent: "Close Task" };
+  const submitBtn = { disabled: false, textContent: "Close Task", setAttribute: () => {}, removeAttribute: () => {}, focus: () => {} };
   const notifyCb = { checked: false };
   return {
     dataset: {
@@ -436,7 +436,7 @@ const modalRoot = {
 const makeForm = (html) => {
   const taskMatch = html.match(/data-task-id="([^"]*)"/);
   const tileMatch = html.match(/data-tile-id="([^"]*)"/);
-  const submitBtn = { disabled: false, textContent: "Close Task" };
+  const submitBtn = { disabled: false, textContent: "Close Task", setAttribute: () => {}, removeAttribute: () => {}, focus: () => {} };
   const notifyCb = { checked: false };
   return {
     dataset: {
@@ -617,5 +617,16 @@ const run = (src) => vm.runInContext(src, sb);
 	}
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// TestCloseTaskButtonUnitTests runs web/close-task.test.mjs: the button while the server closes the task.
+func TestCloseTaskButtonUnitTests(t *testing.T) {
+	nodePath := findNodeBinary()
+	if nodePath == "" {
+		t.Skip("node not installed")
+	}
+	if out, err := exec.Command(nodePath, "--test", "../../web/close-task.test.mjs").CombinedOutput(); err != nil {
+		t.Fatalf("node --test web/close-task.test.mjs failed: %v\n%s", err, out)
 	}
 }

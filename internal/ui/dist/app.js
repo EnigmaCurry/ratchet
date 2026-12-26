@@ -5009,7 +5009,13 @@ async function saveEditTask(form) {
   }
 }
 
+const closingTasks = new Set(); // the ids of the tasks the server is closing for this page
+
 function taskCloseAction(taskId, opts = {}) {
+  if (closingTasks.has(taskId)) {
+    toast("This task is being closed", "info");
+    return;
+  }
   const task = findBot(taskId);
   if (task && isTaskBot(task)) openCloseTaskModal(task, opts);
 }
@@ -5027,6 +5033,7 @@ function openCloseTaskModal(task, opts = {}) {
         ${field("Note / summary for parent", `<input type="text" name="summary" placeholder="e.g. Shipped the requested change" autocomplete="off">`)}
         ${field("Deliverable / output", `<textarea name="output" rows="4" placeholder="Leave blank to automatically include the task's latest reply" style="resize:vertical; min-height:64px"></textarea>`)}
       </div>
+      <div class="task-cross-endpoint-warn" id="task-close-error" role="alert" hidden></div>
     </form>`, {
     footerHTML: `<button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
     onMount: (root) => {
@@ -5044,25 +5051,50 @@ function openCloseTaskModal(task, opts = {}) {
   });
 }
 
+// setCloseTaskBusy shows in the dialog that the server is closing the task, or no longer.
+function setCloseTaskBusy(form, btn, busy) {
+  for (const el of form.elements || []) el.disabled = busy;
+  if (!btn) return;
+  btn.disabled = busy;
+  const label = esc(btn.textContent.trim());
+  btn.innerHTML = busy ? `<span class="spinner" aria-hidden="true"></span> ${label}` : label;
+  if (busy) btn.setAttribute("aria-busy", "true");
+  else btn.removeAttribute("aria-busy");
+}
+
 async function saveCloseTask(form) {
   const taskId = form.dataset.taskId;
+  if (closingTasks.has(taskId)) return;
   const tileId = form.dataset.tileId || "";
   const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
   const summary = String(new FormData(form).get("summary") || "").trim();
   const output = String(new FormData(form).get("output") || "").trim();
   const btn = findFormSubmitButton(form);
-  if (btn) btn.disabled = true;
+  const errEl = form.querySelector("#task-close-error");
+  if (errEl) errEl.hidden = true;
+  // The dialog can be dismissed meanwhile, and another one be open.
+  const dismissed = () => form.isConnected === false;
+  closingTasks.add(taskId);
+  setCloseTaskBusy(form, btn, true);
   try {
     await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
     toast(notifyParent ? "Task closed & parent notified" : "Task closed", "ok");
-    closeModal();
+    if (!dismissed()) closeModal();
     if (tileId && typeof closeTile === "function") {
       const leaf = typeof findTileLeafById === "function" ? findTileLeafById(state.tileRoot, tileId) : null;
       if (typeof findTileLeafById !== "function" || (leaf && leaf.botId === taskId)) closeTile(tileId);
     }
   } catch (e) {
     toast(e.message, "error");
-    if (btn) btn.disabled = false;
+    if (dismissed()) return;
+    setCloseTaskBusy(form, btn, false);
+    if (errEl) {
+      errEl.textContent = e.message;
+      errEl.hidden = false;
+    }
+    if (btn) btn.focus({ preventScroll: true }); // which it lost when it was disabled
+  } finally {
+    closingTasks.delete(taskId);
   }
 }
 

@@ -1539,6 +1539,8 @@ body.ui-dragging .pod-preview-canvas {
 }
 .btn:hover { background: var(--bg-3); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn[aria-busy="true"] { opacity: 0.8; cursor: progress; }
+.btn.primary > .spinner { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover { background: #3f8de4; }
 .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
