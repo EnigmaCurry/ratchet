@@ -491,6 +491,10 @@ just podman-install --domain ratchet.example.com --tls-mode acme-alpn
   Older backups still hold the
   plain secrets. An older version cannot read the encrypted ones: after a downgrade, enter
   them again and pair devices again.
+- **Upgrade notes, paired phones and workstations**: a device whose user has no account row
+  in Ratchet is refused with `403`, and pushes to it stop without a message. That can only
+  be so where it was paired before Ratchet had user accounts and its user has not opened
+  the page since: they have to open it once after the upgrade.
 - **Upgrade notes, webhooks**: a webhook now needs a secret. Those that were created
   without one stop working: see [Webhooks without a secret](#webhooks-without-a-secret). Also, a `secret_mode` other
   than `bearer` and `hmac_sha256` is refused: see
