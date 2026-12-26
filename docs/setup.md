@@ -956,8 +956,8 @@ restart Ratchet: that locks all Pods.
 reset, so the key of a deleted Pod that was unlocked stays in its memory until the Pod's
 auto-lock time is over or the server is restarted.
 
-A Pod whose containers or volume cannot be removed, as when the container engine is down, is
-kept with its workspace, files and chats: the volume is not touched while a container of the
+A Pod whose containers or volume cannot be removed, as when the container engine is down or
+does not say whose they are, is kept with its workspace, files and chats: the volume is not touched while a container of the
 Pod is left. If only its record in the database cannot be deleted, its data is gone, but it is
 still listed. The command names such Pods with the reason and ends with status `3`, and no Vault is
 reset: the old security keys are still enrolled and still work until a later run succeeds.
@@ -1073,7 +1073,10 @@ and that pause ends.
   own by their labels, also containers that were renamed. If one of its
   containers or its volume cannot be removed, for example because the other
   instance's container uses the volume, the Pod stays and the error names what
-  is in the way.
+  is in the way. The same goes if the engine does not answer whose a resource
+  is, for example because it is overloaded: Ratchet leaves it, and deleting or
+  resetting the Pod fails with the name of the resource. Try again when the
+  engine answers.
   After an upgrade from a version that did not label images, each Pod with
   extra packages rebuilds its image once, at its first use; this needs the
   package mirrors, and if it fails it is retried at the next use. Upgrade

@@ -26,6 +26,7 @@ type labelledEngine struct {
 	mu    sync.Mutex
 	has   map[string]string
 	asked []string // requests
+	blind string   // the GET of the resource with this key fails; "all": of any
 }
 
 func newLabelledEngine(t *testing.T, has map[string]string) *labelledEngine {
@@ -43,6 +44,10 @@ func newLabelledEngine(t *testing.T, has map[string]string) *labelledEngine {
 		id, there := e.has[key]
 		if !there {
 			emptyEngine(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && (e.blind == key || e.blind == "all") {
+			http.Error(w, `{"message":"timeout"}`, http.StatusInternalServerError)
 			return
 		}
 		if r.Method == http.MethodDelete {
@@ -225,5 +230,49 @@ func TestVaultResetWithoutPodsNeedsNoInstanceID(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfg.DataDir, config.InstanceIDFile)); !os.IsNotExist(err) {
 		t.Errorf("made an instance id: %v", err)
+	}
+}
+
+// If the engine does not say whose a resource is, vault-reset leaves it, and keeps the Pod and
+// the keys as with any Pod that it cannot remove.
+func TestVaultResetKeepsWhatItCannotTell(t *testing.T) {
+	for _, blind := range append([]string{"all"}, podKinds...) {
+		t.Run(blind, func(t *testing.T) {
+			cfg := fidoConfig(t)
+			t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
+			has := map[string]string{}
+			for _, kind := range podKinds {
+				has[kind+"p"] = "inst-b"
+			}
+			engine := newLabelledEngine(t, maps.Clone(has))
+			if engine.blind = blind; blind != "all" {
+				engine.blind += "p"
+			}
+			st, err := store.Open(cfg.DBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if _, err := st.CreatePod(t.Context(), model.Pod{ID: "p", Slug: "p", Encrypted: true, EncryptedDEK: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CreateWebAuthnCredential(t.Context(), model.WebAuthnCredential{User: "u", CredentialIDB64: "c", PublicKeyB64: "k", WrappedKey: "w"}); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errs := captureStdStreams(t, func() int { return runVaultReset([]string{"-yes"}) })
+			_, name, _ := strings.Cut(engine.blind, "/")
+			if code != vaultResetPodsKept || strings.Contains(out, "complete") || !strings.Contains(errs, "  - p (") || !strings.Contains(errs, name) {
+				t.Errorf("exit status %d, %q, %q", code, out, errs)
+			}
+			if left := engine.left(); !maps.Equal(left, has) {
+				t.Errorf("left on the engine: %v", slices.Sorted(maps.Keys(left)))
+			}
+			if _, err := st.GetPod(t.Context(), "p"); err != nil {
+				t.Error(err)
+			}
+			if creds, err := st.ListWebAuthnCredentials(t.Context(), "u"); err != nil || len(creds) != 1 {
+				t.Errorf("security keys %v, %v", creds, err)
+			}
+		})
 	}
 }

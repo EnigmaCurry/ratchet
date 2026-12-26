@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -546,40 +545,6 @@ func TestNoInstanceIDAsksTheEngineNothingMore(t *testing.T) {
 	without, with := steady(""), steady("inst-a")
 	if strings.Join(without, "\n") != strings.Join(with, "\n") {
 		t.Fatalf("steady-state ensure engine calls differ:\nwithout an id:\n%s\nwith one:\n%s", strings.Join(without, "\n"), strings.Join(with, "\n"))
-	}
-}
-
-// TestOwnershipInspectErrorFailsOpen (backlog #135, N6): when the engine
-// cannot inspect a container, the removal guard does not treat it as
-// foreign and removes it as before (the documented fail-open).
-func TestOwnershipInspectErrorFailsOpen(t *testing.T) {
-	ctx := context.Background()
-	m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
-	other, err := NewManager(config.Config{DockerHost: m.cfg.DockerHost, SandboxImage: m.cfg.SandboxImage, InstanceID: "inst-b"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const name = "ratchet-du-failopen"
-	if _, err := other.docker.CreateContainer(ctx, name, ContainerCreateConfig{Image: m.cfg.SandboxImage}); err != nil {
-		t.Fatal(err)
-	}
-	// With the inspect answered, the guard refuses.
-	if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); !errors.Is(err, ErrForeignInstance) || !f.has(name) {
-		t.Fatalf("guard with a working inspect: err %v, still there %v", err, f.has(name))
-	}
-	f.mu.Lock()
-	f.requestHook = func(method, path string) int {
-		if method == http.MethodGet && path == "/containers/"+name+"/json" {
-			return http.StatusInternalServerError
-		}
-		return 0
-	}
-	f.mu.Unlock()
-	if err := m.foreignContainer(ctx, kindVolumeUsageHelper, name); err != nil {
-		t.Fatalf("foreignContainer on an inspect error = %v, want nil (fail-open)", err)
-	}
-	if err := m.removeOwnedContainer(ctx, kindVolumeUsageHelper, name); err != nil || f.has(name) {
-		t.Fatalf("removal on an inspect error: err %v, still there %v (want removed, fail-open)", err, f.has(name))
 	}
 }
 

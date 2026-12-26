@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -534,27 +535,34 @@ func (m *SandboxManager) firewallSidecarImage() string {
 }
 
 // removePodFirewallLocked best-effort removes the Pod's ratchet-fw sidecar
-// container (by name and cached ID) and clears cached firewall state on ps.
+// container (by name and cached ID) and clears cached firewall state on ps,
+// but for the ID of one that can still be there.
 // Like the Pod's containers, it goes although the client left (removalContext).
 // Caller must hold ps.mu.
 func (m *SandboxManager) removePodFirewallLocked(ctx context.Context, ps *podState, pod model.Pod) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
-	var foreign error
+	var kept error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
-		// By name only if it is not another instance's (backlog #135),
-		// whose foreignResourceError is returned.
-		if err := m.removeOwnedContainer(ctx, kindFirewall, PodFirewallContainerName(pod)); errors.Is(err, ErrForeignInstance) {
-			foreign = err
+		// By name only if it is not, and cannot be, another instance's
+		// (backlog #135): the error of that is returned (notOurs).
+		if err := m.removeOwnedContainer(ctx, kindFirewall, PodFirewallContainerName(pod)); notOurs(err) {
+			kept = err
 		}
 	}
 	if ps != nil {
+		left := ""
 		if ps.fwContainerID != "" {
-			_ = m.removeOwnedContainer(ctx, kindFirewall, ps.fwContainerID)
+			if err := m.removeOwnedContainer(ctx, kindFirewall, ps.fwContainerID); err != nil && !errors.Is(err, ErrForeignInstance) {
+				left = ps.fwContainerID // for the next removal
+				if errors.Is(err, errOwnerUnknown) {
+					kept = cmp.Or(kept, err)
+				}
+			}
 		}
-		ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = "", "", ""
+		ps.fwContainerID, ps.fwStartedAt, ps.fwPolicyJSON = left, "", ""
 	}
-	return foreign
+	return kept
 }
 
 // readFirewallLocked reads the firewall policy that is stored for pod, and remembers it as the

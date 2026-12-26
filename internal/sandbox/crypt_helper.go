@@ -167,7 +167,7 @@ var errCryptHelperMissing = errors.New("the operator sandbox image has no cryptm
 // removes the helper and the Pod container. Caller must hold ps.mu.
 func (m *SandboxManager) startCryptHelperLocked(ctx context.Context, rt RuntimeInfo, pod model.Pod, podCID string, dek []byte) error {
 	name := PodCryptHelperName(pod)
-	if err := m.removeOwnedContainer(ctx, kindCryptHelper, name); errors.Is(err, ErrForeignInstance) {
+	if err := m.removeOwnedContainer(ctx, kindCryptHelper, name); notOurs(err) {
 		return err
 	}
 	cfg := m.cryptHelperConfig(rt, pod, podCID)
@@ -225,19 +225,24 @@ var cryptUmountTimeout = 10 * time.Second
 // Callers (ResetPodVM, the lock paths) then tear the containers down under
 // the lock as usual. Safe to call for any Pod; a no-op if it is not
 // encrypted or its helper does not run. It returns an error if the workspace
-// can still be mounted.
+// can still be mounted. It is for a lock (removeLockedCryptHelper).
 func (m *SandboxManager) DetachEncryptedWorkspace(ctx context.Context, pod model.Pod) error {
+	return m.detachEncryptedWorkspace(ctx, pod, true)
+}
+
+// detachEncryptedWorkspace is DetachEncryptedWorkspace; locking is as in unmountCryptHelper.
+func (m *SandboxManager) detachEncryptedWorkspace(ctx context.Context, pod model.Pod, locking bool) error {
 	m.AbortPodMonitors(pod, "")
 	if !pod.Encrypted || strings.TrimSpace(podResourceKey(pod)) == "" {
 		return nil
 	}
 	m.getPodState(podKey(pod)).detachGen.Add(1)
-	return m.unmountCryptHelper(ctx, pod)
+	return m.unmountCryptHelper(ctx, pod, locking)
 }
 
 // stopCryptHelperLocked is unmountCryptHelper for a caller holding ps.mu. It logs an error.
-func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Pod) error {
-	err := m.unmountCryptHelper(ctx, pod)
+func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Pod, locking bool) error {
+	err := m.unmountCryptHelper(ctx, pod, locking)
 	if err != nil && !errors.Is(err, ErrForeignInstance) { // that one is logged
 		log.Printf("ratchet [WARN] %v", err)
 	}
@@ -260,8 +265,10 @@ func (m *SandboxManager) cryptHelperGone(ctx context.Context, pod model.Pod) boo
 // instance gets neither the exec nor the removal: it serves that
 // instance's workspace, not this one's (backlog #135); its
 // foreignResourceError is logged and returned. If neither the unmount nor the
-// removal succeeds, that is returned. Needs no lock.
-func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod) error {
+// removal succeeds, that is returned. If the engine does not say whose the
+// helper is, it is removed only with locking, that is when the Pod is locked
+// (removeLockedCryptHelper). Needs no lock.
+func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, locking bool) error {
 	if strings.TrimSpace(podResourceKey(pod)) == "" {
 		return nil
 	}
@@ -290,7 +297,11 @@ func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod) 
 	}
 	rctx, rcancel := context.WithTimeout(base, 30*time.Second)
 	defer rcancel()
-	if rerr := m.removeOwnedContainer(rctx, kindCryptHelper, name); rerr != nil && !errors.Is(rerr, ErrNotFound) && !m.cryptHelperGone(rctx, pod) {
+	remove := func() error { return m.removeOwnedContainer(rctx, kindCryptHelper, name) }
+	if locking {
+		remove = func() error { return m.removeLockedCryptHelper(rctx, name) }
+	}
+	if rerr := remove(); rerr != nil && !errors.Is(rerr, ErrNotFound) && !m.cryptHelperGone(rctx, pod) {
 		return fmt.Errorf("Pod %q: unmounting its encrypted workspace: %w; removing its crypt helper: %w", podKey(pod), err, rerr)
 	}
 	log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace failed (%v); its crypt helper was removed", podKey(pod), err)
@@ -309,15 +320,15 @@ func PodCryptHelperName(pod model.Pod) string { return "ratchet-crypt-" + podRes
 // removed by each id known (podContainerIDs) and by name. It returns the
 // error of removing the Pod container. Every removal of a Pod container goes
 // through here, and under a removalContext: a client that leaves does not cut
-// it short. A helper or Pod container that is labelled for another instance
-// is left alone, and its foreignResourceError returned (backlog #135). Caller
-// must hold ps.mu.
+// it short. A helper or Pod container that is labelled for another instance, or
+// of which the engine does not say, is left alone, and the error of that
+// returned (notOurs; backlog #135). Caller must hold ps.mu.
 func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
 	var helper, foreign, failed error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
-		if err := m.removeOwnedContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); errors.Is(err, ErrForeignInstance) {
+		if err := m.removeOwnedContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); notOurs(err) {
 			helper = err
 		}
 	}

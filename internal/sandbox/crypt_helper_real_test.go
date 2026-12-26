@@ -277,7 +277,7 @@ stat -c %%u:%%g /c/gocryptfs.conf`, hexKey, hexKey)
 	if holder == "" || podExec("", "cat", "/proc/"+holder+"/cwd/hello.txt") != "hello" {
 		t.Fatalf("holder process %q cannot read the workspace before unmount", holder)
 	}
-	mgr.stopCryptHelperLocked(ctx, pod)
+	mgr.stopCryptHelperLocked(ctx, pod, true)
 	if got := podExec("", "cat", "/proc/"+holder+"/cwd/hello.txt"); got == "hello" {
 		t.Errorf("holder still reads the plaintext after unmount")
 	}
