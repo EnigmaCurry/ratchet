@@ -963,6 +963,12 @@ still listed. The command names such Pods with the reason and ends with status `
 reset: the old security keys are still enrolled and still work until a later run succeeds.
 Run it again when the cause is repaired.
 
+The command goes by the same instance id as the server (`RATCHET_INSTANCE_ID`, else
+`<data dir>/instance-id`), so run it with the server's settings. What another Ratchet has on the
+same container engine under the name of one of the Pods, as when the database is a copy of
+that one's, is left there and named in the output. If the id cannot be read or made, the
+command changes nothing and ends with status `1`.
+
 ## Events left by a budget pause
 
 A bot whose shared model is out of budget is paused, and what comes in meanwhile

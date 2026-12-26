@@ -315,10 +315,10 @@ func PodCryptHelperName(pod model.Pod) string { return "ratchet-crypt-" + podRes
 func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podState, pod model.Pod, ids ...string) error {
 	ctx, cancel := removalContext(ctx)
 	defer cancel()
-	var foreign, failed error
+	var helper, foreign, failed error
 	if strings.TrimSpace(podResourceKey(pod)) != "" {
 		if err := m.removeOwnedContainer(ctx, kindCryptHelper, PodCryptHelperName(pod)); errors.Is(err, ErrForeignInstance) {
-			foreign = err
+			helper = err
 		}
 	}
 	seen := map[string]bool{}
@@ -339,7 +339,7 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 	} else if err != nil {
 		failed = err
 	}
-	return errors.Join(failed, foreign)
+	return errors.Join(failed, helper, foreign)
 }
 
 // podContainerIDs returns every id by which this process knows a container of pod's:

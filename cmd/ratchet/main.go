@@ -86,11 +86,10 @@ func main() {
 			log.Fatalf("ratchet: create data dir %q: %v", dir, err)
 		}
 	}
-	instanceID, err := config.EnsureInstanceID(cfg.DataDir, cfg.InstanceID)
+	cfg, err := cfg.WithInstanceID()
 	if err != nil {
 		log.Fatalf("ratchet: instance id: %v", err)
 	}
-	cfg.InstanceID = instanceID
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -657,6 +656,10 @@ func runVaultReset(args []string) int {
 	}
 
 	if len(encPods) > 0 {
+		if cfg, err = cfg.WithInstanceID(); err != nil {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: instance id: %v\nNothing was changed: without its id, the containers and volumes of another Ratchet on the same engine could be taken for those of this one.\n", err)
+			return 1
+		}
 		// Without its row, nothing would remove what is left of a Pod: one whose
 		// containers or volume can still be there stays, with the keys that open it.
 		deleted := 0

@@ -5745,7 +5745,7 @@ func (m *SandboxManager) removePodResources(ctx context.Context, pod model.Pod, 
 // warnForeignLeft logs an err that says that a resource is another instance's.
 func warnForeignLeft(pod model.Pod, err error) {
 	if errors.Is(err, ErrForeignInstance) {
-		log.Printf("ratchet [WARN] removing Pod %q: left in place: %v", podKey(pod), err)
+		log.Printf("ratchet [WARN] removing Pod %q: left in place: %s", podKey(pod), strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 }
 
