@@ -48,24 +48,42 @@ type budgetReleaseKey struct {
 
 const maxScopedBudgetReleaseKeys = 256
 
-func (e *Engine) setInFlightReserveNeeded(botID string, needed int64) {
-	e.budgetPauseMu.Lock()
-	if needed > 0 {
-		if e.inFlightReserveNeeded == nil {
-			e.inFlightReserveNeeded = map[string]int64{}
-		}
-		e.inFlightReserveNeeded[botID] = needed
-	} else {
-		delete(e.inFlightReserveNeeded, botID)
-	}
-	e.budgetPauseMu.Unlock()
+// reserveNeed is what the call needs that a pause has refused.
+type reserveNeed struct {
+	pausedAt time.Time // which pause: a bot can have another one by now
+	tokens   int64
 }
 
-func (e *Engine) getInFlightReserveNeeded(botID string) int64 {
+func (e *Engine) setInFlightReserveNeeded(pause model.BotBudgetPause, needed int64) {
 	e.budgetPauseMu.Lock()
-	n := e.inFlightReserveNeeded[botID]
-	e.budgetPauseMu.Unlock()
-	return n
+	defer e.budgetPauseMu.Unlock()
+	if needed <= 0 {
+		delete(e.inFlightReserveNeeded, pause.BotID)
+		return
+	}
+	if e.inFlightReserveNeeded == nil {
+		e.inFlightReserveNeeded = map[string]reserveNeed{}
+	}
+	e.inFlightReserveNeeded[pause.BotID] = reserveNeed{pausedAt: pause.PausedAt, tokens: needed}
+}
+
+// forgetInFlightReserveNeeded forgets what pause needs, but not what a later one does.
+func (e *Engine) forgetInFlightReserveNeeded(pause model.BotBudgetPause) {
+	e.budgetPauseMu.Lock()
+	defer e.budgetPauseMu.Unlock()
+	if e.inFlightReserveNeeded[pause.BotID].pausedAt.Equal(pause.PausedAt) {
+		delete(e.inFlightReserveNeeded, pause.BotID)
+	}
+}
+
+// getInFlightReserveNeeded returns 0 if it is not known.
+func (e *Engine) getInFlightReserveNeeded(pause model.BotBudgetPause) int64 {
+	e.budgetPauseMu.Lock()
+	defer e.budgetPauseMu.Unlock()
+	if n := e.inFlightReserveNeeded[pause.BotID]; n.pausedAt.Equal(pause.PausedAt) {
+		return n.tokens
+	}
+	return 0
 }
 
 func (e *Engine) clearBudgetPauseRuntimeState(botID string) {
@@ -322,17 +340,15 @@ func (e *Engine) pauseBotForBudget(
 	e.cancelPendingBashApprovalsForBudgetPause(ctx, pod, bot, now)
 
 	if pause.PauseReason == model.BudgetPauseReasonInFlight && gbe != nil && gbe.ReserveNeeded > 0 {
-		e.setInFlightReserveNeeded(bot.ID, gbe.ReserveNeeded)
+		e.setInFlightReserveNeeded(pause, gbe.ReserveNeeded)
 	} else {
-		e.setInFlightReserveNeeded(bot.ID, 0)
+		e.setInFlightReserveNeeded(pause, 0)
 	}
 
 	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
 	logMsg := "Model grant budget exhausted"
-	activityMsg := "Paused: model budget reached"
 	if pause.PauseReason == model.BudgetPauseReasonInFlight {
 		logMsg = "Model grant budget headroom held by in-flight calls"
-		activityMsg = "Paused: waiting for model budget headroom"
 	}
 	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
 	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
@@ -403,15 +419,40 @@ func (e *Engine) pauseBotForBudget(
 		return stop
 	}
 
-	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
-	e.publish(model.SSEEvent{
-		Type:  "bot_budget_pause",
-		PodID: pod.ID,
-		BotID: bot.ID,
-		Payload: budgetPauseSSEPayload{
+	e.showBudgetPause(ctx, pod.ID, bot.ID, true)
+	// A budget raised (or a model changed) before the pause was stored found no pause to end.
+	// Nor did a call that has ended since this one was refused, which waits for just that.
+	// One that ends from here on finds the pause.
+	if e.budgetChanges.Load() != turnEv.budgetChanges || pause.PauseReason == model.BudgetPauseReasonInFlight {
+		e.tryResumeBudgetPausedBot(ctx, pause, false)
+	}
+	return false
+}
+
+// showBudgetPause publishes whether botID is paused, and with setState writes the state of a
+// bot that is. Whoever has stored, changed or ended a pause calls it afterwards. It goes by
+// the row, not by what the caller did, since others can have changed it meanwhile; and one
+// call for a bot waits for the other, so that the last event always tells what is stored. If
+// the row cannot be read, the next sweep publishes it.
+func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setState bool) {
+	ctx = context.WithoutCancel(ctx) // the change is stored, whatever becomes of the request
+	order := e.stateOrder(botID)
+	order.pauseMu.Lock()
+	defer order.pauseMu.Unlock()
+	var pause *model.BotBudgetPause
+	if err := retryStore(ctx, func(ctx context.Context) (err error) {
+		pause, err = e.deps.Store.GetBotBudgetPause(ctx, botID)
+		return err
+	}); err != nil {
+		e.retryLater(botID)
+		return
+	}
+	payload := budgetPauseSSEPayload{BotID: botID, PodID: podID}
+	if pause != nil {
+		payload = budgetPauseSSEPayload{
 			Paused:       true,
-			BotID:        pause.BotID,
-			PodID:        pause.PodID,
+			BotID:        botID,
+			PodID:        podID,
 			LLMModelID:   pause.LLMModelID,
 			PauseReason:  pause.PauseReason,
 			BudgetPeriod: pause.BudgetPeriod,
@@ -419,13 +460,16 @@ func (e *Engine) pauseBotForBudget(
 			TokensUsed:   pause.TokensUsed,
 			ResetAt:      pause.ResetAt,
 			PausedAt:     pause.PausedAt,
-		},
-	})
-	// A budget raised (or a model changed) before the pause was stored found no pause to end.
-	if e.budgetChanges.Load() != turnEv.budgetChanges {
-		e.tryResumeBudgetPausedBot(ctx, pause, false)
+		}
+		if setState {
+			activity := "Paused: model budget reached"
+			if pause.PauseReason == model.BudgetPauseReasonInFlight {
+				activity = "Paused: waiting for model budget headroom"
+			}
+			e.setState(ctx, podID, botID, model.BotStatePausedBudget, activity)
+		}
 	}
-	return false
+	e.publish(model.SSEEvent{Type: "bot_budget_pause", PodID: podID, BotID: botID, Payload: payload})
 }
 
 // resumeIfNotPaused is for whoever has just parked an event of botID as paused_budget. If
@@ -534,7 +578,16 @@ func (e *Engine) SweepBudgetPauses(ctx context.Context) int {
 		if ctx.Err() != nil {
 			return 0 // the process ends
 		}
-		e.resumeUnpaused(ctx, id)
+		seq := e.nextStateSeq() // any state of the bot that is woken here is a later one
+		unpaused := e.resumeUnpaused(ctx, id)
+		if bot, err := e.deps.Store.GetBot(ctx, id); err == nil {
+			if unpaused && bot.State == model.BotStatePausedBudget { // it may have no event to run
+				e.setIdleState(ctx, seq, id)
+			}
+			e.showBudgetPause(ctx, bot.PodID, id, false)
+		} else if !errors.Is(err, model.ErrNotFound) {
+			e.retryLater(id)
+		}
 	}
 	pauses, err := e.deps.Store.ListBotBudgetPauses(ctx)
 	if err != nil || len(pauses) == 0 {
@@ -626,28 +679,50 @@ func (e *Engine) ResumeBudgetPausedForPod(ctx context.Context, podID string) int
 // can resume. When forceIfNoResolver is true and no LLMResolver is configured
 // (plain fake-LLM unit tests), the pause is cleared unconditionally; otherwise
 // it clears only once ResetAt has elapsed.
+//
+// pause is as the caller read it. Several can do this at once for one bot, so a pause is
+// ended or changed only if it is still as it was looked at; if not, it is read and looked at
+// again. A copy of one that has ended is never stored.
 func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBudgetPause, forceIfNoResolver bool) bool {
+	for range 5 { // others can change it only so often; the next sweep goes on
+		resumed, changed := e.resumeBudgetPause(ctx, pause, forceIfNoResolver)
+		if !changed {
+			return resumed
+		}
+		now, err := e.deps.Store.GetBotBudgetPause(ctx, pause.BotID)
+		if err != nil || now == nil { // who has ended it has woken the bot
+			return false
+		}
+		pause = *now
+	}
+	return false
+}
+
+// resumeBudgetPause does what tryResumeBudgetPausedBot says, once. It returns changed if
+// the pause is not as given any more, or is now one of another model, so that it is to be
+// looked at again.
+func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPause, forceIfNoResolver bool) (resumed, changed bool) {
 	if e.isHeld(pause.BotID) {
-		return false
+		return false, false
 	}
 	bot, err := e.deps.Store.GetBot(ctx, pause.BotID)
 	if err != nil {
 		if !errors.Is(err, model.ErrNotFound) {
-			return false
+			return false, false
 		}
 		_ = e.deps.Store.DeleteBotBudgetPause(ctx, pause.BotID)
 		e.clearBudgetPauseRuntimeState(pause.BotID)
-		return false
+		return false, false
 	}
 	if bot.Archived || (bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed) {
-		return false
+		return false, false
 	}
 	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
 	if err != nil {
-		return false
+		return false, false
 	}
 	if e.isPodLocked(pod) {
-		return false
+		return false, false
 	}
 
 	shouldWake := true
@@ -673,7 +748,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 			// (e.g. after a daemon restart) and the pause reason is in_flight,
 			// stay paused while any in-flight reservation is held (reserved > 0).
 			if hc, ok := e.deps.LLM.(budgetHeadroomChecker); ok && hc != nil {
-				minNeeded := e.getInFlightReserveNeeded(bot.ID)
+				minNeeded := e.getInFlightReserveNeeded(pause)
 				sameModel := target == nil || strings.TrimSpace(target.ModelRowID) == "" || strings.TrimSpace(target.ModelRowID) == pause.LLMModelID
 				if !sameModel {
 					minNeeded = 0
@@ -697,9 +772,6 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 					curReason := normalizeBudgetPauseReason(pause.PauseReason)
 					modelChanged := nextModelID != pause.LLMModelID
 					purposeChanged := checkPurpose != strings.ToLower(strings.TrimSpace(pause.Purpose))
-					if modelChanged || nextReason != model.BudgetPauseReasonInFlight {
-						e.setInFlightReserveNeeded(bot.ID, 0)
-					}
 					if modelChanged ||
 						purposeChanged ||
 						gbe.TokenLimit != pause.TokenLimit ||
@@ -707,6 +779,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 						gbe.BudgetPeriod != pause.BudgetPeriod ||
 						!gbe.ResetAt.Equal(pause.ResetAt) ||
 						nextReason != curReason {
+						prev := pause
 						pause.LLMModelID = nextModelID
 						pause.Purpose = checkPurpose
 						pause.TokenLimit = gbe.TokenLimit
@@ -714,37 +787,24 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 						pause.BudgetPeriod = gbe.BudgetPeriod
 						pause.ResetAt = gbe.ResetAt.UTC()
 						pause.PauseReason = nextReason
-						_ = e.deps.Store.UpsertBotBudgetPause(ctx, pause)
-						if nextReason != curReason {
-							act := "Paused: model budget reached"
-							if nextReason == model.BudgetPauseReasonInFlight {
-								act = "Paused: waiting for model budget headroom"
-							}
-							e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, act)
+						if ok, err := e.deps.Store.ReplaceBotBudgetPause(ctx, prev, pause); err != nil {
+							return false, false // the next sweep tries again
+						} else if !ok {
+							return false, true
 						}
-						e.publish(model.SSEEvent{
-							Type:  "bot_budget_pause",
-							PodID: pod.ID,
-							BotID: bot.ID,
-							Payload: budgetPauseSSEPayload{
-								Paused:       true,
-								BotID:        pause.BotID,
-								PodID:        pause.PodID,
-								LLMModelID:   pause.LLMModelID,
-								PauseReason:  pause.PauseReason,
-								BudgetPeriod: pause.BudgetPeriod,
-								TokenLimit:   pause.TokenLimit,
-								TokensUsed:   pause.TokensUsed,
-								ResetAt:      pause.ResetAt,
-								PausedAt:     pause.PausedAt,
-							},
-						})
+						e.showBudgetPause(ctx, pod.ID, bot.ID, nextReason != curReason)
+						// A call to the new model that has ended meanwhile did not find
+						// the pause among those of that model.
+						changed = modelChanged
+					}
+					if modelChanged || nextReason != model.BudgetPauseReasonInFlight {
+						e.forgetInFlightReserveNeeded(pause)
 					}
 				}
-				return false
+				return false, changed
 			}
 			if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
-				return false
+				return false, false
 			}
 			// Model was revoked/deleted/disabled: clear the misleading
 			// "resets at ..." budget pause without waking a failing loop.
@@ -752,32 +812,32 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		}
 	} else if !forceIfNoResolver {
 		if pause.ResetAt.IsZero() || e.now().Before(pause.ResetAt) {
-			return false
+			return false, false
 		}
 	}
 
 	// This is completed also if ctx ends (a request whose browser went away). retryStore
 	// sets the time limits.
 	ctx = context.WithoutCancel(ctx)
-	resumedEvents := 0
+	resumedEvents, ended, unsure := 0, false, false
 	if err := retryStore(ctx, func(ctx context.Context) (err error) {
-		resumedEvents, err = e.deps.Store.EndBudgetPause(ctx, bot.ID)
+		resumedEvents, ended, err = e.deps.Store.EndBudgetPause(ctx, pause)
+		if err == nil && !ended && unsure { // the try that failed may have ended it all the same
+			now, gerr := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
+			ended, err = gerr == nil && now == nil, gerr
+		}
+		unsure = unsure || err != nil
 		return err
 	}); err != nil {
-		return false // it stays paused, and the next sweep tries again
+		e.retryLater(bot.ID) // a try may have ended it all the same: no pause is left to sweep then
+		return false, false
 	}
-	e.setInFlightReserveNeeded(bot.ID, 0)
+	if !ended {
+		return false, true
+	}
+	e.forgetInFlightReserveNeeded(pause)
 
-	e.publish(model.SSEEvent{
-		Type:  "bot_budget_pause",
-		PodID: pod.ID,
-		BotID: bot.ID,
-		Payload: budgetPauseSSEPayload{
-			Paused: false,
-			BotID:  bot.ID,
-			PodID:  pod.ID,
-		},
-	})
+	e.showBudgetPause(ctx, pod.ID, bot.ID, false)
 
 	if !shouldWake {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)
@@ -786,7 +846,7 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 			nextState = model.BotStatePausedHops
 		}
 		e.setState(ctx, pod.ID, bot.ID, nextState, "")
-		return true
+		return true, false
 	}
 
 	hasPending := resumedEvents > 0
@@ -805,5 +865,5 @@ func (e *Engine) tryResumeBudgetPausedBot(ctx context.Context, pause model.BotBu
 		}
 		e.setState(ctx, pod.ID, bot.ID, nextState, "")
 	}
-	return true
+	return true, false
 }

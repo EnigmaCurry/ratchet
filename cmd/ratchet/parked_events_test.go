@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -71,8 +72,16 @@ func TestDoctorParkedEvents(t *testing.T) {
 	}
 
 	// What docs/setup.md says: an archive drops them, and the end of a next pause queues them.
-	if _, err := st.EndBudgetPause(ctx, "one"); err != nil {
+	one, err := st.GetBot(ctx, "one")
+	if err != nil {
 		t.Fatal(err)
+	}
+	next := model.BotBudgetPause{BotID: one.ID, PodID: one.PodID, PausedAt: time.Now()}
+	if err := st.UpsertBotBudgetPause(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if _, ended, err := st.EndBudgetPause(ctx, next); err != nil || !ended {
+		t.Fatal(ended, err)
 	}
 	check("WARN", "1 event of 1 bot:")
 	bot, err := st.GetBot(ctx, "two")

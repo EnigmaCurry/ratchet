@@ -851,20 +851,14 @@ func (s *SQLiteStore) ListActiveBudgetNoticesForOwner(ctx context.Context, owner
 
 // UpsertBotBudgetPause persists or refreshes a bot's durable budget pause row.
 func (s *SQLiteStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotBudgetPause) error {
-	pause.BotID = strings.TrimSpace(pause.BotID)
-	pause.PodID = strings.TrimSpace(pause.PodID)
-	pause.LLMModelID = strings.TrimSpace(pause.LLMModelID)
-	if pause.BotID == "" || pause.PodID == "" {
-		return fmt.Errorf("store: bot_id and pod_id must not be empty")
-	}
 	if pause.PausedAt.IsZero() {
 		pause.PausedAt = nowUTC()
 	}
-	var resetNs int64
-	if !pause.ResetAt.IsZero() {
-		resetNs = toNanos(pause.ResetAt)
+	row, err := botBudgetPauseRow(pause)
+	if err != nil {
+		return err
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO bot_budget_pauses (
 			bot_id, pod_id, spender_id, llm_model_id, purpose, pause_reason, budget_period,
 			token_limit, tokens_used, reset_at, paused_at
@@ -880,12 +874,50 @@ func (s *SQLiteStore) UpsertBotBudgetPause(ctx context.Context, pause model.BotB
 			tokens_used   = excluded.tokens_used,
 			reset_at      = excluded.reset_at,
 			paused_at     = excluded.paused_at`,
-		pause.BotID, pause.PodID, strings.TrimSpace(pause.SpenderID), pause.LLMModelID,
-		strings.TrimSpace(pause.Purpose), strings.TrimSpace(pause.PauseReason),
-		strings.TrimSpace(pause.BudgetPeriod),
-		pause.TokenLimit, pause.TokensUsed, resetNs, toNanos(pause.PausedAt),
+		row...,
 	)
 	return err
+}
+
+// botBudgetPauseRow returns the values of botBudgetPauseCols for pause.
+func botBudgetPauseRow(pause model.BotBudgetPause) ([]any, error) {
+	botID, podID := strings.TrimSpace(pause.BotID), strings.TrimSpace(pause.PodID)
+	if botID == "" || podID == "" {
+		return nil, fmt.Errorf("store: bot_id and pod_id must not be empty")
+	}
+	var resetNs, pausedNs int64
+	if !pause.ResetAt.IsZero() {
+		resetNs = toNanos(pause.ResetAt)
+	}
+	if !pause.PausedAt.IsZero() {
+		pausedNs = toNanos(pause.PausedAt)
+	}
+	return []any{
+		botID, podID, strings.TrimSpace(pause.SpenderID), strings.TrimSpace(pause.LLMModelID),
+		strings.TrimSpace(pause.Purpose), strings.TrimSpace(pause.PauseReason),
+		strings.TrimSpace(pause.BudgetPeriod),
+		pause.TokenLimit, pause.TokensUsed, resetNs, pausedNs,
+	}, nil
+}
+
+// ReplaceBotBudgetPause stores next in place of prev, if the row still is as prev was read.
+func (s *SQLiteStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model.BotBudgetPause) (bool, error) {
+	was, err := botBudgetPauseRow(prev)
+	if err != nil {
+		return false, err
+	}
+	row, err := botBudgetPauseRow(next)
+	if err != nil {
+		return false, err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE bot_budget_pauses SET (`+botBudgetPauseCols+`) = (?,?,?,?,?,?,?,?,?,?,?) WHERE `+isBotBudgetPause,
+		append(row, was...)...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func scanBotBudgetPause(sc rowScanner, p *model.BotBudgetPause) error {
@@ -906,6 +938,9 @@ func scanBotBudgetPause(sc rowScanner, p *model.BotBudgetPause) error {
 }
 
 const botBudgetPauseCols = `bot_id, pod_id, spender_id, llm_model_id, purpose, pause_reason, budget_period, token_limit, tokens_used, reset_at, paused_at`
+
+// isBotBudgetPause matches the row that is exactly botBudgetPauseRow.
+const isBotBudgetPause = `(` + botBudgetPauseCols + `) = (?,?,?,?,?,?,?,?,?,?,?)`
 
 // GetBotBudgetPause returns the durable budget pause row for botID, or (nil, nil) if none.
 func (s *SQLiteStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
@@ -937,22 +972,33 @@ func (s *SQLiteStore) DeleteBotBudgetPause(ctx context.Context, botID string) er
 	return err
 }
 
-// EndBudgetPause removes botID's budget pause row and moves its paused_budget events back
-// to pending, both or neither, and returns the number of events.
-func (s *SQLiteStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+// EndBudgetPause removes the row of pause and moves the bot's paused_budget events back
+// to pending, both or neither, and returns the number of events. It does neither if the row
+// is not as pause was read any more.
+func (s *SQLiteStore) EndBudgetPause(ctx context.Context, pause model.BotBudgetPause) (events int, ended bool, err error) {
+	row, err := botBudgetPauseRow(pause)
+	if err != nil {
+		return 0, false, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM bot_budget_pauses WHERE bot_id = ?`, botID); err != nil {
-		return 0, err
-	}
-	n, err := resumeBudgetPaused(ctx, tx, botID)
+	res, err := tx.ExecContext(ctx, `DELETE FROM bot_budget_pauses WHERE `+isBotBudgetPause, row...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return n, tx.Commit()
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return 0, false, err
+	}
+	if events, err = resumeBudgetPaused(ctx, tx, strings.TrimSpace(pause.BotID)); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return events, true, nil
 }
 
 func (s *SQLiteStore) queryBotBudgetPauses(ctx context.Context, query string, args ...any) ([]model.BotBudgetPause, error) {

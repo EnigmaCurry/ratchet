@@ -1945,9 +1945,38 @@ func (s *fakeStore) DeleteBotBudgetPause(ctx context.Context, botID string) erro
 	return nil
 }
 
-func (s *fakeStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
-	_ = s.DeleteBotBudgetPause(ctx, botID)
-	return s.ResumeBudgetPausedMailbox(ctx, botID)
+// pauseUnchangedLocked reports whether the pause is still as p was read.
+func (s *fakeStore) pauseUnchangedLocked(p model.BotBudgetPause) bool {
+	now, ok := s.budgetPauses[p.BotID]
+	if !ok || !now.ResetAt.Equal(p.ResetAt) || !now.PausedAt.Equal(p.PausedAt) {
+		return false
+	}
+	now.ResetAt, now.PausedAt = p.ResetAt, p.PausedAt
+	return now == p
+}
+
+func (s *fakeStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model.BotBudgetPause) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.pauseUnchangedLocked(prev) {
+		return false, nil
+	}
+	s.budgetPauses[next.BotID] = next
+	return true, nil
+}
+
+func (s *fakeStore) EndBudgetPause(ctx context.Context, pause model.BotBudgetPause) (int, bool, error) {
+	s.mu.Lock()
+	is := s.pauseUnchangedLocked(pause)
+	if is {
+		delete(s.budgetPauses, pause.BotID)
+	}
+	s.mu.Unlock()
+	if !is {
+		return 0, false, nil
+	}
+	n, err := s.ResumeBudgetPausedMailbox(ctx, pause.BotID)
+	return n, err == nil, err
 }
 
 func (s *fakeStore) ListBotBudgetPauses(ctx context.Context) ([]model.BotBudgetPause, error) {

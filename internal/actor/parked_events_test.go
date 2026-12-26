@@ -662,13 +662,17 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 // pauseStore calls its hooks around accesses to budget pauses.
 type pauseStore struct {
 	*store.SQLiteStore
-	onRead      func(ctx context.Context) error
-	afterRead   func()       // a pause that is there was read
-	onUpsert    func() error // before a pause is stored
-	afterUpsert func()
-	afterEnd    func()       // of a pause
-	failResume  atomic.Int32 // the first calls that fail
-	failGetBot  atomic.Int32
+	onRead       func(ctx context.Context) error
+	afterRead    func()       // a pause that is there was read
+	onUpsert     func() error // before a pause is stored
+	afterUpsert  func()
+	onReplace    func() // before a pause is changed
+	afterReplace func()
+	onEnd        func()       // before a pause is ended
+	afterEnd     func()       // of a pause
+	endReports   atomic.Int32 // the first ends that report an error all the same
+	failResume   atomic.Int32 // the first calls that fail
+	failGetBot   atomic.Int32
 }
 
 func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
@@ -697,15 +701,32 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 	return err
 }
 
-func (s *pauseStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
-	if s.failResume.Add(-1) >= 0 {
-		return 0, errBrokenStore
+func (s *pauseStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model.BotBudgetPause) (bool, error) {
+	if s.onReplace != nil {
+		s.onReplace()
 	}
-	n, err := s.SQLiteStore.EndBudgetPause(ctx, botID)
+	ok, err := s.SQLiteStore.ReplaceBotBudgetPause(ctx, prev, next)
+	if s.afterReplace != nil {
+		s.afterReplace()
+	}
+	return ok, err
+}
+
+func (s *pauseStore) EndBudgetPause(ctx context.Context, p model.BotBudgetPause) (int, bool, error) {
+	if s.failResume.Add(-1) >= 0 {
+		return 0, false, errBrokenStore
+	}
+	if s.onEnd != nil {
+		s.onEnd()
+	}
+	n, ended, err := s.SQLiteStore.EndBudgetPause(ctx, p)
 	if s.afterEnd != nil {
 		s.afterEnd()
 	}
-	return n, err
+	if s.endReports.Add(-1) >= 0 {
+		return 0, false, errBrokenStore
+	}
+	return n, ended, err
 }
 
 func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {

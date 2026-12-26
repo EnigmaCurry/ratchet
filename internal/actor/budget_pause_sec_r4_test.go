@@ -68,7 +68,7 @@ func TestR4_NoticeDedupAndModelSwitchProbes(t *testing.T) {
 			return p != nil && p.LLMModelID == f.modelA.ID
 		})
 		// Seed a stale Model A inFlightReserveNeeded to prove model switch clears it.
-		f.eng.setInFlightReserveNeeded(f.bot.ID, 14000)
+		f.eng.setInFlightReserveNeeded(model.BotBudgetPause{BotID: f.bot.ID, PausedAt: f.eng.now()}, 14000)
 
 		b, err := f.st.GetBot(ctx, f.bot.ID)
 		if err != nil {
@@ -92,7 +92,7 @@ func TestR4_NoticeDedupAndModelSwitchProbes(t *testing.T) {
 		if p.BudgetPeriod != model.BudgetPeriodMonth || p.TokenLimit != 2000 || p.TokensUsed != 2200 {
 			t.Fatalf("pause metadata not updated for model B: %+v", p)
 		}
-		if need := f.eng.getInFlightReserveNeeded(f.bot.ID); need != 0 {
+		if need := f.eng.getInFlightReserveNeeded(model.BotBudgetPause{BotID: f.bot.ID, PausedAt: f.eng.now()}); need != 0 {
 			t.Fatalf("inFlightReserveNeeded not cleared on model switch: got %d, want 0", need)
 		}
 
@@ -383,6 +383,16 @@ func TestR4_NoticeDedupAndModelSwitchProbes(t *testing.T) {
 			PauseReason: model.BudgetPauseReasonInFlight, ReserveNeeded: 1500,
 			Reason: "in-flight calls are holding remaining budget headroom",
 		})
+		// No call runs here and the budget is used up, so the pause is one for that by now. Put
+		// it back as it is while other calls still run.
+		held, err := f.st.GetBotBudgetPause(ctx, bot2.ID)
+		if err != nil || held == nil || held.PauseReason != model.BudgetPauseReasonExhausted {
+			t.Fatalf("a pause for calls that have ended: %+v, %v", held, err)
+		}
+		held.PauseReason = model.BudgetPauseReasonInFlight
+		if err := f.st.UpsertBotBudgetPause(ctx, *held); err != nil {
+			t.Fatal(err)
+		}
 		f.eng.pauseBotForBudget(ctx, pod, bot2, ev, nil, false, "chat", turnEventContext{budgetChanges: f.eng.budgetChanges.Load()}, &model.GrantBudgetExceededError{
 			BotID: bot2.ID, ModelRowID: f.modelA.ID, BudgetPeriod: model.BudgetPeriodDay,
 			TokenLimit: 2000, TokensUsed: 2200, ResetAt: now.Add(time.Hour),
@@ -437,7 +447,7 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 		// Its turn stores the pause before it ends, and until then can resume the bot itself.
 		f.waitTurnEnded(t, bot2.ID)
 
-		if need := f.eng.getInFlightReserveNeeded(bot2.ID); need <= 256 {
+		if need := f.eng.getInFlightReserveNeeded(model.BotBudgetPause{BotID: bot2.ID, PausedAt: f.eng.now()}); need <= 256 {
 			t.Fatalf("expected large ReserveNeeded > 256, got %d", need)
 		}
 
@@ -448,7 +458,7 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 		waitUntil(t, 3*time.Second, "bot2 completes while bot1 still streaming", func() bool {
 			return hits.Load() == 2
 		})
-		if need := f.eng.getInFlightReserveNeeded(bot2.ID); need != 0 {
+		if need := f.eng.getInFlightReserveNeeded(model.BotBudgetPause{BotID: bot2.ID, PausedAt: f.eng.now()}); need != 0 {
 			t.Fatalf("expected inFlightReserveNeeded cleared on resume, got %d", need)
 		}
 		closeGate()
@@ -529,7 +539,7 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 			return p == nil
 		})
 
-		f.eng.setInFlightReserveNeeded(bot3.ID, 12345)
+		f.eng.setInFlightReserveNeeded(model.BotBudgetPause{BotID: bot3.ID, PausedAt: f.eng.now()}, 12345)
 		f.eng.budgetPauseMu.Lock()
 		f.eng.budgetPauseNoticed[bot3.ID] = budgetPauseNoticeKey{modelID: f.modelA.ID, pauseReason: model.BudgetPauseReasonInFlight}
 		f.eng.budgetPauseMu.Unlock()
@@ -545,7 +555,7 @@ func TestR4_RealisticSizesRaiseMidPauseScopedSweepAndMaps(t *testing.T) {
 
 		// Deleted-bot sweep cleanup (bot deleted directly without EndBot).
 		bot4, _ := f.st.CreateBot(ctx, model.Bot{PodID: f.pod.ID, Name: "bot-del-direct", DisplayName: "Bot Del Direct", LLMModelID: f.modelA.ID})
-		f.eng.setInFlightReserveNeeded(bot4.ID, 9999)
+		f.eng.setInFlightReserveNeeded(model.BotBudgetPause{BotID: bot4.ID, PausedAt: f.eng.now()}, 9999)
 		f.eng.budgetPauseMu.Lock()
 		f.eng.budgetPauseNoticed[bot4.ID] = budgetPauseNoticeKey{modelID: f.modelA.ID, pauseReason: model.BudgetPauseReasonInFlight}
 		f.eng.budgetPauseMu.Unlock()

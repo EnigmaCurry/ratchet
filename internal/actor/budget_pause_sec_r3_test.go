@@ -275,7 +275,8 @@ func pausedThenReleasedByMaxHold(t *testing.T, hold time.Duration) bool {
 		return false
 	}
 	// The end of a call wakes only a bot whose pause is stored by then; one that pauses just
-	// after it waits for the next sweep. So bot1's call must still hold the budget now.
+	// after it looks itself. That wake is what is tested here, so bot1's call must still hold
+	// the budget now.
 	f.waitTurnEnded(t, bot2.ID)
 	target, err := f.router.ResolveBotModel(ctx, f.pod, bot2, "chat")
 	if err == nil {

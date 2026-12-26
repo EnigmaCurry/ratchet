@@ -191,10 +191,10 @@ func (s *pauseReadStore) GetBotBudgetPause(ctx context.Context, botID string) (*
 	return p, err
 }
 
-// The budget is raised while the bot's loop ends because of the pause. The loop reads the
-// pause up to three times; after the last it can no longer refuse the wake.
+// The budget is raised while the bot's loop ends because of the pause. The turn reads the
+// pause twice and the loop up to three times; after the last it can no longer refuse the wake.
 func TestBudgetRaisedWhileLoopEnds(t *testing.T) {
-	for _, at := range []int{1, 2, 3} {
+	for _, at := range []int{1, 2, 3, 4, 5} {
 		t.Run(fmt.Sprintf("read %d", at), func(t *testing.T) {
 			ctx := context.Background()
 			f := setupBudgetActorFixture(t, nil)
@@ -216,10 +216,10 @@ func TestBudgetRaisedWhileLoopEnds(t *testing.T) {
 					}
 					resumed <- f.eng.ResumeBudgetPausedForGrant(ctx, f.grantee.ID, f.modelA.ID)
 				}
-				if at < 3 {
-					resume()
+				if at == 2 || at == 5 {
+					go resume() // this read is under a mutex that a resume takes
 				} else {
-					go resume() // this read is under the mutex that a resume takes
+					resume()
 				}
 			}
 			eng := NewEngine(f.eng.deps)

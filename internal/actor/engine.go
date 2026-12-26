@@ -186,7 +186,7 @@ type Engine struct {
 	// budgetPauseMu is a leaf mutex guarding per-bot in-flight reserve needs,
 	// pause-episode notice deduplication, and scoped release-sweep queues.
 	budgetPauseMu         sync.Mutex
-	inFlightReserveNeeded map[string]int64                // botID -> last refused ReserveNeeded
+	inFlightReserveNeeded map[string]reserveNeed          // botID -> last refused ReserveNeeded
 	budgetPauseNoticed    map[string]budgetPauseNoticeKey // botID -> noticed pause episode key
 	budgetReleasePending  map[budgetReleaseKey]struct{}
 	budgetReleaseAll      bool
@@ -232,7 +232,7 @@ func NewEngine(deps Deps) *Engine {
 		taskMetaStarted:       make(map[string]bool),
 		EnableStartTask:       true,
 		preview:               deps.Preview,
-		inFlightReserveNeeded: make(map[string]int64),
+		inFlightReserveNeeded: make(map[string]reserveNeed),
 		budgetPauseNoticed:    make(map[string]budgetPauseNoticeKey),
 		budgetReleasePending:  make(map[budgetReleaseKey]struct{}),
 		budgetReleaseCh:       make(chan struct{}, 1),
@@ -1554,6 +1554,13 @@ type stateSeq uint64
 type stateOrder struct {
 	mu   sync.Mutex
 	last stateSeq // of the state written last
+
+	pauseMu sync.Mutex // see showBudgetPause; taken before mu
+}
+
+func (e *Engine) stateOrder(botID string) *stateOrder {
+	v, _ := e.stateOrders.LoadOrStore(botID, &stateOrder{})
+	return v.(*stateOrder)
 }
 
 func (e *Engine) nextStateSeq() stateSeq {
@@ -1576,8 +1583,7 @@ func (e *Engine) forgetBotState(botID string) {
 // for one bot wait for each other, so that the latest is also the last in the store. Do not
 // hold e.mu: a write can wait for another process.
 func (e *Engine) setStateAt(ctx context.Context, at stateSeq, podID, botID, state, activity string) {
-	v, _ := e.stateOrders.LoadOrStore(botID, &stateOrder{})
-	order := v.(*stateOrder)
+	order := e.stateOrder(botID)
 	order.mu.Lock()
 	if at < order.last {
 		order.mu.Unlock()
