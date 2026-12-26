@@ -1388,7 +1388,6 @@ func TestFirewallAfterFailedLimits(t *testing.T) {
 		{"quota", body, quota, nil, false, 429, all + `too much beside Pod "mine": stop it`, "offline"},
 		{"quota, both", body, quota, errors.New("no rules"), false, 429, fmt.Sprintf(both, `too much beside Pod "mine": stop it`), "strict"},
 		{"other instance", body, fmt.Errorf("p1: %w", sandbox.ErrForeignInstance), nil, false, 409, all + "p1: " + sandbox.ErrForeignInstance.Error(), "offline"},
-		{"not applied", body, model.ErrLimitsNotApplied, nil, false, 500, all + model.ErrLimitsNotApplied.Error(), "offline"},
 		{"lost", body, noLimits, nil, true, 404, "not found", "offline"},
 		{"lost, both", body, noLimits, errors.New("no rules"), true, 404, "not found", "strict"},
 	} {

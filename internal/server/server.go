@@ -2092,7 +2092,7 @@ func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID
 		} else {
 			log.Printf("ratchet [WARN] sandbox: pod %s: %v", pod.Slug, err)
 		}
-		writeError(w, http.StatusInternalServerError, before+err.Error())
+		writeError(w, http.StatusInternalServerError, err.Error()) // which says that they were not saved
 		return
 	}
 	s.writeOperationFailure(w, r, before, "sandbox", err)
