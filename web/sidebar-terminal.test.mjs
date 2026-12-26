@@ -236,7 +236,11 @@ function withKeyboard(t) {
     }
     for (const l of shown) if (!terms.has(l.id)) terms.set(l.id, { tileId: l.id, podId: l.podId, term: null, ready: false });
   };
-  t.renderMain = mount;
+  // The page's own drawing gives the focus back to the element that had it, and so to its tile.
+  t.renderMain = () => {
+    mount();
+    if (holder) t.run(`focusToolTile(${JSON.stringify(holder)})`);
+  };
   mount();
   Object.assign(t, {
     refreshTerminalTileHead: () => {},

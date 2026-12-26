@@ -14205,7 +14205,8 @@ function openTerminalTileForPod(podId) {
     openUnlockPodModal(pod.id);
     return;
   }
-  if (placeToolTileBeside("", "terminal", pod.id)) releaseTerminalKeyboard();
+  releaseTerminalKeyboard();
+  placeToolTileBeside("", "terminal", pod.id);
 }
 
 // Adds a tool tile of `kind` for podId beside the tile `anchorId` (default: the
@@ -14342,8 +14343,8 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     openTerminalTileForPod(pod.id);
     return;
   }
-  revealToolTile(existing.id);
   releaseTerminalKeyboard();
+  revealToolTile(existing.id);
   const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
   if (ctrl) requestAnimationFrame(() => takeTerminalKeyboard(ctrl));
 }
@@ -38650,11 +38651,12 @@ function takeTerminalKeyboard(ctrl) {
   ctrl.term.focus();
 }
 
-// Until the terminal the user asked for is ready, what they type goes to no other.
+// The user asks for a terminal: until it is ready, what they type goes to no
+// other. Called before the grid is drawn, which gives the focus back to the
+// element that had it, and its tile with it.
 function releaseTerminalKeyboard() {
   const el = document.activeElement;
-  const host = el && typeof el.closest === "function" ? el.closest(".term-tile-host") : null;
-  if (host && host.dataset.termTile !== terminalViewIdForTile(state.focusedToolTileId)) el.blur();
+  if (el && typeof el.closest === "function" && el.closest(".term-tile-host")) el.blur();
 }
 
 function renderTerminalActive(host, pod, ctrl) {
