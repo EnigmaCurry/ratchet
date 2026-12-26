@@ -28,6 +28,8 @@ type podFileHarness struct {
 	sb  *fakeSandbox
 	pod model.Pod
 	st  *store.SQLiteStore
+
+	dataDir string
 }
 
 func newPodFileHarness(t *testing.T) *podFileHarness {
@@ -54,7 +56,7 @@ func newPodFileHarness(t *testing.T) *podFileHarness {
 	if err != nil {
 		t.Fatalf("CreatePod: %v", err)
 	}
-	return &podFileHarness{srv: srv, sb: sb, pod: pod, st: st}
+	return &podFileHarness{srv: srv, sb: sb, pod: pod, st: st, dataDir: tmp}
 }
 
 func (h *podFileHarness) do(method, path, rangeHdr string) *httptest.ResponseRecorder {

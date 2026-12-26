@@ -163,6 +163,21 @@ func (s *Server) csrfGuard(next http.Handler) http.Handler {
 	})
 }
 
+// setPodBytesHeaders sets the headers for bytes that a Pod's bots or users wrote, which the
+// main origin serves by a URL that a link can open. Every one goes out through here. The type is
+// not guessed, and the document that a browser makes of the bytes (an SVG can hold XHTML) runs no
+// script, submits no form, loads nothing from Ratchet, opens no window and has an origin
+// of its own. None of this holds for the bytes in an <img> or <video> of the page.
+func setPodBytesHeaders(h http.Header, contentType string) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Type", contentType)
+	load := "img-src data:"
+	if contentType != "image/svg+xml" { // the browser's own page around an image or a video loads it
+		load = "img-src 'self'; media-src 'self'"
+	}
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "+load+"; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox")
+}
+
 // checkWebSocketOrigin validates the WebSocket handshake Origin before hijacking.
 // requireOrigin forces the Origin header to be present (fido-mode browser
 // terminals); when false, a missing Origin is allowed (CLI SSH proxy) but a

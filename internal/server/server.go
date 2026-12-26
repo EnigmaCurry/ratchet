@@ -4335,11 +4335,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
 	baseName := filepath.Base(path)
 	h := w.Header()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Type", ct)
-	if ct == "image/svg+xml" {
-		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
-	}
+	setPodBytesHeaders(h, ct)
 	if forceDownload || !inline {
 		h.Set("Content-Disposition", formatContentDisposition("attachment", baseName))
 	} else {
@@ -4638,9 +4634,8 @@ type lazyArchiveResponseWriter struct {
 
 func (lw *lazyArchiveResponseWriter) setHeaders() {
 	h := lw.ResponseWriter.Header()
-	h.Set("Content-Type", "application/x-7z-compressed")
+	setPodBytesHeaders(h, "application/x-7z-compressed")
 	h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, lw.filename))
-	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 }
 
@@ -5237,7 +5232,7 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ct, _ := mediaMIME(filename)
+	ct, isImage := mediaMIME(filename)
 	if pod.Encrypted {
 		if s.isPodLocked(pod) {
 			s.writeStoreError(w, model.ErrPodLocked)
@@ -5264,10 +5259,9 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Type", ct)
-	if ct == "image/svg+xml" {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+	setPodBytesHeaders(w.Header(), ct)
+	if !isImage {
+		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", filename))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
