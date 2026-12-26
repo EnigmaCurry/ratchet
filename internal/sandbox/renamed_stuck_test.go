@@ -247,6 +247,37 @@ func TestRenamedHelpersFailOneByOne(t *testing.T) {
 	}
 }
 
+// The first step of a lock runs cryptmount's umount in every renamed helper before it removes that.
+func TestDetachUnmountsRenamedHelpers(t *testing.T) {
+	c := newCollision(t)
+	c.lock(c.m)
+	c.addHelpers(t, 2)
+	if err := c.m.DetachEncryptedWorkspace(context.Background(), c.pod); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"more-helper-0", "more-helper-1"} {
+		if n := execsIn(c.f, name, "umount -pid 1 -target "+workspaceDir); n != 1 || c.f.has(name) {
+			t.Errorf("%s: %d unmounts, still there %v", name, n, c.f.has(name))
+		}
+	}
+}
+
+// The first step of a lock fails by itself if the engine does not list the containers, since a
+// renamed helper can then serve the plaintext.
+func TestDetachFailsWithoutList(t *testing.T) {
+	c := newCollision(t)
+	c.lock(c.m)
+	c.hook(func(_, path string) int {
+		if path == "/containers/json" {
+			return http.StatusInternalServerError
+		}
+		return 0
+	})
+	if err := c.m.DetachEncryptedWorkspace(context.Background(), c.pod); err == nil || !strings.Contains(err.Error(), "looking for a renamed crypt helper") {
+		t.Error(err)
+	}
+}
+
 // A Pod container that only the quota's entry knows, by its id, is not removed at first, and the
 // entry goes meanwhile. The reset, which asks again because of the renamed sidecar, still knows
 // the id: it removes the container then, or says that it is left.
