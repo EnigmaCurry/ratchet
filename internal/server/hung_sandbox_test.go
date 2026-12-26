@@ -134,11 +134,17 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 			t.Errorf("the top of %s: %+v %v", id, st, err)
 		}
 	}
-	events := len(env.hub.events())
-	env.put("/api/pods/plain", `{"display_name":"x"}`)
-	for _, ev := range env.hub.events()[events:] {
-		if ev.Type == "pod_vm_status" {
-			t.Errorf("the save tells %+v", ev.Payload)
+	save := func(when string) {
+		t.Helper()
+		events := len(env.hub.events())
+		env.put("/api/pods/plain", `{"display_name":"x"}`)
+		for _, ev := range env.hub.events()[events:] {
+			if ev.Type == "pod_vm_status" {
+				t.Errorf("%s: the save tells %+v", when, ev.Payload)
+			}
 		}
 	}
+	save("it gives up")
+	env.sb.onStatus, env.sb.statusErr = nil, errors.New("the engine refused")
+	save("it fails")
 }

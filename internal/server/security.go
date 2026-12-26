@@ -1098,7 +1098,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.onPodUnlocked(r.Context(), pod.ID)
-	st := s.podVMStatus(r.Context(), pod)
+	st := s.podVMStatusUnlocked(r.Context(), pod)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
 	}

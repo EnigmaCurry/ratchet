@@ -1130,6 +1130,16 @@ func noStatus(err error) error {
 	return context.DeadlineExceeded
 }
 
+// podVMStatusUnlocked is podVMStatus for all pages after an unlock of pod. A failure is told as
+// PodStateUnknown (noStatus), with which they show the Pod as unlocked and ask again.
+func (s *Server) podVMStatusUnlocked(ctx context.Context, pod model.Pod) model.PodVMStatus {
+	if s.deps.Sandbox == nil {
+		return s.podVMStatus(ctx, pod)
+	}
+	st, err := s.deps.Sandbox.PodStatus(ctx, pod)
+	return s.podVMStatusFrom(pod, st, noStatus(err))
+}
+
 // podVMStatusSoon is podVMStatus for a request that has more to do: it does not wait long
 // for a sandbox that hangs, or for a Pod that starts. Without an answer in time, or with a
 // failure (noStatus), the state is PodStateUnknown.

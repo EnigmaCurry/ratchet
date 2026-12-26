@@ -161,6 +161,7 @@ type lockHarness struct {
 	srv *server.Server
 	fa  *fakeActor
 	sb  *fakeSandbox
+	hub *fakeHub
 	pod model.Pod
 	dek []byte
 }
@@ -173,10 +174,10 @@ func newLockHarness(t *testing.T) *lockHarness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h := &lockHarness{lockFaults: &lockFaults{}, st: st, vt: vault.New(), dek: bytes.Repeat([]byte("k"), 32), fa: &fakeActor{st: st}}
+	h := &lockHarness{lockFaults: &lockFaults{}, st: st, vt: vault.New(), dek: bytes.Repeat([]byte("k"), 32), fa: &fakeActor{st: st}, hub: &fakeHub{}}
 	h.sb = newFakeSandbox()
 	h.srv = server.New(server.Deps{Cfg: config.Config{AuthMode: "proxy", DataDir: filepath.Join(tmp, "data"), WebAuthnRPID: lockRPID, WebAuthnOrigin: "https://" + lockRPID}, Store: lockFaultStore{st, h.lockFaults},
-		Sandbox: lockFaultSandbox{h.sb, h.lockFaults}, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
+		Sandbox: lockFaultSandbox{h.sb, h.lockFaults}, Hub: h.hub, Actor: h.fa, Vault: h.vt, UserFromContext: func(context.Context) string { return "u@example.com" }})
 	st.SetKeyring(h.vt)
 	h.pod = model.Pod{ID: "p", Slug: "p", CreatedBy: "u@example.com", Encrypted: true, EncryptedDEK: "x", AutoLockSeconds: 3600}
 	h.vt.UnlockPodWithDEK(h.pod, h.dek)
@@ -513,6 +514,56 @@ func testLockWhileKeyIsChecked(t *testing.T, begin, finish string) {
 	h.used = nil
 	if code := unlock(); code != http.StatusOK {
 		t.Errorf("an unlock after the lock: %d", code)
+	}
+}
+
+// After an unlock the sandbox fails to tell the state of the Pod, which can run: all pages hear
+// that it is unlocked, and not that it is stopped, with which they would not ask again.
+func TestUnlockWithoutStatus(t *testing.T) {
+	for begin, finish := range map[string]string{
+		"/api/security/webauthn/authenticate/begin": "/api/pods/%s/unlock",
+		"/api/ssh/pods/q/unlock/begin":              "/api/ssh/pods/%s/unlock/finish",
+	} {
+		h := newLockHarness(t)
+		pod, touch := h.newPodWithKey(t)
+		(&sshTestEnv{st: h.st}).addClient(t, "client-1", "u@example.com", "secret-1")
+		for _, c := range []struct {
+			err         error
+			state, says string
+		}{
+			{errors.New("engine is down"), model.PodStateUnknown, "the sandbox did not answer in time"},
+			{foreignErr(), "reaped", foreignErr().Error()},
+			{nil, "reaped", ""},
+		} {
+			h.sb.statusErr = c.err
+			h.call(t, "/api/pods/"+pod.ID+"/lock", nil, new(any))
+			events := len(h.hub.events())
+			req := touch(begin)
+			if strings.HasPrefix(finish, "/api/ssh/") {
+				delete(req, "method")
+			}
+			var answer struct {
+				VMStatus *model.PodVMStatus `json:"vm_status"` // not for ssh
+			}
+			h.call(t, fmt.Sprintf(finish, pod.ID), req, &answer)
+			var told []model.PodVMStatus
+			for _, ev := range h.hub.events()[events:] {
+				if ev.Type == "pod_vm_status" {
+					told = append(told, ev.Payload.(model.PodVMStatus))
+				}
+			}
+			if len(told) != 1 {
+				t.Errorf("%s, %v: events %+v", finish, c.err, told)
+			}
+			if answer.VMStatus != nil {
+				told = append(told, *answer.VMStatus)
+			}
+			for _, st := range told {
+				if st.State != c.state || st.Error != c.says || st.Locked || !st.Encrypted {
+					t.Errorf("%s, %v: %+v, want %s %q", finish, c.err, st, c.state, c.says)
+				}
+			}
+		}
 	}
 }
 
