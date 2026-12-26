@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -223,6 +224,24 @@ func (h *bootHarness) listOf(t *testing.T, engine bool) model.PodVMStatus {
 	return st
 }
 
+// noExecRuns waits until every exec has ended.
+func (h *bootHarness) noExecRuns(t *testing.T) {
+	t.Helper()
+	for range 500 {
+		h.f.mu.Lock()
+		runs := false
+		for _, ex := range h.f.execs {
+			runs = runs || ex.running
+		}
+		h.f.mu.Unlock()
+		if !runs {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("an exec still runs")
+}
+
 // TestNoSecondTopScript: while the script of a Pod is stuck, its processes are those that the
 // engine tells, and no other script begins until it has ended.
 func TestNoSecondTopScript(t *testing.T) {
@@ -244,18 +263,7 @@ func TestNoSecondTopScript(t *testing.T) {
 		t.Errorf("%d scripts while the engine does not say whether it runs", n)
 	}
 	release()
-	for range 500 {
-		h.f.mu.Lock()
-		runs := false
-		for _, ex := range h.f.execs {
-			runs = runs || ex.running
-		}
-		h.f.mu.Unlock()
-		if !runs {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	h.noExecRuns(t)
 	h.listOf(t, false)
 	if n := begun(); n != 2 {
 		t.Errorf("%d scripts, want another one", n)
@@ -344,21 +352,48 @@ func hangTopInspect(t *testing.T, h *bootHarness) (asked chan struct{}, release 
 	return asked, release
 }
 
+// questionsBegan has what the engine is being asked about the scripts begun ago. Nobody may wait.
+func (h *bootHarness) questionsBegan(ago time.Duration) {
+	ps := h.m.getPodState(podKey(h.pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for _, ex := range ps.topExecs {
+		if ex.asking != nil {
+			ex.asking.began = time.Now().Add(-ago)
+		}
+	}
+}
+
+// listGivenUp is a list whose caller does not wait for the engine to tell of the script.
+func (h *bootHarness) listGivenUp(t *testing.T, asked <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-asked:
+		case <-ctx.Done():
+			t.Error("the list did not ask")
+		}
+		cancel()
+	}()
+	_, _ = h.m.PodTop(ctx, h.pod)
+}
+
 // TestHangingTopInspectHoldsUpLittle: while the engine does not tell whether an earlier script still
-// runs, a list asks it once, shortly, and does not hold up the Pod's other work. A status, which
-// does, asks again only after a while.
+// runs, a list asks it once, and does not hold up the Pod's other work. A status, which does, waits
+// shortly for it, and again only after a while.
 func TestHangingTopInspectHoldsUpLittle(t *testing.T) {
 	h, begun, _ := stuckTop(t)
 	asked, _ := hangTopInspect(t, h)
 	ps := h.m.getPodState(podKey(h.pod))
-	pauseOver := func() {
+	forget := func() {
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
 		for _, ex := range ps.topExecs {
-			ex.asked = time.Time{}
+			ex.known = time.Time{}
 		}
 	}
-	pauseOver()
 	write := func(when string, most time.Duration) {
 		t.Helper()
 		at := time.Now()
@@ -372,14 +407,11 @@ func TestHangingTopInspectHoldsUpLittle(t *testing.T) {
 		}
 	}
 
-	gaveUp, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	_, _ = h.m.PodTop(gaveUp, h.pod) // which tells nothing of the engine
-	cancel()
-	<-asked
+	forget()
 	list := make(chan model.PodVMStatus, 1)
 	at := time.Now()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		st, err := h.m.PodTop(ctx, h.pod)
 		if err != nil {
@@ -392,37 +424,183 @@ func TestHangingTopInspectHoldsUpLittle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the list did not ask")
 	}
-	write("a list asks", topAskLimit/2)
+	write("a list asks", 500*time.Millisecond)
 	if st := <-list; !st.ProcessesFromEngine || len(st.Processes) == 0 {
 		t.Errorf("%+v", st)
 	}
-	if d := time.Since(at); d > 3*topAskLimit {
+	if d := time.Since(at); d > 8*time.Second {
 		t.Errorf("the list took %v", d)
 	}
+	at = time.Now()
 	h.listOf(t, true)
 	if _, err := h.m.PodStatus(context.Background(), h.pod); err != nil {
 		t.Error(err)
 	}
+	if d := time.Since(at); d > 900*time.Millisecond {
+		t.Errorf("another list and a status waited for the same question again: %v", d)
+	}
 	if n := len(asked); n != 0 {
-		t.Errorf("%d more questions within the pause", n)
+		t.Errorf("%d more questions while the first is open", n)
 	}
 
-	pauseOver()
-	status := make(chan struct{})
-	go func() {
-		defer close(status)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _ = h.m.PodStatus(ctx, h.pod)
-	}()
-	<-asked
-	write("a status asks", 2*topAskLimit)
-	<-status
-	if n := len(asked); n != 0 {
-		t.Errorf("the status asked %d times more", n)
+	// Two questions later: the first status waits, the second does not.
+	ps.mu.Lock()
+	for _, ex := range ps.topExecs {
+		ex.vain = time.Time{}
+	}
+	ps.mu.Unlock()
+	for i, most := range []time.Duration{2 * time.Second, 500 * time.Millisecond} {
+		h.questionsBegan(20 * time.Second)
+		status := make(chan struct{})
+		go func() {
+			defer close(status)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = h.m.PodStatus(ctx, h.pod)
+		}()
+		select {
+		case <-asked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the status did not ask")
+		}
+		write(fmt.Sprintf("status %d asks", i+1), most)
+		<-status
+		if n := len(asked); n != 0 {
+			t.Errorf("status %d asked %d times more", i+1, n)
+		}
 	}
 	if n := begun(); n != 1 {
 		t.Errorf("%d scripts", n)
+	}
+}
+
+// TestTopScriptIsBackAfterItEnded: once an earlier script has ended, the list is a script's again,
+// with Kill, however the engine was slow to tell.
+func TestTopScriptIsBackAfterItEnded(t *testing.T) {
+	const pid = 7 // in topScriptRow
+	// earlier has the engine answer with f about the execs there are, and as ever about new ones.
+	earlier := func(h *bootHarness, f func() (int, string)) {
+		h.f.mu.Lock()
+		defer h.f.mu.Unlock()
+		execs := maps.Clone(h.f.execs)
+		h.f.execInspectHook = func(ex *fakeExec) (int, string) {
+			if execs[ex.id] != nil {
+				return f()
+			}
+			return 0, ""
+		}
+	}
+	for name, engine := range map[string]func(t *testing.T, h *bootHarness){
+		"it takes 2 s": func(_ *testing.T, h *bootHarness) {
+			earlier(h, func() (int, string) {
+				time.Sleep(2 * time.Second)
+				return 0, ""
+			})
+		},
+		"it answers when nobody waits": func(t *testing.T, h *bootHarness) {
+			asked, answer := hangTopInspect(t, h)
+			h.listGivenUp(t, asked)
+			ps := h.m.getPodState(podKey(h.pod))
+			ps.mu.Lock()
+			var q *topQuestion
+			for _, ex := range ps.topExecs {
+				q = ex.asking
+			}
+			ps.mu.Unlock()
+			if q == nil {
+				t.Fatal("the question ended with the list")
+			}
+			answer()
+			<-q.done
+			earlier(h, func() (int, string) { return http.StatusInternalServerError, `{"message":"busy"}` })
+		},
+		"it never answers, but the next question": func(t *testing.T, h *bootHarness) {
+			asked, _ := hangTopInspect(t, h)
+			h.listGivenUp(t, asked)
+			h.f.mu.Lock()
+			h.f.execInspectHook = nil
+			h.f.mu.Unlock()
+			h.questionsBegan(20 * time.Second)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, begun, release := stuckTop(t)
+			release()
+			h.noExecRuns(t)
+			ps := h.m.getPodState(podKey(h.pod))
+			ps.mu.Lock()
+			for _, ex := range ps.topExecs {
+				ex.known = time.Time{}
+			}
+			ps.mu.Unlock()
+			engine(t, h)
+			h.listOf(t, false)
+			if n := begun(); n != 2 {
+				t.Errorf("%d scripts, want another one", n)
+			}
+			if err := h.m.KillPodPID(context.Background(), h.pod, pid, "TERM"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// TestTopQuestions: which scripts the engine is asked about, and which are forgotten for its answer.
+func TestTopQuestions(t *testing.T) {
+	h := newBootHarness(t)
+	h.g.gated = false
+	cid := h.start()
+	ctx := context.Background()
+	id, err := h.m.docker.CreateExec(ctx, cid, cleanUserExec(ExecConfig{User: sandboxUserSpec}, nil, "bash", "-c", procTopScript))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.f.mu.Lock()
+	h.f.execs[id].running = false // not yet
+	h.f.mu.Unlock()
+	ps := h.m.getPodState(podKey(h.pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ask := func(want bool, when string) {
+		t.Helper()
+		qs := h.m.askWhetherTopRunsLocked(ps, cid)
+		if got := len(qs) == 1; got != want {
+			t.Errorf("%s: asked %v", when, got)
+		}
+		for _, q := range qs {
+			if !q.wait(ctx, 5*time.Second) {
+				t.Errorf("%s: no answer", when)
+			}
+		}
+		ps.takeTopAnswers()
+	}
+	ex := &topExec{cid: cid, told: make(chan struct{})}
+	ps.topExecs[id] = ex
+	ask(false, "somebody waits for it")
+	h.m.findTopPIDsLocked(ctx, ps, cid)
+	if ex.asking != nil || ps.topExecs[id] != ex {
+		t.Error("a script that has not begun yet is forgotten")
+	}
+	// It is left only after the engine was asked, which then says nothing of its end.
+	q := h.m.askTopExecLocked(id, ex)
+	ex.left = true
+	<-q.done
+	ps.takeTopAnswers()
+	if ps.topExecs[id] != ex {
+		t.Error("a script is forgotten for an answer from before it was left")
+	}
+	ex.known = time.Now()
+	ask(false, "it ran just now")
+	ex.known, ex.cid = time.Time{}, "another"
+	ask(false, "it is in another container")
+	h.m.findTopPIDsLocked(ctx, ps, cid)
+	if ex.asking != nil {
+		t.Error("asked for the PID of one in another container")
+	}
+	ex.cid = cid
+	ask(true, "it was left")
+	if len(ps.topExecs) != 0 {
+		t.Error("a script that has ended is kept")
 	}
 }
 
@@ -441,7 +619,7 @@ func TestTeardownWhileEarlierTopScriptRuns(t *testing.T) {
 	if err := h.m.ResetPodVM(context.Background(), h.pod); err != nil {
 		t.Error(err)
 	}
-	if d := time.Since(at); d > topAskLimit/2 {
+	if d := time.Since(at); d > 500*time.Millisecond {
 		t.Errorf("the reset waited %v", d)
 	}
 	h.f.mu.Lock()
@@ -451,9 +629,15 @@ func TestTeardownWhileEarlierTopScriptRuns(t *testing.T) {
 		}
 	}
 	h.f.mu.Unlock()
-	release()
-	if got := <-list; got != "reaped <nil>" {
-		t.Error(got)
+	select {
+	case got := <-list:
+		if got != "reaped <nil>" {
+			t.Error(got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("the list still waits for the engine")
+		release()
+		<-list
 	}
 	ps := h.m.getPodState(podKey(h.pod))
 	ps.mu.Lock()
