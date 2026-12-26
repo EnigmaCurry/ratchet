@@ -20077,7 +20077,7 @@ async function loadPodVMPane(podId, root, { onlyTop = false } = {}) {
       </div>`;
   } catch (e) {
     // The volume is measured without the container, so keep showing it.
-    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div><div class="vm-pane-summary" style="margin-top:8px">${renderPodVolumeUsageStat(podId)}</div>${renderPodServicesPanel(podId)}`;
+    pane.innerHTML = `<div class="muted small">${noListText(e.message)}</div><div class="vm-pane-summary" style="margin-top:8px">${renderPodVolumeUsageStat(podId)}</div>${renderPodServicesPanel(podId)}`;
   }
 }
 
@@ -22413,11 +22413,13 @@ function withListTime(podId, vm) {
   return { ...vm, processes: vm.processes || [], processes_at: Date.now() - (vm.processes_age_seconds || 0) * 1000 };
 }
 
+const noListText = (why) => `Could not gather the processes: ${esc(why)}`;
+
 // podTopNotes says what is special about the list of processes of vm.
 function podTopNotes(vm) {
   if (vm.stale) return [];
   return [
-    vm.processes_error ? `Could not gather the processes: ${esc(vm.processes_error)}` : "",
+    vm.processes_error ? noListText(vm.processes_error) : "",
     vm.processes_before_kill && vm.processes ? "A process was sent a signal since this list: waiting for a fresh one" : "",
     vm.processes_from_engine ? "This list is from the container engine, as there was none from inside the container: its PIDs are others, so nothing can be killed from it" : "",
   ].filter(Boolean);
@@ -22547,8 +22549,14 @@ async function fetchPodTop(podId) {
   try {
     takeTop(podId, await api(`/api/pods/${podId}/top`));
   } catch (e) {
+    // The list that is there is an old one now, as in an answer that has the failure in it.
+    if (podTop.podId === podId && podTop.vm) {
+      podTop.vm = { ...podTop.vm, processes_error: e.message, processes_error_at: Date.now(), processes_pending: true };
+      renderPodTopUI();
+    }
     const note = $("#pod-top-note");
-    if (note) note.innerHTML = `<span class="muted small">${esc(e.message)}</span>`;
+    const says = noListText(e.message);
+    if (note && !note.innerHTML.includes(says)) note.innerHTML = `<span class="muted small">${says}</span>`;
   } finally {
     podTop.inflight = false;
   }
@@ -22605,16 +22613,37 @@ function renderPodTopTableOnly() {
   if (note) note.innerHTML = notes.length ? `<span class="muted small">${notes.join(" · ")}</span>` : "";
 }
 
+// followKill has a paused live top get a list from after a kill, which else only its polling
+// would. It ends with that list, or with a failure to make one.
+async function followKill(podId, killedAt) {
+  const waits = () => [...killsSent.keys()].some((key) => key.startsWith(`${podId}:`));
+  podTop.killedAt = killedAt;
+  if (podTop.followsKill) return;
+  podTop.followsKill = true;
+  try {
+    while (podTop.podId === podId && podTop.paused && waits() && Date.now() - podTop.killedAt < 60000) {
+      await fetchPodTop(podId);
+      const vm = podTop.vm || {};
+      if (!waits() || (vm.processes_error && vm.processes_error_at >= podTop.killedAt)) return;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  } finally {
+    podTop.followsKill = false;
+  }
+}
+
 async function killPodPid(el, pid, signal) {
   const podId = el.dataset.podId || podTop.podId;
   if (!podId || killsWaiting.has(`${podId}:${pid}`)) return;
   const force = signal === "KILL";
   if (force && !confirm(`Force KILL PID ${pid}?`)) return;
   setKillWaiting(podId, pid, true);
+  const killedAt = Date.now();
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
     killsSent.set(`${podId}:${pid}`, signal);
     takeTop(podId, vm);
+    void followKill(podId, killedAt);
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -42703,6 +42732,7 @@ function takeTop(podId, vm) {
   const top = podTop.podId === podId ? podTop.vm : null;
   const { processes, processes_at, user_procs, processes_from_engine } = top || {};
   vm = withListTime(podId, vm);
+  if (vm.processes_error) vm = { ...vm, processes_error_at: Date.now() - (vm.processes_error_age_seconds || 0) * 1000 };
   // One that the server has not kept, while it gathers a newer one.
   if (vm.processes_pending && !vm.processes && processes && top.container_id === vm.container_id) vm = { ...vm, processes, processes_at, user_procs, processes_from_engine };
   if (pod) {
