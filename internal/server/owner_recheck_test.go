@@ -1,6 +1,8 @@
 package server_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -334,6 +336,119 @@ func TestImportEndedByADeleteThatFailed(t *testing.T) {
 		ev := importEnds(owner)
 		if len(ev) != 1 || ev[0].Removed == lost || strings.Contains(ev[0].Error, "The Pod was not removed") != lost || strings.Contains(ev[0].Error, "environment") != lost {
 			t.Errorf("lost %v: the owner's events %+v", lost, ev)
+		}
+	}
+}
+
+// The same, and the removal of the Pod fails too, or none was asked for: the Pod is still there
+// with what the import stored, and both who began it and the owner are told so.
+func TestImportEndedByADeleteLeavesThePod(t *testing.T) {
+	for _, tc := range []struct {
+		query    string
+		lateErr  error
+		code     int
+		removals int
+	}{
+		{"?rollback_on_error=1", model.ErrPodDeleted, 409, 1},
+		{"?rollback_on_error=1", errors.New("bad file"), 500, 1},
+		{"", model.ErrPodDeleted, 409, 0},
+	} {
+		b := newBootAPI(t)
+		b.sb.gate, b.sb.lateErr, b.sb.removeErr = b.srv, tc.lateErr, errors.New("the engine is down")
+		_, owner, stop := b.hub.SubscribeClient("u-owner")
+		defer stop()
+		answer := string(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import"+tc.query, archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"}), tc.code))
+		if _, err := b.st.GetPod(t.Context(), "p1"); err != nil || b.sb.removals != tc.removals {
+			t.Errorf("%s, %v: the Pod: %v, removed %d times", tc.query, tc.lateErr, err, b.sb.removals)
+		}
+		ev := importEnds(owner)
+		if len(ev) != 1 || ev[0].Removed {
+			t.Fatalf("%s, %v: the owner's events %+v", tc.query, tc.lateErr, ev)
+		}
+		for _, text := range []string{answer, ev[0].Error} {
+			if !strings.Contains(text, tc.lateErr.Error()) || !strings.Contains(text, "environment variables") ||
+				strings.Contains(text, "The Pod could not be removed: the engine is down.") != (tc.removals > 0) {
+				t.Errorf("%s, %v: told %s", tc.query, tc.lateErr, text)
+			}
+		}
+	}
+}
+
+// Who began the import loses the Pod while its removal, which then fails, runs: the engine's
+// words are not for them, in the answer or an event. The owner is told.
+func TestAccessLostDuringAFailedRemoval(t *testing.T) {
+	const neutral = "The reason is not shown: you no longer have access to the Pod."
+	for _, disabled := range []bool{false, true} {
+		for _, id := range []string{"", "&import_id=" + importID1} {
+			b := newBootAPI(t)
+			if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
+				t.Fatal(err)
+			}
+			b.sb.gate, b.sb.lateErr, b.sb.removeErr = b.srv, errors.New("bad file private-name.txt"), errors.New("the engine is down")
+			b.sb.onRemove = func() {
+				var err error
+				if disabled {
+					var u model.User
+					if u, err = b.st.GetUser(context.Background(), "u-editor"); err == nil {
+						u.Disabled = true
+						_, err = b.st.UpdateUserAdmin(context.Background(), u)
+					}
+				} else {
+					err = b.st.RemovePodMember(context.Background(), "p1", "u-editor")
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			_, owner, stop := b.hub.SubscribeClient("u-owner")
+			defer stop()
+			_, editor, stop := b.hub.SubscribeClient("u-editor")
+			defer stop()
+			var answer struct{ Error string }
+			raw := b.do("editor", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1"+id, archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"}), 500)
+			if err := json.Unmarshal(raw, &answer); err != nil || answer.Error != neutral {
+				t.Errorf("disabled %v, %q: answered %s", disabled, id, raw)
+			}
+			if b.sb.removals != 1 {
+				t.Errorf("removed %d times", b.sb.removals)
+			}
+			// Only one with an import id is told by an event as well.
+			if ev := importEnds(editor); (len(ev) == 0) != (id == "") || len(ev) > 0 && ev[0].Error != neutral {
+				t.Errorf("disabled %v, %q: the events of who began it %+v", disabled, id, ev)
+			}
+			if ev := importEnds(owner); len(ev) != 1 || !strings.Contains(ev[0].Error, "private-name.txt") || !strings.Contains(ev[0].Error, "could not be removed: the engine is down.") {
+				t.Errorf("disabled %v, %q: the owner's events %+v", disabled, id, ev)
+			}
+		}
+	}
+}
+
+// The Pod's owner is disabled during that removal: the event does not have the text either.
+func TestOwnerDisabledDuringAFailedRemoval(t *testing.T) {
+	b := newBootAPI(t)
+	if err := b.st.SetPodMember(t.Context(), "p1", "u-editor", model.PodRoleOwner); err != nil {
+		t.Fatal(err)
+	}
+	b.sb.gate, b.sb.lateErr, b.sb.removeErr = b.srv, errors.New("bad file"), errors.New("the engine is down")
+	b.sb.onRemove = func() {
+		u, err := b.st.GetUser(context.Background(), "u-owner")
+		if err == nil {
+			u.Disabled = true
+			_, err = b.st.UpdateUserAdmin(context.Background(), u)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	_, owner, stop := b.hub.SubscribeClient("u-owner")
+	defer stop()
+	raw := string(b.do("editor", http.MethodPost, "/api/pods/p1/workspace/import?rollback_on_error=1", archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"}), 500))
+	if !strings.Contains(raw, "the engine is down") {
+		t.Errorf("who began it is told %s", raw)
+	}
+	for _, ev := range importEnds(owner) {
+		if !strings.Contains(ev.Error, "The reason is not shown") {
+			t.Errorf("the owner's event %+v", ev)
 		}
 	}
 }

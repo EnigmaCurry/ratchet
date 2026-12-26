@@ -1363,11 +1363,23 @@ func TestPolicyAfterFailedLimits(t *testing.T) {
 	}
 }
 
+// shownPod is the Pod of the last pod_updated of events, which other windows show, or nil.
+func shownPod(events <-chan model.SSEEvent) (pod *model.Pod) {
+	for len(events) > 0 {
+		if ev := <-events; ev.Type == "pod_updated" {
+			p := ev.Payload.(model.Pod)
+			pod = &p
+		}
+	}
+	return pod
+}
+
 // TestFirewallAfterFailedLimits: another limit is stored while a request changes limits and
 // firewall, and the engine does not take the two together. The rest of the request is applied
 // all the same: the container has the stored policy, and the answer names all that failed.
 func TestFirewallAfterFailedLimits(t *testing.T) {
 	const (
+		all    = "everything was saved, but the limits were not applied: "
 		both   = "all but the firewall policy was saved, but the limits were not applied: %s; the firewall policy was not applied either: no rules"
 		body   = `{"display_name":"Two","cpu_limit":1.5,"egress_policy":{"mode":"offline"}}`
 		resent = `{"display_name":"Two","cpu_limit":1.5,"egress_policy":{"mode":"strict"}}`
@@ -1381,12 +1393,12 @@ func TestFirewallAfterFailedLimits(t *testing.T) {
 		code               int
 		says, mode         string
 	}{
-		{"limits", body, noLimits, nil, false, 500, "no limits", "offline"},
+		{"limits", body, noLimits, nil, false, 500, all + "no limits", "offline"},
 		{"both", body, noLimits, errors.New("no rules"), false, 500, fmt.Sprintf(both, "no limits"), "strict"},
 		{"both, resent", resent, noLimits, errors.New("no rules"), false, 500, fmt.Sprintf(both, "no limits"), "strict"},
-		{"quota", body, quota, nil, false, 429, `too much beside Pod "mine": stop it`, "offline"},
+		{"quota", body, quota, nil, false, 429, all + `too much beside Pod "mine": stop it`, "offline"},
 		{"quota, both", body, quota, errors.New("no rules"), false, 429, fmt.Sprintf(both, `too much beside Pod "mine": stop it`), "strict"},
-		{"other instance", body, fmt.Errorf("p1: %w", sandbox.ErrForeignInstance), nil, false, 409, "p1: " + sandbox.ErrForeignInstance.Error(), "offline"},
+		{"other instance", body, fmt.Errorf("p1: %w", sandbox.ErrForeignInstance), nil, false, 409, all + "p1: " + sandbox.ErrForeignInstance.Error(), "offline"},
 		{"lost", body, noLimits, nil, true, 404, "not found", "offline"},
 		{"lost, both", body, noLimits, errors.New("no rules"), true, 404, "not found", "strict"},
 	} {
@@ -1403,9 +1415,14 @@ func TestFirewallAfterFailedLimits(t *testing.T) {
 				return tc.limitsErr
 			}
 			b.serveWith(&otherWriter{lostStore: st}, sb)
+			events, stop := b.hub.Subscribe()
+			defer stop()
 			var answer struct{ Error string }
 			if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
 				t.Errorf("answered %q, %v\nwant %q", answer.Error, err, tc.says)
+			}
+			if shown := shownPod(events); shown == nil || shown.DisplayName != "Two" || shown.CPULimit != 1.5 || shown.MemoryLimitMB != 900 || shown.EgressPolicy == nil || shown.EgressPolicy.Mode != tc.mode {
+				t.Errorf("other windows are shown %+v", shown)
 			}
 			b.firewallIs("stored", tc.mode)
 			if sb.rules != tc.mode {
@@ -1442,9 +1459,14 @@ func TestFailedFirewallNamesWhatWasSaved(t *testing.T) {
 		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
 		sb := &firewallHook{bootFakeSandbox: b.sb, hook: func(context.Context, model.Pod) error { return tc.err }}
 		b.serveWith(b.fst, sb)
+		events, stop := b.hub.Subscribe()
+		defer stop()
 		var answer struct{ Error string }
 		if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
 			t.Errorf("%s, %v: answered %q, %v", tc.body, tc.err, answer.Error, err)
+		}
+		if p := shownPod(events); p == nil || (p.DisplayName == "Two") != tc.saved || (p.CPULimit == 2) != tc.saved || p.EgressPolicy == nil || p.EgressPolicy.Mode != "strict" {
+			t.Errorf("%s, %v: other windows are shown %+v", tc.body, tc.err, p)
 		}
 		if pod := b.stored("p1"); (pod.DisplayName == "Two") != tc.saved || (pod.CPULimit == 2) != tc.saved {
 			t.Errorf("%s: stored %q, %v CPUs", tc.body, pod.DisplayName, pod.CPULimit)

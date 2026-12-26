@@ -81,7 +81,7 @@ func (s *Server) logTopFailure(ctx context.Context, pod model.Pod, last actor.La
 		return
 	}
 	var answer statusOnly
-	if s.writeFailure(&answer, err, "", "", true); answer.status != http.StatusInternalServerError {
+	if s.writeFailure(&answer, err, "", "", "", true); answer.status != http.StatusInternalServerError {
 		return
 	}
 	more, ok := s.topFailures.due(pod.ID, err.Error())
