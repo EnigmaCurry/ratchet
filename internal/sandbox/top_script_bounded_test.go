@@ -20,7 +20,7 @@ import (
 // process group or not. Nobody is to have its output open after it.
 func runTopScript(t *testing.T, proc, secs string, leader bool) (out string, cmd *exec.Cmd, err error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cmd = exec.CommandContext(ctx, "bash", "-c", procTopScript)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RATCHET_TOP_PROC=" + proc, "RATCHET_TOP_SECS=" + secs}
@@ -101,7 +101,7 @@ func TestTopScriptEndsWhenAReadBlocks(t *testing.T) {
 			t.Run(file+" "+strconv.FormatBool(leader), func(t *testing.T) {
 				began := time.Now()
 				out, cmd, err := runTopScript(t, fakeProcTree(t, file), "1", leader)
-				if took := time.Since(began); took < 900*time.Millisecond || took > 10*time.Second {
+				if took := time.Since(began); took < 900*time.Millisecond || took > 9*time.Second {
 					t.Errorf("it took %v", took)
 				}
 				if st, _ := cmd.ProcessState.Sys().(syscall.WaitStatus); err == nil || !st.Signaled() || st.Signal() != syscall.SIGKILL {
@@ -114,7 +114,7 @@ func TestTopScriptEndsWhenAReadBlocks(t *testing.T) {
 					return
 				}
 				for syscall.Kill(-cmd.Process.Pid, 0) == nil { // until init has reaped them
-					if time.Since(began) > 15*time.Second {
+					if time.Since(began) > 10*time.Second {
 						t.Fatal("what it ran is still there")
 					}
 					time.Sleep(10 * time.Millisecond)
@@ -179,7 +179,7 @@ func stuckTop(t *testing.T) (h *bootHarness, begun func() int, release func()) {
 	t.Cleanup(release)
 	serverExecTimeout = 50 * time.Millisecond
 	h.listOf(t, true)
-	serverExecTimeout = old
+	serverExecTimeout = 2 * time.Second // a script that begins all the same is not waited for long
 	n := 0
 	return h, func() int {
 		for {
