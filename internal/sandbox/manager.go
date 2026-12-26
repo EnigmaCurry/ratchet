@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -440,6 +441,17 @@ func (ps *podState) abortHolders() (done func()) {
 			ps.abortCtx, ps.abortCancel = nil, nil
 		}
 	}
+}
+
+// onTeardown has the next teardown, or one that waits already, call f. stop ends that. Caller
+// must hold ps.mu, by ps.lock.
+func (ps *podState) onTeardown(f func()) (stop func() bool) {
+	ps.abortMu.Lock()
+	defer ps.abortMu.Unlock()
+	if ps.abortCtx == nil { // one gave up waiting meanwhile
+		ps.abortCtx, ps.abortCancel = context.WithCancel(context.Background())
+	}
+	return context.AfterFunc(ps.abortCtx, f)
 }
 
 // lockForTeardown takes ps.mu for a teardown of pod, whose holders give up now. One who
@@ -4277,10 +4289,32 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 // pid, ppid, user, state, threads, utime, stime, starttime, rss_kb, uptime
 // (centiseconds), cmdline — plus "PROC\t<procID>\t<pid>" rows for tracked jobs.
 // The first line is "SELF\t<pid>", its own (topExec).
-// It reads /proc, or $RATCHET_TOP_PROC in tests (the exec's env is empty).
+//
+// A read can block for as long as a process of the Pod wants: the .pid files are the bot's
+// (a FIFO in the place of one that was a file a moment ago), and the kernel reads a cmdline
+// from the memory of its process, for which it waits. So a second shell, the watch, ends the
+// script and what it runs after 30 s (serverExecTimeout) with a SIGKILL, for the whole process
+// group: the engines begin an exec as the leader of one. Where it is not, only the script is
+// ended. The watch reads from a pipe that only the script has open, and so ends with it. What
+// blocks holds nothing of the exec open: its stdout is a pipe of the script's, its stderr null.
+// A process of the Pod's user can still stop both (SIGSTOP): see topRunsLocked.
+//
+// It reads /proc, or $RATCHET_TOP_PROC in tests, for up to $RATCHET_TOP_SECS there (the exec's
+// env is empty).
 const procTopScript = `set -u
+exec 2>/dev/null
 printf 'SELF\t%s\n' "$$"
 P=${RATCHET_TOP_PROC:-/proc}
+me= group=
+read -r me < "/proc/$$/stat"
+read -r _ _ group _ <<< "${me##*\) }"
+coproc WATCH {
+  read -r -t "${RATCHET_TOP_SECS:-30}" _
+  [ "$?" -gt 128 ] || exit 0 # the script has ended
+  [ "$group" != "$$" ] || kill -KILL 0
+  kill -KILL "$$"
+}
+watch=$WATCH_PID watchfd=${WATCH[1]}
 uptime=$(awk '{printf "%.0f", $1 * 100}' "$P/uptime" 2>/dev/null || echo 0)
 mypid=$$
 for pf in /workspace/.ratchet/procs/*.pid; do
@@ -4294,10 +4328,8 @@ for pf in /workspace/.ratchet/procs/*.pid; do
   printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
 done
 for p in "$P"/[0-9]*; do
-  # Nobody waits longer (serverExecTimeout), and no second one is to run beside it.
-  [ "$SECONDS" -lt 30 ] || exit 1
   pid=${p##*/}
-  [ "$pid" = "$mypid" ] && continue
+  [ "$pid" = "$mypid" ] || [ "$pid" = "$watch" ] && continue
   stat=$(cat "$p/stat" 2>/dev/null) || continue
   # comm is between the first "(" and the last ") "; it may hold spaces,
   # parentheses or newlines, so it is cut by the shell, never split.
@@ -4319,7 +4351,11 @@ for p in "$P"/[0-9]*; do
   cmd=$(tr '\0\t\n\r' '    ' < "$p/cmdline" 2>/dev/null)
   [ -n "$cmd" ] || cmd="[${comm//[$'\t\n\r']/ }]"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$user" "$state" "$threads" "$utime" "$stime" "$start" "$rss" "$uptime" "$cmd"
-done`
+done
+# The watch ends first: without its parent it would count as a process of the user.
+eval "exec $watchfd>&-"
+wait "$watch"
+exit 0`
 
 // procTopScriptMark is in the command line of procTopScript. Another process can have it too:
 // see topExec.in.
@@ -4581,15 +4617,21 @@ func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st mode
 	}
 	var stdout []byte
 	code := 0
-	createCtx, createCancel := context.WithTimeout(ctx, serverExecTimeout) // a teardown ends it
-	execID, err := m.docker.CreateExec(createCtx, insp.ID, cfg)
-	createCancel()
-	if err != nil && ctx.Err() != nil && callCtx.Err() == nil {
+	execID := ""
+	runs := m.topRunsLocked(ctx, ps, insp.ID)
+	if !runs {
+		createCtx, createCancel := context.WithTimeout(ctx, serverExecTimeout) // a teardown ends it
+		execID, err = m.docker.CreateExec(createCtx, insp.ID, cfg)
+		createCancel()
+	}
+	if (runs || err != nil) && ctx.Err() != nil && callCtx.Err() == nil {
 		return model.PodVMStatus{}, true, nil
 	}
-	if err == nil {
-		script := &topExec{told: make(chan struct{})}
+	if !runs && err == nil {
+		script := &topExec{cid: insp.ID, told: make(chan struct{})}
 		ps.topExecs[execID] = script
+		stopWaiting := ps.onTeardown(topCancel) // which ends the container, and would wait for nothing
+		defer stopWaiting()
 		unlock()
 		stdout, _, code, err = m.docker.startExecWatched(topCtx, execID, nil, script)
 		ctx, unlock = ps.lock(callCtx)
@@ -4600,7 +4642,7 @@ func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st mode
 	if ps.containerID != insp.ID {
 		return model.PodVMStatus{}, true, nil
 	}
-	if err == nil && code == 0 {
+	if !runs && err == nil && code == 0 {
 		procs, pidToProc = parseProcTopOutput(string(stdout), now, ps.lastMemLimit, ps)
 	}
 	fromEngine := len(procs) == 0
@@ -6926,6 +6968,7 @@ func countUserProcs(top *ContainerTopResponse) int {
 
 // topExec is an exec of procTopScript.
 type topExec struct {
+	cid  string        // its container
 	pid  int           // the engine's PID of its shell, 0 while not known
 	told chan struct{} // closed once the script told self, its own PID in the container
 	self int
@@ -6954,6 +6997,21 @@ func (ex *topExec) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// topRunsLocked reports whether a procTopScript still runs in container cid: one that did not
+// end in its time, as it cannot be ended from outside. Another one would do no better, and they
+// would pile up. While the engine does not tell, it runs. What is of another container went with
+// it. Caller must hold ps.mu.
+func (m *SandboxManager) topRunsLocked(ctx context.Context, ps *podState, cid string) bool {
+	maps.DeleteFunc(ps.topExecs, func(_ string, ex *topExec) bool { return ex.left && ex.cid != cid })
+	m.findTopExecsLocked(ctx, ps, false)
+	for _, ex := range ps.topExecs {
+		if ex.cid == cid {
+			return true
+		}
+	}
+	return false
 }
 
 // in is the PID that the script has in a list of the engine's, "" if it is not there. An engine
