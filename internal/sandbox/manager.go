@@ -5732,7 +5732,7 @@ func (m *SandboxManager) removeOwnContainersLocked(ctx context.Context, ps *podS
 	var rerr, sidecar error
 	remove := func(own labelledContainers) {
 		ids = m.podContainerIDs(ps, pod, slices.Concat(ids, own.pods)...)
-		rerr = m.removePodContainersLocked(ctx, ps, pod, own.pods...)
+		rerr = m.removePodContainersLocked(ctx, ps, pod, ids...)
 		sidecar = m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod))
 		for _, id := range own.sidecars {
 			if serr := m.removeOwnedContainer(ctx, kindFirewall, id); errors.Is(serr, errOwnerUnknown) && !m.containerGone(ctx, id) {

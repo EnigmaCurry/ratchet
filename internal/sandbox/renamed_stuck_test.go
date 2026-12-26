@@ -247,6 +247,52 @@ func TestRenamedHelpersFailOneByOne(t *testing.T) {
 	}
 }
 
+// A Pod container that only the quota's entry knows, by its id, is not removed at first, and the
+// entry goes meanwhile. The reset, which asks again because of the renamed sidecar, still knows
+// the id: it removes the container then, or says that it is left.
+func TestResetKeepsIDsForSecondRemoval(t *testing.T) {
+	for _, foreign := range []bool{false, true} { // whether another instance's has the name
+		for _, always := range []bool{false, true} {
+			t.Run(fmt.Sprintf("foreign %v, fails always %v", foreign, always), func(t *testing.T) {
+				c := newCollision(t, "pod", "sidecar")
+				if !foreign {
+					c.removeTheirs()
+				}
+				ps := c.m.getPodState(podKey(c.pod))
+				ps.mu.Lock()
+				ps.containerID, ps.fwContainerID = "", ""
+				ps.mu.Unlock()
+				c.f.mu.Lock()
+				delete(c.f.byID[c.own["pod"]].labels, podContainerLabel)
+				c.f.mu.Unlock()
+				asked := 0
+				intercept(c.m, func(r *http.Request, _ http.RoundTripper) (*http.Response, error) {
+					if r.Method != http.MethodDelete || r.URL.Path != "/containers/"+c.own["pod"] {
+						return nil, nil
+					}
+					if asked++; asked > 1 && !always {
+						return nil, nil
+					}
+					c.m.clearRunningPod(c.pod)
+					return serverError(r), nil
+				})
+				err := c.m.ResetPodVM(context.Background(), c.pod)
+				if asked != 2 {
+					t.Errorf("asked %d times", asked)
+				}
+				if left := err != nil && strings.Contains(err.Error(), "busy"); left != always || errors.Is(err, ErrForeignInstance) != foreign {
+					t.Errorf("error: %v", err)
+				}
+				if always {
+					c.check(t, "reset", true, "pod")
+				} else {
+					c.check(t, "reset", true)
+				}
+			})
+		}
+	}
+}
+
 // Another instance's helper has the name of ours, and the engine then fails to say whether it has
 // joined our container: what is left of ours is in the error, not only that name, so
 // that a lock is tried again.
