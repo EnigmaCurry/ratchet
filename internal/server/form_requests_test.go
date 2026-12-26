@@ -250,3 +250,36 @@ func TestPodBytesHaveNoRights(t *testing.T) {
 		}
 	}
 }
+
+// An image in a bot's text loads its URL without a click. That starts no Pod and makes no
+// backup: of the API only files can be an image. A link starts no Pod either.
+func TestImagesLoadOnlyFiles(t *testing.T) {
+	h := newPodFileHarness(t)
+	h.sb.bytes["/workspace/a.png"] = []byte("png")
+	pod := "/api/pods/" + h.pod.ID
+	const user = "ryan@rymcg.tech"
+	for _, path := range []string{pod + "/binaries?wake=1", pod + "/workspace/export", pod + "/workspace/list", pod + "/workspace/view?path=/workspace/a.png", pod + "/volume?refresh=1", "/api/events", "/api/me"} {
+		for _, dest := range []string{"image", "video", "style", "iframe"} {
+			if rec := send(h.srv, "GET", path, "", nil, "X-Forwarded-User", user, "Sec-Fetch-Dest", dest, "Sec-Fetch-Mode", "no-cors"); rec.Code != http.StatusForbidden {
+				t.Errorf("%s as %s: %d", path, dest, rec.Code)
+			}
+		}
+	}
+	if rec := send(h.srv, "GET", pod+"/binaries?wake=1", "", nil, "X-Forwarded-User", user, "Sec-Fetch-Dest", "document", "Sec-Fetch-Mode", "navigate"); rec.Code != http.StatusForbidden {
+		t.Errorf("a link starts the Pod: %d", rec.Code)
+	}
+	for _, c := range [][3]string{
+		{pod + "/files?path=/workspace/a.png", "image", "no-cors"},
+		{pod + "/files?path=/workspace/a.png", "document", "navigate"},
+		{pod + "/files?path=/workspace/a.png", "video", "no-cors"},
+		{pod + "/binaries?wake=1", "empty", "cors"},
+		{pod + "/binaries?wake=1", "", ""},
+		{pod + "/workspace/export", "empty", "cors"},
+		{"/api/me", "document", "navigate"},
+		{"/favicon.svg", "image", "no-cors"},
+	} {
+		if rec := send(h.srv, "GET", c[0], "", nil, "X-Forwarded-User", user, "Sec-Fetch-Dest", c[1], "Sec-Fetch-Mode", c[2]); rec.Code != http.StatusOK {
+			t.Errorf("%v: %d %s", c, rec.Code, rec.Body)
+		}
+	}
+}

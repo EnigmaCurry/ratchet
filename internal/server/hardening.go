@@ -179,6 +179,12 @@ func setPodBytesHeaders(h http.Header, contentType string) {
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "+load+"; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox")
 }
 
+// embeddableRoutes are the API routes that the page has in an <img> or <video>.
+var embeddableRoutes = map[string]bool{
+	"GET /api/pods/{podID}/files":            true,
+	"GET /api/pods/{podID}/media/{filename}": true,
+}
+
 // bodyRoutes are the routes whose body is not, or not only, JSON: the media type that they
 // take too, or "" for a file as it is, of any type that a form cannot send.
 var bodyRoutes = map[string]string{
@@ -200,13 +206,22 @@ func fetchMetadata(r *http.Request, name string) string {
 // mux: no form and no other navigation, also of our own origin, since a file from a Pod
 // can hold one (an SVG with XHTML in it). A browser's Sec-Fetch headers tell, and so does the
 // Content-Type, which a form always sends and which is never JSON; without either (a program, or a
-// request that has no body) there is nothing to refuse. It comes after csrfGuard, and before
-// any handler.
+// request that has no body) there is nothing to refuse. An <img> or the like, which text of
+// a bot can hold, cannot load any API route but the files: some GETs do work, as starting the
+// Pod. It comes after csrfGuard, and before any handler.
 func (s *Server) refuseForms(mux *http.ServeMux, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, route := mux.Handler(r)
 		dest := fetchMetadata(r, "Sec-Fetch-Dest")
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			switch dest {
+			case "", "empty", "document", "websocket":
+			default:
+				if strings.HasPrefix(r.URL.Path, "/api/") && !embeddableRoutes[route] {
+					writeError(w, http.StatusForbidden, "this cannot be loaded as part of a page")
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}

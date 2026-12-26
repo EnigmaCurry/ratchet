@@ -2695,6 +2695,10 @@ func (s *Server) handleListPodBinaries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wake := r.URL.Query().Get("wake") == "1" || strings.EqualFold(r.URL.Query().Get("wake"), "true")
+	if wake && isNavigation(r) {
+		writeError(w, http.StatusForbidden, "a link cannot start a Pod")
+		return
+	}
 	if s.isPodLocked(pod) {
 		if wake {
 			s.writeStoreError(w, model.ErrPodLocked)
