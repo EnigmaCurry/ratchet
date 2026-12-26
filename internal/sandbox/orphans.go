@@ -232,7 +232,14 @@ func (c *DockerClient) containersWith(ctx context.Context, filter, value string)
 		return nil, err
 	}
 	_, err = c.doJSON(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filters)}}, nil, &out)
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// Not taken for "none": no list at all (null, or no body), or what is no container.
+	if out == nil || slices.ContainsFunc(out, func(c ContainerSummary) bool { return c.ID == "" }) {
+		return nil, errors.New("docker: the engine's answer is no list of containers")
+	}
+	return out, nil
 }
 
 // kindParts has the words in the names of each kind.

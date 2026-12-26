@@ -413,3 +413,39 @@ func TestResetNamesAllThatIsLeft(t *testing.T) {
 		}
 	})
 }
+
+// An answer that is no list of containers is not "none": every path that must find the Pod's
+// containers fails, and names that. An empty list is "none".
+func TestListThatIsNone(t *testing.T) {
+	ctx := context.Background()
+	all := map[string]func(*collision) error{
+		"delete": func(c *collision) error { return c.m.RemovePodResources(ctx, c.pod, true) },
+	}
+	for op, run := range ends {
+		all[op] = func(c *collision) error { return run(ctx, c.m, c.pod) }
+	}
+	for _, body := range []string{"", "null", "[{}]", `[{"Id":""}]`, "{}", "204", "[]", "[] "} {
+		for op, run := range all {
+			c := newCollision(t)
+			if op == "lock" {
+				c.lock(c.m)
+			}
+			intercept(c.m, func(r *http.Request, _ http.RoundTripper) (*http.Response, error) {
+				if r.URL.Path != "/containers/json" {
+					return nil, nil
+				}
+				if body == "204" {
+					return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			err := run(c)
+			if none := strings.TrimSpace(body) == "[]"; none != (err == nil) {
+				t.Errorf("%s, list %q: %v", op, body, err)
+			}
+			if op == "delete" && (err != nil) != c.f.volumes[PodVolumeName(c.pod)] {
+				t.Errorf("list %q: %v, volume there %v", body, err, c.f.volumes[PodVolumeName(c.pod)])
+			}
+		}
+	}
+}
