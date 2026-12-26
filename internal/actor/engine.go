@@ -186,7 +186,7 @@ type Engine struct {
 	// budgetPauseMu is a leaf mutex guarding per-bot in-flight reserve needs,
 	// pause-episode notice deduplication, and scoped release-sweep queues.
 	budgetPauseMu         sync.Mutex
-	inFlightReserveNeeded map[string]int64                // botID -> last refused ReserveNeeded
+	inFlightReserveNeeded map[string]reserveNeed          // botID -> last refused ReserveNeeded
 	budgetPauseNoticed    map[string]budgetPauseNoticeKey // botID -> noticed pause episode key
 	budgetReleasePending  map[budgetReleaseKey]struct{}
 	budgetReleaseAll      bool
@@ -232,7 +232,7 @@ func NewEngine(deps Deps) *Engine {
 		taskMetaStarted:       make(map[string]bool),
 		EnableStartTask:       true,
 		preview:               deps.Preview,
-		inFlightReserveNeeded: make(map[string]int64),
+		inFlightReserveNeeded: make(map[string]reserveNeed),
 		budgetPauseNoticed:    make(map[string]budgetPauseNoticeKey),
 		budgetReleasePending:  make(map[budgetReleaseKey]struct{}),
 		budgetReleaseCh:       make(chan struct{}, 1),

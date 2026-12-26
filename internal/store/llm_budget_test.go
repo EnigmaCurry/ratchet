@@ -357,8 +357,12 @@ func TestBotBudgetPauseCRUDAndResetPodHistory(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx, `CREATE TRIGGER broken BEFORE UPDATE ON mailbox_events BEGIN SELECT RAISE(ABORT, 'broken'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := st.EndBudgetPause(ctx, bot.ID); err == nil {
-		t.Fatalf("EndBudgetPause = %d, want an error", n)
+	read, err := st.GetBotBudgetPause(ctx, bot.ID)
+	if err != nil || read == nil {
+		t.Fatalf("%+v, %v", read, err)
+	}
+	if n, ended, err := st.EndBudgetPause(ctx, *read); err == nil || ended {
+		t.Fatalf("EndBudgetPause = %d, %v, want an error", n, ended)
 	}
 	if got, err := st.GetBotBudgetPause(ctx, bot.ID); err != nil || got == nil {
 		t.Fatalf("pause after a failed end = %+v, err=%v", got, err)
@@ -366,9 +370,27 @@ func TestBotBudgetPauseCRUDAndResetPodHistory(t *testing.T) {
 	if _, err := st.db.ExecContext(ctx, `DROP TRIGGER broken`); err != nil {
 		t.Fatal(err)
 	}
-	n, err := st.EndBudgetPause(ctx, bot.ID)
-	if err != nil || n != 1 {
-		t.Fatalf("EndBudgetPause = %d, err=%v", n, err)
+	// One who has read the pause before it was changed neither changes nor ends it.
+	changed := *read
+	changed.TokensUsed++
+	if ok, err := st.ReplaceBotBudgetPause(ctx, *read, changed); err != nil || !ok {
+		t.Fatalf("ReplaceBotBudgetPause = %v, %v", ok, err)
+	}
+	if ok, err := st.ReplaceBotBudgetPause(ctx, *read, *read); err != nil || ok {
+		t.Fatalf("ReplaceBotBudgetPause of an old copy = %v, %v", ok, err)
+	}
+	if n, ended, err := st.EndBudgetPause(ctx, *read); err != nil || ended || n != 0 {
+		t.Fatalf("EndBudgetPause of an old copy = %d, %v, %v", n, ended, err)
+	}
+	if got, err := st.GetBotBudgetPause(ctx, bot.ID); err != nil || got == nil || *got != changed {
+		t.Fatalf("pause = %+v, %v, want %+v", got, err, changed)
+	}
+	n, ended, err := st.EndBudgetPause(ctx, changed)
+	if err != nil || n != 1 || !ended {
+		t.Fatalf("EndBudgetPause = %d, %v, err=%v", n, ended, err)
+	}
+	if ok, err := st.ReplaceBotBudgetPause(ctx, changed, changed); err != nil || ok {
+		t.Fatalf("ReplaceBotBudgetPause after the end = %v, %v", ok, err)
 	}
 	if got, err := st.GetBotBudgetPause(ctx, bot.ID); err != nil || got != nil {
 		t.Fatalf("pause after its end = %+v, err=%v", got, err)

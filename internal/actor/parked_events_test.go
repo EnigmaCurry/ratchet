@@ -666,7 +666,9 @@ type pauseStore struct {
 	afterRead   func()       // a pause that is there was read
 	onUpsert    func() error // before a pause is stored
 	afterUpsert func()
+	onEnd       func()       // before a pause is ended
 	afterEnd    func()       // of a pause
+	endReports  atomic.Int32 // the first ends that report an error all the same
 	failResume  atomic.Int32 // the first calls that fail
 	failGetBot  atomic.Int32
 }
@@ -697,15 +699,21 @@ func (s *pauseStore) UpsertBotBudgetPause(ctx context.Context, p model.BotBudget
 	return err
 }
 
-func (s *pauseStore) EndBudgetPause(ctx context.Context, botID string) (int, error) {
+func (s *pauseStore) EndBudgetPause(ctx context.Context, p model.BotBudgetPause) (int, bool, error) {
 	if s.failResume.Add(-1) >= 0 {
-		return 0, errBrokenStore
+		return 0, false, errBrokenStore
 	}
-	n, err := s.SQLiteStore.EndBudgetPause(ctx, botID)
+	if s.onEnd != nil {
+		s.onEnd()
+	}
+	n, ended, err := s.SQLiteStore.EndBudgetPause(ctx, p)
 	if s.afterEnd != nil {
 		s.afterEnd()
 	}
-	return n, err
+	if s.endReports.Add(-1) >= 0 {
+		return 0, false, errBrokenStore
+	}
+	return n, ended, err
 }
 
 func (s *pauseStore) ResumeBudgetPausedMailbox(ctx context.Context, botID string) (int, error) {
