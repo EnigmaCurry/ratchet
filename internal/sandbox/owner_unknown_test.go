@@ -160,6 +160,48 @@ func TestUnknownOwnerKeepsAndSucceedsLater(t *testing.T) {
 	}
 }
 
+// A crypt helper that stays because the engine does not say whose it is, is not passed over in
+// silence when nothing else is left, as with a Pod that has no encrypted workspace to unmount.
+func TestUnknownOwnerOfLeftOverHelper(t *testing.T) {
+	ctx := context.Background()
+	for name, run := range map[string]func(*SandboxManager, model.Pod) error{
+		"reset":         destructive["reset"].run,
+		"new workspace": destructive["new workspace"].run,
+		"drop": func(m *SandboxManager, pod model.Pod) error {
+			ps := m.getPodState(podKey(pod))
+			ps.mu.Lock()
+			defer ps.mu.Unlock()
+			return m.dropContainerLocked(ctx, ps, pod)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, f := newTestManager(t, "", func(c *config.Config) { c.InstanceID = "inst-a" })
+			u := &unknownOwner{m: m, f: f, pod: testPod("plain")}
+			u.name = map[string]string{"container": PodContainerName(u.pod), "helper": PodCryptHelperName(u.pod)}
+			if err := m.EnsurePodResources(ctx, u.pod); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.docker.CreateContainer(ctx, u.name["helper"], ContainerCreateConfig{Image: m.cfg.SandboxImage}); err != nil {
+				t.Fatal(err)
+			}
+			u.blind("helper")
+			if err := run(m, u.pod); !errors.Is(err, errOwnerUnknown) || !strings.Contains(err.Error(), u.name["helper"]) {
+				t.Errorf("error: %v", err)
+			}
+			if left := u.left(); !slices.Equal(left, []string{"helper"}) {
+				t.Errorf("left: %v", left)
+			}
+			u.blind()
+			if err := run(m, u.pod); err != nil {
+				t.Errorf("again: %v", err)
+			}
+			if left := u.left(); len(left) > 0 {
+				t.Errorf("again, left: %v", left)
+			}
+		})
+	}
+}
+
 // The reaper leaves a container of which the engine does not say whose it is, keeps count of it,
 // and removes it at a later pass.
 func TestReaperKeepsContainerOfUnknownOwner(t *testing.T) {

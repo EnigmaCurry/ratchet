@@ -270,3 +270,69 @@ func TestPodContainersAreLabelledForTheirPod(t *testing.T) {
 		t.Errorf("found %v, want %v", got, want)
 	}
 }
+
+// The volume goes only when the Pod's own containers are known to be gone (#262): one that the
+// engine did not remove, and then does not say anything of, is not.
+func TestDeleteKeepsVolumeIfRemovedContainerCannotBeInspected(t *testing.T) {
+	ctx := context.Background()
+	for _, stuck := range []string{"pod", "helper", "sidecar"} {
+		t.Run(stuck, func(t *testing.T) {
+			c := newCollision(t)
+			name, tried := c.names()[stuck], false
+			c.hook(func(method, path string) int {
+				if !strings.HasPrefix(path, "/containers/"+name) && !strings.HasPrefix(path, "/containers/"+c.own[stuck]) {
+					return 0
+				}
+				// Inspected until the removal, so that its owner is known.
+				if tried = tried || method == http.MethodDelete; tried {
+					return http.StatusInternalServerError
+				}
+				return 0
+			})
+			if err := c.m.RemovePodResources(ctx, c.pod, true); err == nil || !strings.Contains(err.Error(), "inspect "+name+": ") {
+				t.Errorf("RemovePodResources: %v", err)
+			}
+			left := []string{stuck}
+			if stuck == "helper" { // it has joined the Pod container
+				left = append(left, "pod")
+			}
+			c.check(t, "not inspected", true, left...)
+			c.hook(nil)
+			c.m.UndoPodRemoval(c.pod)
+			if err := c.m.RemovePodResources(ctx, c.pod, true); err != nil {
+				t.Errorf("again: %v", err)
+			}
+			c.check(t, "again", false)
+		})
+	}
+}
+
+// A sidecar from before it was labelled for its Pod, and renamed since, is known by its id only:
+// while that can still be there, the Pod is not gone.
+func TestDeleteKeepsVolumeWhileKnownSidecarIsLeft(t *testing.T) {
+	ctx := context.Background()
+	c := newCollision(t, "sidecar")
+	c.f.mu.Lock()
+	side := c.f.byID[c.own["sidecar"]]
+	delete(side.labels, "ratchet.pod")
+	delete(side.labels, "ratchet.role")
+	c.f.mu.Unlock()
+	c.hook(func(method, path string) int {
+		if method == http.MethodDelete && path == "/containers/"+c.own["sidecar"] {
+			return http.StatusInternalServerError
+		}
+		return 0
+	})
+	for range 2 { // the id is not forgotten
+		if err := c.m.RemovePodResources(ctx, c.pod, true); err == nil || !strings.Contains(err.Error(), "container renamed-sidecar is still there") {
+			t.Errorf("RemovePodResources: %v", err)
+		}
+		c.check(t, "refused", true, "sidecar")
+		c.m.UndoPodRemoval(c.pod)
+	}
+	c.hook(nil)
+	if err := c.m.RemovePodResources(ctx, c.pod, true); err != nil {
+		t.Errorf("again: %v", err)
+	}
+	c.check(t, "again", false)
+}
