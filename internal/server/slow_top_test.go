@@ -502,3 +502,21 @@ func TestFailureOfTopIsLoggedOnce(t *testing.T) {
 	ask(http.MethodGet, topPath)
 	entries(2)
 }
+
+// TestFailedStatusIsNotStopped: while a list is gathered, a status that fails at once tells
+// nothing: the Pod is not said to be stopped, in the answer or to the other pages.
+func TestFailedStatusIsNotStopped(t *testing.T) {
+	sb, ask := newSlowTop(t, 40*time.Millisecond)
+	sb.set(func() { sb.takes, sb.statusFails = 100*time.Millisecond, errors.New("the engine refused") })
+	for _, r := range [][2]string{{http.MethodPost, killPath}, {http.MethodGet, topPath}} {
+		if code, st := ask(r[0], r[1]); code != http.StatusOK || st.State != model.PodStateUnknown {
+			t.Errorf("%s: %d %+v", r[1], code, st)
+		}
+	}
+	for _, ev := range sb.hub.events() {
+		if ev.Type == "pod_vm_status" {
+			t.Errorf("the event: %+v", ev.Payload)
+		}
+	}
+	sb.waitIdle()
+}

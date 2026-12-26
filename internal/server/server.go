@@ -1167,7 +1167,7 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 	default:
 		st = model.PodVMStatus{}
 	}
-	if err != nil && serr != nil && !errors.Is(serr, sandbox.ErrForeignInstance) {
+	if serr != nil && !errors.Is(serr, sandbox.ErrForeignInstance) {
 		serr = context.DeadlineExceeded // it tells nothing, not that the Pod is stopped
 	}
 	st = s.podVMStatusFrom(pod, st, serr)
