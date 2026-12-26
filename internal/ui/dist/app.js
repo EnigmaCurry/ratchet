@@ -22615,21 +22615,23 @@ function renderPodTopTableOnly() {
 }
 
 // followKill has a paused live top get a list from after a kill, which else only its polling
-// would. It ends with that list, or with a failure to make one.
+// would. It ends with that list, or with a failure to make one. Each Pod has one asker, which a
+// further kill has go on; the live top of another Pod can be open before it has ended.
+const killsFollowed = new Map(); // Pod ID: when its last kill was
 async function followKill(podId, killedAt) {
   const waits = () => [...killsSent.keys()].some((key) => key.startsWith(`${podId}:`));
-  podTop.killedAt = killedAt;
-  if (podTop.followsKill) return;
-  podTop.followsKill = true;
+  const follows = killsFollowed.has(podId);
+  killsFollowed.set(podId, killedAt);
+  if (follows) return;
   try {
-    while (podTop.podId === podId && podTop.paused && waits() && Date.now() - podTop.killedAt < 60000) {
+    while (podTop.podId === podId && podTop.paused && waits() && Date.now() - killsFollowed.get(podId) < 60000) {
       await fetchPodTop(podId);
       const vm = podTop.vm || {};
-      if (!waits() || (vm.processes_error && vm.processes_error_at >= podTop.killedAt)) return;
+      if (!waits() || (vm.processes_error && vm.processes_error_at >= killsFollowed.get(podId))) return;
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   } finally {
-    podTop.followsKill = false;
+    killsFollowed.delete(podId);
   }
 }
 

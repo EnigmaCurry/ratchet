@@ -572,3 +572,72 @@ test("a failure with quotes in its text leaves the age of the list there", async
   await locked.fetchPodTop("p");
   assert.equal(locked.els["#pod-top-note"].textContent, `Could not gather the processes: ${why}`, "where no list is shown");
 });
+
+// killing is a page with a paused live top that has a list of the Pod. p.kill sends a signal,
+// p.next has the page sleep until it asks again, sec seconds later. p.asked has the Pods asked for.
+async function killing(answer) {
+  const old = { ...LIST, processes_age_seconds: 1, processes_before_kill: true };
+  const p = open({ state: "active" });
+  const settle = () => new Promise((r) => setTimeout(r));
+  let skew = 0;
+  p.Date = class extends Date { static now() { return Date.now() + skew; } };
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  p.podTop.paused = true;
+  p.asked = [];
+  p.answer = answer || old;
+  p.api = async (url, opts) => {
+    if (opts) return old;
+    p.asked.push(url.split("/")[3]);
+    return p.answer;
+  };
+  p.old = old;
+  p.kill = async (podId = "p") => { await p.killPodPid({ dataset: { podId } }, "7", "TERM"); await settle(); };
+  p.next = async (sec) => { skew += sec * 1000; for (const f of p.timers.splice(0)) f(); await settle(); };
+  return p;
+}
+
+test("a paused live top gets its list after a kill also while that of another Pod had none", async () => {
+  const p = await killing();
+  p.state.pods.push({ id: "q", vm_status: { state: "active" } });
+  await p.kill("p");
+  assert.deepEqual(p.asked, ["p"]);
+  Object.assign(p.podTop, { podId: "q", vm: { ...ACTIVE, container_id: "c1" } });
+  await p.kill("q");
+  assert.deepEqual(p.asked, ["p", "q"]);
+  await p.next(1);
+  assert.deepEqual(p.asked, ["p", "q", "q"], "that of p has ended");
+  p.answer = { state: "active", container_id: "c1", processes: [{ pid: 8, command: "vim" }] };
+  await p.next(1);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /vim/);
+  assert.equal(p.timers.length, 0);
+});
+
+test("a paused live top asks for a list after a kill for a minute, one request at a time", async () => {
+  const p = await killing();
+  await p.kill();
+  await p.next(50);
+  assert.equal(p.asked.length, 2);
+  await p.kill();
+  assert.equal(p.asked.length, 2, "one asks already");
+  assert.equal(p.timers.length, 1);
+  await p.next(20);
+  assert.equal(p.asked.length, 3, "the minute is that of the last kill");
+  await p.next(35);
+  assert.equal(p.asked.length, 4);
+  await p.next(10);
+  assert.equal(p.asked.length, 4, "it is over");
+  assert.equal(p.timers.length, 0);
+  await p.kill();
+  assert.equal(p.asked.length, 5, "a kill begins another");
+});
+
+test("a failure from before a kill does not end the asking after it", async () => {
+  const p = await killing();
+  p.answer = { ...p.old, processes_error: "an old one", processes_error_age_seconds: 30 };
+  await p.kill();
+  assert.equal(p.timers.length, 1);
+  p.answer = { ...p.old, processes_error: "a new one", processes_error_age_seconds: 0 };
+  await p.next(1);
+  assert.equal(p.asked.length, 2);
+  assert.equal(p.timers.length, 0);
+});
