@@ -347,10 +347,8 @@ func (e *Engine) pauseBotForBudget(
 
 	existingPause, _ := e.deps.Store.GetBotBudgetPause(ctx, bot.ID)
 	logMsg := "Model grant budget exhausted"
-	activityMsg := "Paused: model budget reached"
 	if pause.PauseReason == model.BudgetPauseReasonInFlight {
 		logMsg = "Model grant budget headroom held by in-flight calls"
-		activityMsg = "Paused: waiting for model budget headroom"
 	}
 	// Append the pause notice and record budgetPauseNoticed BEFORE persisting
 	// bot_budget_pauses so any concurrent resume/revoke or reader observing the
@@ -421,24 +419,7 @@ func (e *Engine) pauseBotForBudget(
 		return stop
 	}
 
-	e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, activityMsg)
-	e.publish(model.SSEEvent{
-		Type:  "bot_budget_pause",
-		PodID: pod.ID,
-		BotID: bot.ID,
-		Payload: budgetPauseSSEPayload{
-			Paused:       true,
-			BotID:        pause.BotID,
-			PodID:        pause.PodID,
-			LLMModelID:   pause.LLMModelID,
-			PauseReason:  pause.PauseReason,
-			BudgetPeriod: pause.BudgetPeriod,
-			TokenLimit:   pause.TokenLimit,
-			TokensUsed:   pause.TokensUsed,
-			ResetAt:      pause.ResetAt,
-			PausedAt:     pause.PausedAt,
-		},
-	})
+	e.showBudgetPause(ctx, pod.ID, bot.ID, true)
 	// A budget raised (or a model changed) before the pause was stored found no pause to end.
 	// Nor did a call that has ended since this one was refused, which waits for just that.
 	// One that ends from here on finds the pause.
@@ -446,6 +427,49 @@ func (e *Engine) pauseBotForBudget(
 		e.tryResumeBudgetPausedBot(ctx, pause, false)
 	}
 	return false
+}
+
+// showBudgetPause publishes whether botID is paused, and with setState writes the state of a
+// bot that is. Whoever has stored, changed or ended a pause calls it afterwards. It goes by
+// the row, not by what the caller did, since others can have changed it meanwhile; and one
+// call for a bot waits for the other, so that the last event always tells what is stored. If
+// the row cannot be read, the next sweep publishes it.
+func (e *Engine) showBudgetPause(ctx context.Context, podID, botID string, setState bool) {
+	ctx = context.WithoutCancel(ctx) // the change is stored, whatever becomes of the request
+	order := e.stateOrder(botID)
+	order.pauseMu.Lock()
+	defer order.pauseMu.Unlock()
+	var pause *model.BotBudgetPause
+	if err := retryStore(ctx, func(ctx context.Context) (err error) {
+		pause, err = e.deps.Store.GetBotBudgetPause(ctx, botID)
+		return err
+	}); err != nil {
+		e.retryLater(botID)
+		return
+	}
+	payload := budgetPauseSSEPayload{BotID: botID, PodID: podID}
+	if pause != nil {
+		payload = budgetPauseSSEPayload{
+			Paused:       true,
+			BotID:        botID,
+			PodID:        podID,
+			LLMModelID:   pause.LLMModelID,
+			PauseReason:  pause.PauseReason,
+			BudgetPeriod: pause.BudgetPeriod,
+			TokenLimit:   pause.TokenLimit,
+			TokensUsed:   pause.TokensUsed,
+			ResetAt:      pause.ResetAt,
+			PausedAt:     pause.PausedAt,
+		}
+		if setState {
+			activity := "Paused: model budget reached"
+			if pause.PauseReason == model.BudgetPauseReasonInFlight {
+				activity = "Paused: waiting for model budget headroom"
+			}
+			e.setState(ctx, podID, botID, model.BotStatePausedBudget, activity)
+		}
+	}
+	e.publish(model.SSEEvent{Type: "bot_budget_pause", PodID: podID, BotID: botID, Payload: payload})
 }
 
 // resumeIfNotPaused is for whoever has just parked an event of botID as paused_budget. If
@@ -555,6 +579,11 @@ func (e *Engine) SweepBudgetPauses(ctx context.Context) int {
 			return 0 // the process ends
 		}
 		e.resumeUnpaused(ctx, id)
+		if bot, err := e.deps.Store.GetBot(ctx, id); err == nil {
+			e.showBudgetPause(ctx, bot.PodID, id, false)
+		} else if !errors.Is(err, model.ErrNotFound) {
+			e.retryLater(id)
+		}
 	}
 	pauses, err := e.deps.Store.ListBotBudgetPauses(ctx)
 	if err != nil || len(pauses) == 0 {
@@ -759,30 +788,7 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 						} else if !ok {
 							return false, true
 						}
-						if nextReason != curReason {
-							act := "Paused: model budget reached"
-							if nextReason == model.BudgetPauseReasonInFlight {
-								act = "Paused: waiting for model budget headroom"
-							}
-							e.setState(ctx, pod.ID, bot.ID, model.BotStatePausedBudget, act)
-						}
-						e.publish(model.SSEEvent{
-							Type:  "bot_budget_pause",
-							PodID: pod.ID,
-							BotID: bot.ID,
-							Payload: budgetPauseSSEPayload{
-								Paused:       true,
-								BotID:        pause.BotID,
-								PodID:        pause.PodID,
-								LLMModelID:   pause.LLMModelID,
-								PauseReason:  pause.PauseReason,
-								BudgetPeriod: pause.BudgetPeriod,
-								TokenLimit:   pause.TokenLimit,
-								TokensUsed:   pause.TokensUsed,
-								ResetAt:      pause.ResetAt,
-								PausedAt:     pause.PausedAt,
-							},
-						})
+						e.showBudgetPause(ctx, pod.ID, bot.ID, nextReason != curReason)
 						// A call to the new model that has ended meanwhile did not find
 						// the pause among those of that model.
 						changed = modelChanged
@@ -826,16 +832,7 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 	}
 	e.forgetInFlightReserveNeeded(pause)
 
-	e.publish(model.SSEEvent{
-		Type:  "bot_budget_pause",
-		PodID: pod.ID,
-		BotID: bot.ID,
-		Payload: budgetPauseSSEPayload{
-			Paused: false,
-			BotID:  bot.ID,
-			PodID:  pod.ID,
-		},
-	})
+	e.showBudgetPause(ctx, pod.ID, bot.ID, false)
 
 	if !shouldWake {
 		e.clearBudgetPauseNoticeEpisode(bot.ID)

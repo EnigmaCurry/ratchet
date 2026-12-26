@@ -1554,6 +1554,13 @@ type stateSeq uint64
 type stateOrder struct {
 	mu   sync.Mutex
 	last stateSeq // of the state written last
+
+	pauseMu sync.Mutex // see showBudgetPause; taken before mu
+}
+
+func (e *Engine) stateOrder(botID string) *stateOrder {
+	v, _ := e.stateOrders.LoadOrStore(botID, &stateOrder{})
+	return v.(*stateOrder)
 }
 
 func (e *Engine) nextStateSeq() stateSeq {
@@ -1576,8 +1583,7 @@ func (e *Engine) forgetBotState(botID string) {
 // for one bot wait for each other, so that the latest is also the last in the store. Do not
 // hold e.mu: a write can wait for another process.
 func (e *Engine) setStateAt(ctx context.Context, at stateSeq, podID, botID, state, activity string) {
-	v, _ := e.stateOrders.LoadOrStore(botID, &stateOrder{})
-	order := v.(*stateOrder)
+	order := e.stateOrder(botID)
 	order.mu.Lock()
 	if at < order.last {
 		order.mu.Unlock()

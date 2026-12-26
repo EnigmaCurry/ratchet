@@ -662,16 +662,17 @@ func TestQueuedEventsStayPendingIfRecoveryCannotReadPod(t *testing.T) {
 // pauseStore calls its hooks around accesses to budget pauses.
 type pauseStore struct {
 	*store.SQLiteStore
-	onRead      func(ctx context.Context) error
-	afterRead   func()       // a pause that is there was read
-	onUpsert    func() error // before a pause is stored
-	afterUpsert func()
-	onReplace   func()       // before a pause is changed
-	onEnd       func()       // before a pause is ended
-	afterEnd    func()       // of a pause
-	endReports  atomic.Int32 // the first ends that report an error all the same
-	failResume  atomic.Int32 // the first calls that fail
-	failGetBot  atomic.Int32
+	onRead       func(ctx context.Context) error
+	afterRead    func()       // a pause that is there was read
+	onUpsert     func() error // before a pause is stored
+	afterUpsert  func()
+	onReplace    func() // before a pause is changed
+	afterReplace func()
+	onEnd        func()       // before a pause is ended
+	afterEnd     func()       // of a pause
+	endReports   atomic.Int32 // the first ends that report an error all the same
+	failResume   atomic.Int32 // the first calls that fail
+	failGetBot   atomic.Int32
 }
 
 func (s *pauseStore) GetBotBudgetPause(ctx context.Context, botID string) (*model.BotBudgetPause, error) {
@@ -704,7 +705,11 @@ func (s *pauseStore) ReplaceBotBudgetPause(ctx context.Context, prev, next model
 	if s.onReplace != nil {
 		s.onReplace()
 	}
-	return s.SQLiteStore.ReplaceBotBudgetPause(ctx, prev, next)
+	ok, err := s.SQLiteStore.ReplaceBotBudgetPause(ctx, prev, next)
+	if s.afterReplace != nil {
+		s.afterReplace()
+	}
+	return ok, err
 }
 
 func (s *pauseStore) EndBudgetPause(ctx context.Context, p model.BotBudgetPause) (int, bool, error) {
