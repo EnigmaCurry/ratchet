@@ -148,6 +148,8 @@ func TestOnlyTheAskedContainerIsNotThere(t *testing.T) {
 		{500, `{"message":"no such container"}`, "ratchet-pod-x", false},
 		{500, `{"message":"getting dependency: no container with ID ` + id + ` found in database: no such container"}`, "ratchet-pod-x", false},
 		{500, `{"message":"getting dependency of ratchet-pod-x: no container with ID ` + id + ` found in database: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"no container with name or ID \"ratchet-pod-x\" is of use: no container with ID ` + id + ` found in database: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"no container with ID ` + id + ` is of use: no container with name or ID \"ratchet-pod-x\" found: no such container"}`, "ratchet-pod-x", true},
 		{500, `{"message":"no container with name or ID \"ratchet-pod-x-2\" found: no such container"}`, "ratchet-pod-x", false},
 		{500, `{"message":"no container with name or ID \"my.ratchet-pod-x\" found: no such container"}`, "ratchet-pod-x", false},
 		{500, `{"message":"ratchet-pod-x: internal engine error"}`, "ratchet-pod-x", false},
@@ -171,6 +173,112 @@ func TestOnlyTheAskedContainerIsNotThere(t *testing.T) {
 			}
 		}
 		engine.Close()
+	}
+}
+
+// Podman's 500 "no such container" to a removal is only taken for done when a look confirms that
+// the container is gone: the message can name its id, or another container (backlog #279).
+func TestRemovedContainerIsLookedFor(t *testing.T) {
+	limit := goneLookTimeout
+	t.Cleanup(func() { goneLookTimeout = limit })
+	goneLookTimeout = 100 * time.Millisecond
+	const race = `{"cause":"no such container","message":"retrieving exec session 818b from container 862f: no container with ID 862f found in database: no such container","response":500}`
+	for name, tc := range map[string]struct {
+		status, looks int
+		look          http.HandlerFunc
+		gone          bool
+	}{
+		"404":               {404, 0, nil, true},
+		"500, gone":         {500, 1, func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }, true},
+		"500, there":        {500, 1, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"Id":"0123"}`) }, false},
+		"500, look fails":   {500, 1, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "busy", 500) }, false},
+		"500, look hangs":   {500, 1, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, false},
+		"500, another gone": {500, 1, func(w http.ResponseWriter, _ *http.Request) { http.Error(w, race, 500) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var looks atomic.Int32
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					http.Error(w, race, tc.status)
+					return
+				}
+				looks.Add(1)
+				tc.look(w, r)
+			}))
+			defer engine.Close()
+			dc, err := NewDockerClient(engine.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			err = dc.RemoveContainer(t.Context(), "ratchet-pod-x", true)
+			if took := time.Since(began); took > 10*time.Second {
+				t.Errorf("took %v", took)
+			}
+			if (err == nil) != tc.gone || errors.Is(err, ErrNotFound) || int(looks.Load()) != tc.looks {
+				t.Errorf("%v after %d looks, want gone %v after %d", err, looks.Load(), tc.gone, tc.looks)
+			}
+			if err != nil && !strings.Contains(err.Error(), "862f") {
+				t.Errorf("the answer to the removal is lost: %v", err)
+			}
+		})
+	}
+}
+
+// A lock whose removal of the crypt helper is answered with that another container is missing has
+// not removed it, and says so.
+func TestLockIsNotDoneWhenAnotherContainerIsMissing(t *testing.T) {
+	u := newUnknownOwner(t, "inst-a")
+	u.kr.mu.Lock()
+	clear(u.kr.deks)
+	u.kr.mu.Unlock()
+	next := u.m.docker.httpc.Transport
+	u.m.docker.httpc.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		// The unmount fails, too.
+		if r.Method == http.MethodDelete || r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec") {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(`{"message":"getting dependency: no container with ID 0123abcd found in database: no such container"}`)), Request: r}, nil
+		}
+		return next.RoundTrip(r)
+	})
+	if err := u.m.DetachEncryptedWorkspace(t.Context(), u.pod); err == nil || !strings.Contains(err.Error(), "0123abcd") {
+		t.Errorf("error: %v", err)
+	}
+	if !slices.Contains(u.left(), "helper") {
+		t.Fatal("the helper is gone, so this shows nothing")
+	}
+	u.m.docker.httpc.Transport = next
+	if err := u.m.DetachEncryptedWorkspace(t.Context(), u.pod); err != nil {
+		t.Errorf("again: %v", err)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The first look at the crypt helper of a locked Pod fails, and the second says that it is another
+// instance's: it stays.
+func TestLockKeepsHelperThatASecondLookSaysIsAnothers(t *testing.T) {
+	u := newUnknownOwner(t, "inst-b")
+	u.kr.mu.Lock()
+	clear(u.kr.deks)
+	u.kr.mu.Unlock()
+	looks := 0
+	u.f.mu.Lock()
+	u.f.requestHook = func(method, path string) int {
+		if method == http.MethodGet && path == "/containers/"+u.name["helper"]+"/json" {
+			if looks++; looks == 1 {
+				return http.StatusInternalServerError
+			}
+		}
+		return 0
+	}
+	u.f.mu.Unlock()
+	if err := u.m.DetachEncryptedWorkspace(t.Context(), u.pod); !errors.Is(err, ErrForeignInstance) || looks < 2 {
+		t.Errorf("error after %d looks: %v", looks, err)
+	}
+	if !slices.Contains(u.left(), "helper") {
+		t.Error("the other instance's helper was removed")
 	}
 }
 
