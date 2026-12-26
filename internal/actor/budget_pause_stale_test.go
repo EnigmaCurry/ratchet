@@ -227,3 +227,54 @@ func TestResumeAfterAnEndThatReportedAnError(t *testing.T) {
 		t.Errorf("events still queued: %v, %v", evs, err)
 	}
 }
+
+// Every try to end a pause ends it or finds it ended, but reports an error. No pause is left
+// for a sweep to find; the next one takes up the bot all the same.
+func TestSweepAfterEndsThatAllReportedAnError(t *testing.T) {
+	ctx := context.Background()
+	for _, events := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parked events %v", events), func(t *testing.T) {
+			f, st, raise := newSpentBudget(t)
+			if _, err := f.eng.SendUserMessage(ctx, f.bot.ID, "alice", "hi"); err != nil {
+				t.Fatal(err)
+			}
+			f.waitLoopEnd(t)
+			calls := int32(1)
+			if !events {
+				calls = 0
+				evs, err := f.st.ListBudgetPausedMailbox(ctx, f.bot.ID)
+				if err != nil || len(evs) != 1 {
+					t.Fatalf("%d parked events, %v", len(evs), err)
+				}
+				if err := f.st.UpdateMailboxStatus(ctx, evs[0].ID, model.MailboxDone); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ch, stop := f.hub.Subscribe()
+			defer stop()
+			st.endReports.Store(3)
+			if n := raise(); n != 0 {
+				t.Errorf("%d resumed, want 0", n)
+			}
+			if p, err := f.st.GetBotBudgetPause(ctx, f.bot.ID); err != nil || p != nil {
+				t.Fatalf("the pause: %+v, %v; want none", p, err)
+			}
+			f.eng.SweepBudgetPauses(ctx)
+			waitFor(t, func() bool {
+				b, err := f.st.GetBot(ctx, f.bot.ID)
+				return err == nil && b.State == model.BotStateSleeping && f.hits.Load() == calls
+			}, "the bot to have run and to sleep")
+			f.waitLoopEnd(t)
+			f.queued(t, 0, 0, false)
+			told := false
+			for len(ch) > 0 {
+				if p, ok := (<-ch).Payload.(budgetPauseSSEPayload); ok {
+					told = !p.Paused
+				}
+			}
+			if !told {
+				t.Error("no event tells of the end")
+			}
+		})
+	}
+}

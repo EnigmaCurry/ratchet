@@ -578,8 +578,12 @@ func (e *Engine) SweepBudgetPauses(ctx context.Context) int {
 		if ctx.Err() != nil {
 			return 0 // the process ends
 		}
-		e.resumeUnpaused(ctx, id)
+		seq := e.nextStateSeq() // any state of the bot that is woken here is a later one
+		unpaused := e.resumeUnpaused(ctx, id)
 		if bot, err := e.deps.Store.GetBot(ctx, id); err == nil {
+			if unpaused && bot.State == model.BotStatePausedBudget { // it may have no event to run
+				e.setIdleState(ctx, seq, id)
+			}
 			e.showBudgetPause(ctx, bot.PodID, id, false)
 		} else if !errors.Is(err, model.ErrNotFound) {
 			e.retryLater(id)
@@ -825,7 +829,8 @@ func (e *Engine) resumeBudgetPause(ctx context.Context, pause model.BotBudgetPau
 		unsure = unsure || err != nil
 		return err
 	}); err != nil {
-		return false, false // it stays paused, and the next sweep tries again
+		e.retryLater(bot.ID) // a try may have ended it all the same: no pause is left to sweep then
+		return false, false
 	}
 	if !ended {
 		return false, true
