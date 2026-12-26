@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -59,6 +60,16 @@ func TestWhatOwnerIsAskedAgainAfter(t *testing.T) {
 	}
 	hang := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	drop := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+	reset := func(w http.ResponseWriter, _ *http.Request) { // of the connection
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		_ = conn.Close()
+	}
+	cutOff := status(200, `{"Id":"x","Name":"x"`)
 	for name, tc := range map[string]struct {
 		answers []http.HandlerFunc // the last one repeats
 		tries   int32
@@ -70,6 +81,10 @@ func TestWhatOwnerIsAskedAgainAfter(t *testing.T) {
 		"a dropped connection": {[]http.HandlerFunc{drop, nil}, 2, false},
 		"dropped connections":  {[]http.HandlerFunc{drop}, 3, true},
 		"not there":            {[]http.HandlerFunc{status(404, "")}, 1, false},
+		"a reset connection":   {[]http.HandlerFunc{reset, nil}, 2, false},
+		"reset connections":    {[]http.HandlerFunc{reset}, 3, true},
+		"a cut-off answer":     {[]http.HandlerFunc{cutOff, nil}, 2, false},
+		"cut-off answers":      {[]http.HandlerFunc{cutOff}, 3, true},
 		"an empty answer":      {[]http.HandlerFunc{status(200, ""), nil}, 1, true},
 		"an answer without id": {[]http.HandlerFunc{status(200, "{}"), nil}, 1, true},
 		"another is not there": {[]http.HandlerFunc{status(500, "getting dependency: no container with ID 0123abcd found in database: no such container")}, 3, true},
