@@ -444,7 +444,7 @@ func main() {
 					continue // see LockedAtStart
 				}
 				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
-					_ = sb.ResetPodVM(ctx, p)
+					stopBotlessPod(ctx, sb.ResetPodVM, p)
 					continue
 				}
 				_, _ = sb.PodStatus(ctx, p)
@@ -587,6 +587,14 @@ func subcommand(args []string, envFile *string) func(args []string) int {
 		return runMCP
 	}
 	return nil
+}
+
+// stopBotlessPod removes, with reset, the container of a Pod that has no bots when the server
+// starts. If that fails, the idle reaper does it, so the error is only logged.
+func stopBotlessPod(ctx context.Context, reset func(context.Context, model.Pod) error, pod model.Pod) {
+	if err := reset(ctx, pod); err != nil {
+		log.Printf("ratchet [WARN] Pod %q: its container could not be stopped at the start, though it has no bots: %s", pod.Slug, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
 }
 
 // vaultResetPodsKept is the exit status of vault-reset when it could not remove some of the

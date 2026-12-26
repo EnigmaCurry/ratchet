@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,6 +209,17 @@ func TestUnknownOwnerOfLeftOverHelper(t *testing.T) {
 	}
 }
 
+// An encrypted reset that leaves the helper says so first: that the engine does not remove the Pod
+// container then only follows from it.
+func TestResetNamesUnknownHelperFirst(t *testing.T) {
+	u := newUnknownOwner(t, "inst-a")
+	u.blind("helper")
+	err := u.m.ResetPodVM(context.Background(), u.pod)
+	if err == nil || !strings.HasPrefix(err.Error(), `sandbox: crypt helper container "`+u.name["helper"]+`" was left alone`) || !strings.Contains(err.Error(), "dependent containers") {
+		t.Errorf("error: %v", err)
+	}
+}
+
 // The reaper leaves a container of which the engine does not say whose it is, keeps count of it,
 // and removes it at a later pass.
 func TestReaperKeepsContainerOfUnknownOwner(t *testing.T) {
@@ -280,6 +293,51 @@ func TestLockRemovesCryptHelperOfUnknownOwner(t *testing.T) {
 			t.Error("the helper still serves the plaintext")
 		}
 	})
+	t.Run("lock during a boot", func(t *testing.T) {
+		u := newUnknownOwner(t, "inst-a")
+		if err := u.m.ResetPodVM(ctx, u.pod); err != nil {
+			t.Fatal(err)
+		}
+		var once sync.Once
+		u.f.mu.Lock()
+		u.f.cryptMountHook = func() {
+			once.Do(func() {
+				lock(u)
+				u.m.DetachEncryptedWorkspace(ctx, u.pod) // finds nothing mounted yet
+				u.blind("helper")
+			})
+		}
+		u.f.mu.Unlock()
+		if err := u.m.EnsurePodResources(ctx, u.pod); !errors.Is(err, model.ErrPodLocked) {
+			t.Errorf("EnsurePodResources: %v", err)
+		}
+		if slices.Contains(u.left(), "helper") {
+			t.Error("the helper still serves the plaintext")
+		}
+	})
+	// A Pod from before the host was known to have SELinux: its boot is refused, and what runs
+	// is removed, also the helper if the Pod is locked.
+	for _, locked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("SELinux refusal, locked %v", locked), func(t *testing.T) {
+			u := newUnknownOwner(t, "inst-a")
+			if locked {
+				lock(u)
+			}
+			u.f.mu.Lock()
+			u.f.infoKind, u.f.selinux = "docker", true
+			u.f.mu.Unlock()
+			if err := u.m.EncryptedPodsAvailable(ctx); !errors.Is(err, model.ErrEncryptedPodsUnavailable) || !u.m.selinuxKnownEnabled() {
+				t.Fatalf("SELinux not known: %v", err)
+			}
+			u.blind("helper")
+			if err := u.m.EnsurePodResources(ctx, u.pod); !errors.Is(err, model.ErrEncryptedPodsUnavailable) {
+				t.Errorf("EnsurePodResources: %v", err)
+			}
+			if there := slices.Contains(u.left(), "helper"); there == locked {
+				t.Errorf("the helper is left: %v", there)
+			}
+		})
+	}
 	t.Run("known to be another instance's", func(t *testing.T) {
 		u := newUnknownOwner(t, "inst-b")
 		lock(u)

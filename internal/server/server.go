@@ -2535,6 +2535,14 @@ func (s *Server) handleGetBuiltinSystemPrompt(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]string{"builtin_prompt": prompt})
 }
 
+// tryResetPodVM is ResetPodVM for a request that goes on without it: the container goes, or
+// is replaced, at its next use or when it is idle. An error is only logged. when says after what.
+func (s *Server) tryResetPodVM(ctx context.Context, pod model.Pod, when string) {
+	if err := s.deps.Sandbox.ResetPodVM(ctx, pod); err != nil {
+		log.Printf("ratchet [WARN] Pod %q: its container could not be stopped %s: %s", pod.Slug, when, strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+}
+
 func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -3908,7 +3916,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 				s.podSSH.ClosePod(pod.ID)
 				s.ClosePodPreviewTunnels(pod.ID)
 				s.ClosePodCDPSessions(pod.ID)
-				_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
+				s.tryResetPodVM(r.Context(), pod, "after its last bot was deleted")
 				if s.deps.Hub != nil {
 					s.deps.Hub.Publish(model.SSEEvent{
 						Type:    "pod_vm_status",
@@ -4980,7 +4988,7 @@ func (s *Server) importPodArchive(uctx context.Context, pod model.Pod, body io.R
 	// The container has the archive's firewall, env and packages (beforeExtract).
 	// If the manifest set resource limits, the next boot makes one that has them.
 	if manifestRestored && podContainerRuntimeChanged(preRestorePod, pod) {
-		_ = s.deps.Sandbox.ResetPodVM(ctx, pod)
+		s.tryResetPodVM(ctx, pod, "after an archive was restored")
 	}
 	if ctx.Err() != nil {
 		importWarnings = append(importWarnings, "The restore took too long and was stopped before its end: the files are restored, but some bots or chats of the backup may be missing.")

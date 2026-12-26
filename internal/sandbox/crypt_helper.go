@@ -350,7 +350,8 @@ func (m *SandboxManager) removePodContainersLocked(ctx context.Context, ps *podS
 	} else if err != nil {
 		failed = err
 	}
-	return errors.Join(failed, helper, foreign)
+	// The helper first: while it is there, Podman does not remove the Pod container either.
+	return errors.Join(helper, failed, foreign)
 }
 
 // podContainerIDs returns every id by which this process knows a container of pod's:
