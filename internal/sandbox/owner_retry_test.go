@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -69,7 +70,9 @@ func TestWhatOwnerIsAskedAgainAfter(t *testing.T) {
 		"a dropped connection": {[]http.HandlerFunc{drop, nil}, 2, false},
 		"dropped connections":  {[]http.HandlerFunc{drop}, 3, true},
 		"not there":            {[]http.HandlerFunc{status(404, "")}, 1, false},
-		"not there, as Podman": {[]http.HandlerFunc{status(500, "no such container")}, 1, false},
+		"an empty answer":      {[]http.HandlerFunc{status(200, ""), nil}, 1, true},
+		"an answer without id": {[]http.HandlerFunc{status(200, "{}"), nil}, 1, true},
+		"another is not there": {[]http.HandlerFunc{status(500, "getting dependency: no container with ID 0123abcd found in database: no such container")}, 3, true},
 		"a refusal":            {[]http.HandlerFunc{status(403, "no")}, 1, true},
 		"a timeout":            {[]http.HandlerFunc{hang, nil}, 1, true},
 		"error, then timeout":  {[]http.HandlerFunc{status(500, "busy"), hang, nil}, 2, true},
@@ -89,7 +92,7 @@ func TestWhatOwnerIsAskedAgainAfter(t *testing.T) {
 					answer(w, r)
 					return
 				}
-				_, _ = w.Write([]byte(`{}`))
+				_, _ = w.Write([]byte(`{"Id":"x","Name":"x"}`))
 			}))
 			// Else Go sends a request again by itself when a used connection was dropped.
 			engine.Config.SetKeepAlivesEnabled(false)
@@ -112,6 +115,77 @@ func TestWhatOwnerIsAskedAgainAfter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Podman says with a 500 that a container is not there. That counts only for the container that was
+// asked for, and never for what is no container.
+func TestOnlyTheAskedContainerIsNotThere(t *testing.T) {
+	const id = "862f2b69cf7800dfb6a414f1d8b4fcc46ee834252062a9d233ac8e53e59d79da"
+	for _, tc := range []struct {
+		status        int
+		message, name string
+		missing       bool
+	}{
+		{404, ``, "ratchet-pod-x", true},
+		{500, `{"cause":"no such container","message":"no container with name or ID \"ratchet-pod-x\" found: no such container","response":500}`, "ratchet-pod-x", true},
+		{500, `{"cause":"no such container","message":"no container with ID ` + id + ` found in database: no such container","response":500}`, id, true},
+		{500, `{"message":"No Such Container: ratchet-pod-x"}`, "ratchet-pod-x", true},
+		{500, `{"message":"no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"getting dependency: no container with ID ` + id + ` found in database: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"getting dependency of ratchet-pod-x: no container with ID ` + id + ` found in database: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"no container with name or ID \"ratchet-pod-x-2\" found: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"no container with name or ID \"my.ratchet-pod-x\" found: no such container"}`, "ratchet-pod-x", false},
+		{500, `{"message":"ratchet-pod-x: internal engine error"}`, "ratchet-pod-x", false},
+		{503, `{"message":"No such container: ratchet-pod-x"}`, "ratchet-pod-x", false},
+	} {
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, tc.message, tc.status) }))
+		dc, err := NewDockerClient(engine.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		if _, err := dc.InspectContainer(ctx, tc.name); errors.Is(err, ErrNotFound) != tc.missing || err == nil {
+			t.Errorf("container %s, %d %s: %v, want missing %v", tc.name, tc.status, tc.message, err, tc.missing)
+		}
+		_, network := dc.InspectNetwork(ctx, tc.name)
+		_, volume := dc.InspectVolume(ctx, tc.name)
+		_, image := dc.InspectImage(ctx, tc.name)
+		for kind, err := range map[string]error{"network": network, "volume": volume, "image": image} {
+			if errors.Is(err, ErrNotFound) != (tc.status == 404) || err == nil {
+				t.Errorf("%s %s, %d %s: %v", kind, tc.name, tc.status, tc.message, err)
+			}
+		}
+		engine.Close()
+	}
+}
+
+// An answer that does not describe the crypt helper is not one that it does not run: a lock then
+// removes it.
+func TestLockRemovesCryptHelperThatIsNotDescribed(t *testing.T) {
+	u := newUnknownOwner(t, "inst-a")
+	u.kr.mu.Lock()
+	clear(u.kr.deks)
+	u.kr.mu.Unlock()
+	u.m.docker.httpc.Transport = notDescribed{u.m.docker.httpc.Transport, "/containers/" + u.name["helper"] + "/json"}
+	if err := u.m.DetachEncryptedWorkspace(t.Context(), u.pod); err != nil {
+		t.Error(err)
+	}
+	if left := u.left(); slices.Contains(left, "helper") {
+		t.Errorf("left: %v", left)
+	}
+}
+
+// notDescribed answers {} to a request for path.
+type notDescribed struct {
+	http.RoundTripper
+	path string
+}
+
+func (n notDescribed) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != n.path {
+		return n.RoundTripper.RoundTrip(r)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
 }
 
 // A teardown or a client that ends the operation in a pause does not wait for that to pass.

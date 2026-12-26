@@ -108,7 +108,7 @@ func TestDoctorOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	inspect := func(slug string) string {
-		return fmt.Sprintf(`{"NetworkSettings":{"Networks":{"ratchet-net-%s":{}}}}`, slug)
+		return fmt.Sprintf(`{"Id":"c","NetworkSettings":{"Networks":{"ratchet-net-%s":{}}}}`, slug)
 	}
 	engine := map[string]string{
 		"/containers/json": `[{"Id":"c1","Names":["/ratchet-pod-infra"],"State":"running"},
