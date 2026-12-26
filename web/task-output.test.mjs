@@ -147,6 +147,7 @@ for (const [what, piece] of [["bold", "**a "], ["italic", "_a "], ["links", "![a
       const ms = performance.now() - t0;
       assert.ok(looked <= 3e6 + size + 1, `${size}: ${looked} characters looked at`);
       assert.ok(ms < 2500, `${size}: ${ms} ms`); // unbounded: 4 s for 24,000, minutes for 200,000
+      if (piece === "**a ") assert.equal(looked, 0, "a mark that nothing ends is looked for");
       checkSafe(html, what);
       assert.equal(html.match(/a/g).length >= text.length / piece.length, true, "text is lost");
     }
@@ -159,17 +160,82 @@ test("past the bound the text is still escaped, and the next text is not affecte
   const html = sb.renderMarkdown(bad);
   checkSafe(html, "past the bound");
   assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt; **b**"));
-  assert.ok(sb.renderMarkdown("**a ".repeat(6000) + "\n\n**b**").includes("<p>**b**</p>"));
+  const nested = "*a ".repeat(33000) + "a* ".repeat(33000) + "\n\n**b *c* d**";
+  assert.ok(sb.renderMarkdown(nested).endsWith("<p><strong>b *c* d</strong></p>\n"));
   assert.match(sb.renderMarkdown("**b** ~~c~~ [d](https://example.com)"), /<strong>b<\/strong> <del>c<\/del> <a href/);
+});
+
+// Pasted without a fence: text full of [, _ and * that end nothing. The report after it is what matters.
+const lines = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join("\n");
+const logLine = (i) => `[2026-12-26 10:${i % 60}:01] INFO worker_${i % 7} _internal/job_queue.go:${i} [task ${i}] processed item *${i} for user_id=${i * 31} path=/srv/app/__pycache__/mod_${i}.pyc`;
+const pasted = {
+  "a log of 100 lines": lines(100, logLine),
+  "a log of 5,000 lines": lines(5000, logLine),
+  "300 lines of code": lines(300, (i) => `self._value_${i} = kwargs.get("_x", [i ** 2 for i in range(${i})]) or __import__`),
+  "a list of [ ] items": lines(1500, (i) => `[ ] item ${i} is_open`),
+  "one long line of JSON": JSON.stringify(Array.from({ length: 600 }, (_, i) => ({ id_: i, user_name: "a_b", tags: ["x", ["y"]], note: "*" }))),
+};
+for (const [what, text] of Object.entries(pasted)) {
+  test(`the report after ${what} keeps its marks`, () => {
+    const sb = load();
+    const html = sb.renderMarkdown(text + "\n\n## Result\n\nThe **fix** works, see [the run](https://example.com/x) and *this*, ~~that~~.\n");
+    assert.match(html, /<h2[^>]*>[\s\S]*Result[\s\S]*<p>The <strong>fix<\/strong> works, see <a href="https:\/\/example\.com\/x"[^>]*>the run<\/a> and <em>this<\/em>, <del>that<\/del>\.<\/p>\s*$/);
+    assert.ok(vm.runInContext("markdownSearched < MARKDOWN_SEARCH_LIMIT / 10 && markdownInline < MARKDOWN_INLINE_LIMIT / 10", sb), "near the bound");
+  });
+}
+
+// marked alone, as it was before there was a bound.
+function plainMarked() {
+  const sb = load();
+  const fresh = {};
+  fresh.window = fresh;
+  vm.createContext(fresh);
+  vm.runInContext(markedJS, fresh);
+  sb.window.marked = sb.marked = fresh.marked;
+  sb.boundedTokenizer = () => ({});
+  sb.boundInlineText = () => {};
+  sb.configureMarkdown();
+  return sb;
+}
+
+test("what the shortcuts leave out is what marked finds nothing in", () => {
+  const sb = load();
+  const plain = plainMarked();
+  const parts = ["*", "*", "**", "***", "_", "_", "__", "___", "~", "~~", "~~~", "a", "b", " ", " ", ".", "(", ")", "[", "]", "](", "[x](y)", "`", "\\", "\\*", "\\~", "é", "😀", "$", "\n", "<b>", "x@y.z", "![", "1", "****"];
+  let seed = 7;
+  const any = (n) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) >> 8) % n;
+  let marked = 0;
+  const check = (text) => {
+    const html = plain.renderMarkdown(text);
+    if (/<(strong|em|del)>/.test(html)) marked++;
+    assert.equal(sb.renderMarkdown(text), html, JSON.stringify(text));
+  };
+  for (let i = 0; i < 20000; i++) {
+    const some = any(3) ? parts : Array.from({ length: any(6) + 2 }, () => parts[any(parts.length)]);
+    check(Array.from({ length: any(any(4) ? 30 : 90) + 2 }, () => some[any(some.length)]).join(""));
+  }
+  assert.ok(marked > 5000, `${marked} with marks`);
+  // Found by hand: the first case of marked's expressions passes over one mark, and a backslash hides a tilde.
+  for (const text of ["*a __b *c__ d*", "*a __b* c__", "_a **b _c** d_", "~a\\~~ b", "~~a\\~~~ b", "a~b~~", "*a*b*c*", "**a*b**c*"]) check(text);
+});
+
+test("marks inside of marks inside of marks stay bounded", () => {
+  const sb = load();
+  for (const text of ["*a ".repeat(33000) + "a* ".repeat(33000), ("*a ".repeat(160) + "a* ".repeat(160) + "\n\n").repeat(200)]) {
+    const t0 = performance.now();
+    checkSafe(sb.renderMarkdown(text), "nested");
+    assert.ok(performance.now() - t0 < 2500, "too long");
+  }
+  const quotes = "> ".repeat(100000);
+  const t0 = performance.now();
+  sb.renderMarkdown(quotes);
+  assert.ok(performance.now() - t0 < 5000, "quotes too long");
 });
 
 test("a long real document is rendered as without the bound", () => {
   const doc = readFileSync(join(here, "..", "docs", "design.md"), "utf8");
   const sb = load();
-  const free = load();
-  const bounded = sb.renderMarkdown(doc);
-  vm.runInContext("markdownSearched = markdownInline = -Infinity; createHeadingSlugger = ((own) => () => { markdownSearched = markdownInline = -Infinity; return own(); })(createHeadingSlugger)", free);
-  assert.equal(bounded, free.renderMarkdown(doc));
+  assert.equal(sb.renderMarkdown(doc), plainMarked().renderMarkdown(doc));
   assert.ok(vm.runInContext("markdownSearched < MARKDOWN_SEARCH_LIMIT / 10 && markdownInline < MARKDOWN_INLINE_LIMIT / 10", sb));
 });
 

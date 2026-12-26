@@ -2818,47 +2818,141 @@ function configureMarkdown() {
   boundInlineText();
 }
 
-// Bounds on what one text may cost to render (24,000 characters of "**a " took
-// 4 seconds, and that squared with the length). marked looks for the end of an
-// opened `**`, link or `~~` through the rest of the paragraph, for each one
-// anew, and rewrites the paragraph for each mark in it. Both are counted, in
-// characters looked at, from the start of each renderMarkdown; past the bound
-// the marks of the rest of the text stay as they are written. Real documents
-// stay far below (docs/design.md: under a hundredth).
+// What one text may cost to render. marked looks for the end of an opened `**`,
+// link or `~~` through the rest of the paragraph, for each one anew, and
+// rewrites the paragraph for each part it hides from that search, so a long
+// paragraph of marks took it seconds, and that squared with the length.
+//
+// Most of that is not needed. Where each run of `*` or `_` can end something is
+// noted once per paragraph (emphasisRuns), and a mark that nothing ends is known
+// to be one without a look at the text; so is a `~~`, and a `[` that is no link
+// costs marked nothing. The result is the same. What is left is counted, in
+// characters looked at, from the start of each renderMarkdown: MARKDOWN_SEARCH_LIMIT
+// for links that break off after `](` and for text inside of other marks (times its
+// depth); MARKDOWN_INLINE_LIMIT for the rewriting. Past them marks stay as they
+// are written. Logs and code pasted without a fence stay far below.
 const MARKDOWN_SEARCH_LIMIT = 3e6;
-const MARKDOWN_INLINE_LIMIT = 1e9;
+const MARKDOWN_INLINE_LIMIT = 5e8;
 let markdownSearched = 0;
 let markdownInline = 0;
+let markdownParagraph = null; // what is noted of the text being read: {text, depth, runs, tildes}
+
+// The runs of the delimiters that `rule` (marked's own expression) finds in a
+// paragraph: at[i] is the place of the i-th; ends[n % 3][i] says how many
+// opened marks the runs from the i-th on can end at most (of an opener of n,
+// marked passes over some runs by the rule of three).
+function emphasisRuns(rule, text) {
+  const at = [];
+  const found = [];
+  const behindBlank = " " + text; // the rule's own first case is for the start of a search
+  rule.lastIndex = 1;
+  for (let m; (m = rule.exec(behindBlank)); ) {
+    const run = m[1] || m[2] || m[3] || m[4] || m[5] || m[6];
+    if (!run) continue;
+    at.push(m.index + m[0].length - run.length - 1);
+    found.push([run.length, Boolean(m[3] || m[4]), Boolean(m[5] || m[6])]);
+  }
+  const ends = [0, 1, 2].map((rest) => {
+    const most = new Array(at.length + 1).fill(-Infinity);
+    for (let i = at.length - 1; i >= 0; i--) {
+      const [size, opens, either] = found[i];
+      const passed = either && rest && !((rest + size) % 3);
+      most[i] = (opens ? -size : passed ? 0 : size) + Math.max(0, most[i + 1]);
+    }
+    return most;
+  });
+  return { at, ends };
+}
+
+// The first case of marked's expressions: from an opener on, one mark is passed over.
+const PASSED_OVER = { "*": /[^_*]*?__[^_*]*?\*[^_*]*?(?=__)/y, _: /[^_*]*?\*\*[^_*]*?_[^_*]*?(?=\*\*)/y };
+
+// Whether something ends the run of `*` or `_` that src (the rest of the
+// paragraph `text`, with its code and links hidden) starts with.
+function emphasisEnds(rules, src, text) {
+  const mark = src[0];
+  const size = /^(?:\*+|_+)/.exec(src)[0].length;
+  const { at, ends } = (markdownParagraph.runs[mark] ||= emphasisRuns(mark === "*" ? rules.emStrongRDelimAst : rules.emStrongRDelimUnd, text));
+  let from = text.length - src.length + size;
+  const passed = PASSED_OVER[mark];
+  passed.lastIndex = from;
+  if (passed.test(text)) from = passed.lastIndex;
+  let lo = 0;
+  for (let hi = at.length; lo < hi; ) {
+    const mid = (lo + hi) >> 1;
+    if (at[mid] < from) lo = mid + 1;
+    else hi = mid;
+  }
+  return ends[size % 3][lo] >= size;
+}
+
+// How far from its end the paragraph has the last `~` and the last `~~` that can end something.
+function lastTildes(text) {
+  const last = { "~": -1, "~~": -1 };
+  for (const m of text.matchAll(/~+/g)) {
+    const end = m.index + m[0].length;
+    if (m[0].length <= 2 && /[^\s~]/.test(text[m.index - 1] || " ")) last[m[0]] = text.length - end;
+    // Behind a backslash any character may stand before it, a `~` too.
+    if (text.slice(Math.max(0, m.index - 2), m.index).includes("\\")) last["~"] = last["~~"] = text.length - end;
+  }
+  return last;
+}
 
 function boundedTokenizer() {
   const own = window.marked.Tokenizer.prototype;
-  const opens = { emStrong: /^[*_]/, link: /^!?\[/, del: /^~/ };
-  const tokenizer = {};
-  for (const [name, open] of Object.entries(opens)) {
-    // (false would mean: do as without this.)
-    tokenizer[name] = function (src, ...rest) {
-      if (!open.test(src) || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
-      const token = own[name].call(this, src, ...rest);
+  // undefined: no such mark here. (false would mean: do as without this.)
+  return {
+    emStrong(src, text, before) {
+      if (!/^[*_]/.test(src) || !emphasisEnds(this.rules.inline, src, text)) return undefined;
+      return own.emStrong.call(this, src, text, before);
+    },
+    link(src) {
+      if (!/^!?\[/.test(src) || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
+      const token = own.link.call(this, src);
+      if (!token) {
+        const address = /^!?\[(?:\[(?:\\.|[^[\]\\])*\]|\\.|`[^`]*`|[^[\]\\`])*?\]\(\s*[^\s]*(\s+["'(])?/.exec(src);
+        if (address) markdownSearched += address[1] ? src.length : address[0].length;
+      }
+      return token;
+    },
+    del(src) {
+      const mark = /^~~?(?=[^\s~])/.exec(src);
+      if (!mark || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
+      const last = (markdownParagraph.tildes ||= lastTildes(markdownParagraph.text))[mark[0]];
+      if (last < 0 || last >= src.length - mark[0].length) return undefined;
+      const token = own.del.call(this, src);
       if (!token) markdownSearched += src.length;
       return token;
-    };
-  }
-  return tokenizer;
+    },
+  };
 }
 
 function boundInlineText() {
   const lexer = window.marked.Lexer.prototype;
   const own = lexer.inlineTokens;
   lexer.inlineTokens = function (src, tokens = []) {
+    const outer = markdownParagraph;
+    let cost = 0;
     if (src.length > 1000) {
-      const cost = src.length * (src.match(/[`*_[\\<~]/g) || []).length;
-      if (markdownInline + cost > MARKDOWN_INLINE_LIMIT) {
-        tokens.push({ type: "text", raw: src, text: src, escaped: false });
-        return tokens;
-      }
-      markdownInline += cost;
+      // Code, escapes, tags and links are hidden one by one.
+      const hidden = Object.keys(this.tokens.links || {}).length ? /[`\\<[]/g : /[`\\<]|\]\(/g;
+      cost = src.length * (src.match(hidden) || []).length;
+      // At each mark in a long word marked looks for an e-mail address up to its end.
+      for (const [word] of src.matchAll(/[\w.!#$%&'*+/=?`{|}~-]{200,}/g)) cost += word.length * (word.match(/[*_`~]/g) || []).length;
     }
-    return own.call(this, src, tokens);
+    const depth = outer ? outer.depth + 1 : 0;
+    markdownSearched += src.length * depth;
+    if (markdownInline + cost > MARKDOWN_INLINE_LIMIT || (depth && markdownSearched > MARKDOWN_SEARCH_LIMIT)) {
+      tokens.push({ type: "text", raw: src, text: src, escaped: false });
+      return tokens;
+    }
+    markdownInline += cost;
+    markdownParagraph = { text: src, depth, runs: {}, tildes: null };
+    try {
+      return own.call(this, src, tokens);
+    } finally {
+      markdownParagraph = outer;
+    }
   };
 }
 
