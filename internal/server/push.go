@@ -643,6 +643,9 @@ func (s *Server) handlePushDeviceRegister(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusUnauthorized, "invalid or expired pairing code")
 		return
 	}
+	if !s.requireActiveOwner(w, r, pc.User) {
+		return
+	}
 
 	deviceID := uuid.NewString()
 	secret, err := generateDeviceSecret()
@@ -679,6 +682,9 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !s.authenticateDevice(w, r, dev.DeviceSecretHash) {
+		return
+	}
+	if !s.requireActiveOwner(w, r, dev.User) {
 		return
 	}
 
@@ -745,6 +751,7 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 }
 
 // handlePushDeviceDelete self-unregisters a device using its device_secret.
+// A disabled user may still do that.
 func (s *Server) handlePushDeviceDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	dev, err := s.deps.Store.GetPushDevice(r.Context(), id)
@@ -772,6 +779,9 @@ func (s *Server) handlePushDeviceCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.authenticateDevice(w, r, dev.DeviceSecretHash) {
+		return
+	}
+	if !s.requireActiveOwner(w, r, dev.User) {
 		return
 	}
 
@@ -820,6 +830,14 @@ func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateDevice(w, r, dev.DeviceSecretHash) {
 		return
 	}
+	if !s.requireActiveOwner(w, r, dev.User) {
+		return
+	}
+	r, done, ok := s.admitRequest(w, r, dev.User)
+	if !ok {
+		return
+	}
+	defer done()
 	if dev.Status != model.PushDeviceStatusActive {
 		writeError(w, http.StatusUnauthorized, "device is not active")
 		return

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,6 +120,9 @@ func newDevice(t *testing.T, s *store.SQLiteStore, user, endpoint string) (model
 		AuthSecret:       base64.RawURLEncoding.EncodeToString(authSecret),
 		DeviceSecretHash: "test-hash",
 		Status:           model.PushDeviceStatusActive,
+	}
+	if _, err := s.EnsureUser(context.Background(), user, "", model.UserRoleUser); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
 	}
 	if _, err := s.CreatePushDevice(context.Background(), dev); err != nil {
 		t.Fatalf("CreatePushDevice: %v", err)
@@ -814,5 +818,66 @@ func TestPushWithSealedKeys(t *testing.T) {
 	got, err := s.GetPushDevice(t.Context(), dev.ID)
 	if err != nil || got.LastError == "" || strings.Contains(got.LastError, secrets.Prefix) || strings.Contains(got.LastError, dev.P256DH) {
 		t.Errorf("%q, %v", got.LastError, err)
+	}
+}
+
+// A disabled user is told nothing: of a bot, of their account, or by a push that waits in the
+// queue or for another attempt. Their device keeps the last event from before.
+func TestDisabledUserGetsNoPush(t *testing.T) {
+	s := newDeviceStore(t)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+	dev, _, _ := newDevice(t, s, "member", srv.URL)
+	newDevice(t, s, "other", srv.URL)
+	set := func(disabled bool) {
+		t.Helper()
+		if _, err := s.UpdateUserAdmin(t.Context(), model.User{ID: "member", Username: "member", Role: model.UserRoleUser, Disabled: disabled}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notify := func(user string) {
+		n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, nil, nil)
+		n.NotifyBotEvent(t.Context(), model.PushEvent{Kind: "alert", Bot: model.Bot{ID: "b", Name: "b"}, Body: "for a bot's Pod"})
+		n.NotifyUserEvent(t.Context(), user, model.PushPayload{Body: "for the account"})
+		_ = n.Close() // sends what is in the queue
+	}
+	set(true)
+	notify("member")
+	if got := rec.count(); got != 1 {
+		t.Errorf("%d pushes, want 1, for the other user", got)
+	}
+	if stored, err := s.GetPushDevice(t.Context(), dev.ID); err != nil || stored.LastEventID != "" {
+		t.Errorf("stored for the app to ask for: %q, %v", stored.LastEventID, err)
+	}
+	set(false)
+	notify("member")
+	if got := rec.count(); got != 4 {
+		t.Errorf("enabled again: %d pushes in all, want 4", got)
+	}
+}
+
+func TestDisabledWhileAPushWaits(t *testing.T) {
+	s := newDeviceStore(t)
+	disable := func() {
+		if _, err := s.UpdateUserAdmin(context.Background(), model.User{ID: "member", Username: "member", Role: model.UserRoleUser, Disabled: true}); err != nil {
+			t.Error(err)
+		}
+	}
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		disable()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	newDevice(t, s, "member", srv.URL)
+	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, nil, nil)
+	n.backoff = []time.Duration{time.Millisecond, time.Millisecond}
+	n.NotifyUserEvent(t.Context(), "member", model.PushPayload{Body: "one"})
+	n.NotifyUserEvent(t.Context(), "member", model.PushPayload{Body: "two"})
+	_ = n.Close()
+	if got := posts.Load(); got != 1 {
+		t.Errorf("%d attempts, want the one before they were disabled", got)
 	}
 }

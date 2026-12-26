@@ -3,6 +3,9 @@ package server_test
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -547,6 +550,56 @@ func TestUserWhoCannotBeRead(t *testing.T) {
 			if code, body := e.do(e.header("member"), "GET", path, ""); code != 500 {
 				t.Errorf("%s: %d %s", path, code, body)
 			}
+		}
+	})
+}
+
+// The app of a disabled user, which has a secret of its own, can only sign off. What was
+// paired by a code from before is not.
+func TestDisabledUserHasNoDevices(t *testing.T) {
+	inBothModes(t, func(t *testing.T, mode string) {
+		e := newAccessEnv(t, mode, nil)
+		hash := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+		if _, err := e.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "d", User: "u-member", Endpoint: "https://push.example/x", P256DH: "k", AuthSecret: "a", DeviceSecretHash: hash("s"), Status: model.PushDeviceStatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.st.UpdatePushDeviceLatestEvent(t.Context(), "d", "ev", time.Now(), `{"body":"secret"}`); err != nil {
+			t.Fatal(err)
+		}
+		pairCode := func(what string) string {
+			t.Helper()
+			var pair struct{ Code string }
+			_, body := e.do(e.header("member"), "POST", "/api/"+what+"/pair-code", "{}")
+			if err := json.Unmarshal([]byte(body), &pair); err != nil || pair.Code == "" {
+				t.Fatalf("%s: %v", body, err)
+			}
+			return pair.Code
+		}
+		workstation, phone := pairCode("ssh"), pairCode("push")
+		p256dh, secret := testDeviceKeys(t)
+		device := http.Header{"Authorization": {"Bearer s"}}
+		if code, body := e.do(device, "GET", "/api/push/device/d/check", ""); code != 200 || !strings.Contains(body, "secret") {
+			t.Fatalf("before: %d %s", code, body)
+		}
+		e.disable("member", true)
+		for _, r := range [][2]string{{"GET", "/check"}, {"PUT", ""}, {"POST", "/tts"}} {
+			if code, body := e.do(device, r[0], "/api/push/device/d"+r[1], `{"text":"hi"}`); code != 403 || strings.Contains(body, "secret") {
+				t.Errorf("%v: %d %s", r, code, body)
+			}
+		}
+		if code, body := e.do(nil, "POST", "/api/ssh/client/register", `{"name":"n","pair_code":"`+workstation+`"}`); code != 403 {
+			t.Errorf("pairing a workstation: %d %s", code, body)
+		}
+		if code, body := e.do(nil, "POST", "/api/push/device/register", `{"code":"`+phone+`","endpoint":"http://127.0.0.1:1/x","p256dh":"`+p256dh+`","auth":"`+secret+`"}`); code != 403 {
+			t.Errorf("pairing a phone: %d %s", code, body)
+		}
+		e.disable("member", false)
+		if code, body := e.do(device, "GET", "/api/push/device/d/check", ""); code != 200 {
+			t.Errorf("enabled again: %d %s", code, body)
+		}
+		e.disable("member", true)
+		if code, body := e.do(device, "DELETE", "/api/push/device/d", ""); code != 200 {
+			t.Errorf("signing off: %d %s", code, body)
 		}
 	})
 }
