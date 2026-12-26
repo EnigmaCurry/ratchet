@@ -1481,6 +1481,42 @@ func TestFailedFirewallNamesWhatWasSaved(t *testing.T) {
 	}
 }
 
+// TestFirewallErrorIsForAnOwner: the engine can have taken long, and who has lost the Pod
+// since is not told what it said.
+func TestFirewallErrorIsForAnOwner(t *testing.T) {
+	for path, body := range map[string]string{
+		"/api/pods/p1":          `{"display_name":"Two","egress_policy":{"mode":"offline"}}`,
+		"/api/pods/p1/firewall": `{"mode":"offline"}`,
+	} {
+		for _, tc := range []struct {
+			how  string
+			code int
+			says string
+		}{{"lost", 404, "not found"}, {"disabled", 403, "account is disabled"}, {"unknown", 500, "no store"}} {
+			b := newBootAPI(t)
+			b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
+			st := &lostStore{failingClearStore: b.fst}
+			b.serveWith(st, &firewallHook{bootFakeSandbox: b.sb, hook: func(context.Context, model.Pod) error {
+				switch tc.how {
+				case "lost":
+					st.lost = "u-owner"
+				case "disabled":
+					if _, err := b.st.UpdateUserAdmin(t.Context(), model.User{ID: "u-owner", Role: model.UserRoleUser, Disabled: true}); err != nil {
+						t.Error(err)
+					}
+				case "unknown":
+					st.err = errors.New("no store")
+				}
+				return errors.New("no engine")
+			}})
+			var answer struct{ Error string }
+			if err := json.Unmarshal(b.do("owner", "PUT", path, body, tc.code), &answer); err != nil || !strings.Contains(answer.Error, tc.says) || strings.Contains(answer.Error, "engine") {
+				t.Errorf("%s, %s: answered %q, %v", path, tc.how, answer.Error, err)
+			}
+		}
+	}
+}
+
 // TestPodLockedMeanwhile: a setting that needs the Pod unlocked is not stored if it was locked
 // after the request came.
 func TestPodLockedMeanwhile(t *testing.T) {

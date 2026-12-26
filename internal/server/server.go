@@ -2063,7 +2063,9 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
 					failure = "the other settings were saved, but the firewall policy was not applied"
 				}
-				writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("%s: %v", failure, ferr))
+				if s.stillOwnerOrAnswer(w, r, u.ID, updated.ID) {
+					writeError(w, firewallErrorStatus(ferr), fmt.Sprintf("%s: %v", failure, ferr))
+				}
 				return
 			}
 		}
@@ -2113,19 +2115,28 @@ func (s *Server) publishSavedPod(ctx context.Context, pod model.Pod) {
 	}
 }
 
+// stillOwnerOrAnswer is stillOwner before an answer with the engine's words: it can have
+// taken long, and they are for the Pod's owner only. Another is answered here.
+func (s *Server) stillOwnerOrAnswer(w http.ResponseWriter, r *http.Request, userID, podID string) bool {
+	err := s.stillOwner(context.WithoutCancel(r.Context()), userID, podID)
+	var lost *accessLostError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &lost):
+		writeError(w, lost.status, lost.text)
+	default:
+		s.writeStoreError(w, err)
+	}
+	return false
+}
+
 // writeStoredLimitsError is writeLimitsError for limits that are stored. firewallErr is the
 // error of the firewall policy of the same request, if that was not applied either.
 // The other windows are shown what is stored.
 func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err, firewallErr error) {
 	s.publishSavedPod(r.Context(), pod)
-	// The engine can have taken long, and its words are for the Pod's owner only.
-	if oerr := s.stillOwner(context.WithoutCancel(r.Context()), userID, pod.ID); oerr != nil {
-		var lost *accessLostError
-		if errors.As(oerr, &lost) {
-			writeError(w, lost.status, lost.text)
-		} else {
-			s.writeStoreError(w, oerr)
-		}
+	if !s.stillOwnerOrAnswer(w, r, userID, pod.ID) {
 		return
 	}
 	before := "everything was saved, but the limits were not applied: "
