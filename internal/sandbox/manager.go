@@ -5675,29 +5675,22 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	ps.pod = pod
 
 	// Again under the lock, for a boot that mounted it meanwhile. A helper
-	// of another instance stops the reset before anything of this Pod's
-	// state is torn down (backlog #135).
+	// of another instance that has joined the Pod's container stops the reset
+	// before anything of this Pod's state is torn down (backlog #135). One that
+	// only has the name does not: the Pod's own containers go (backlog #276),
+	// and the error of that is returned.
 	var mounted error
 	if pod.Encrypted {
-		if mounted = m.unmountCryptHelper(ctx, pod, locked); errors.Is(mounted, ErrForeignInstance) {
+		mounted = m.unmountCryptHelper(ctx, pod, locked)
+		if errors.Is(mounted, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
 			return mounted
 		}
 	}
-	ids := m.podContainerIDs(ps, pod)
-	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
-		// A container removal racing an exec session can make Podman
-		// answer the removal with an error even though the container is
-		// gone, sometimes with a body that does not name the missing
-		// container (DockerError.Is only classifies the variants that
-		// do). If the Pod container is really gone the reset succeeded;
-		// carry on with the rest of the teardown.
-		if !m.containersGone(ctx, pod, ids) {
-			m.removePodFirewallLocked(ctx, ps, pod)
-			return err
-		}
+	foreign, left, err := m.removeOwnContainersLocked(ctx, ps, pod)
+	if err != nil {
+		return err
 	}
-	ps.containerID = ""
-	sidecar := m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod))
+	foreign = foreignOnly(foreign, kindPodContainer) // a crypt helper's is in mounted, or in nobody's way
 	if pol, perr := model.NormalizeAndValidateEgressPolicy(pod.EgressPolicy); perr == nil {
 		netName := PodNetworkName(pod)
 		wantInternal := pol.Mode == model.EgressModeOffline
@@ -5706,15 +5699,73 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		}
 	}
 	ps.cdpPort = 0
-	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
 	markJobsKilledLocked(ps)
 	m.fireVMStatus(m.reapedStatus(pod))
 	if mounted != nil && !m.cryptHelperGone(ctx, pod) { // not removed with the container either
-		return mounted
+		return errors.Join(mounted, foreign, left)
 	}
-	return sidecar
+	return errors.Join(foreign, left)
+}
+
+// removeOwnContainersLocked removes the containers of a Pod that is reset: those that
+// removePodContainersLocked and removePodFirewallLocked know, and those that are labelled as
+// the Pod's and this instance's, whatever their names are (ownLabelledContainers, as for a
+// delete). It forgets the Pod container, unless that can still be there, which is err. left is
+// that another of the Pod's containers can be: a renamed crypt helper, a sidecar if nobody
+// knows whose it is, or any, because the engine does not list them. foreign is that another
+// instance's container has a name of the Pod's, though the Pod's own container is gone. ctx is a
+// removalContext. Caller must hold ps.mu.
+func (m *SandboxManager) removeOwnContainersLocked(ctx context.Context, ps *podState, pod model.Pod) (foreign, left, err error) {
+	own, lerr := m.ownLabelledContainers(ctx, pod)
+	if lerr != nil {
+		left = fmt.Errorf("sandbox: list the Pod's containers: %w", lerr)
+	}
+	for _, id := range own.renamedHelpers { // the helpers first, see removePodContainersLocked
+		if herr := m.removeOwnedContainer(ctx, kindCryptHelper, id); herr != nil && !m.containerGone(ctx, id) {
+			left = errors.Join(left, herr)
+		}
+	}
+	ids := m.podContainerIDs(ps, pod, own.pods...)
+	rerr := m.removePodContainersLocked(ctx, ps, pod, own.pods...)
+	// A container removal racing an exec session can make Podman
+	// answer the removal with an error even though the container is
+	// gone, sometimes with a body that does not name the missing
+	// container (DockerError.Is only classifies the variants that
+	// do). If the Pod container is really gone the reset succeeded;
+	// carry on with the rest of the teardown.
+	if rerr == nil || m.containersGone(ctx, pod, ids) {
+		ps.containerID = ""
+		m.clearRunningPod(pod)
+		foreign = foreignOnly(rerr)
+	} else {
+		err = errors.Join(left, rerr)
+	}
+	left = errors.Join(left, m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod)))
+	for _, id := range own.sidecars { // by now only the renamed ones are there
+		if serr := m.removeOwnedContainer(ctx, kindFirewall, id); errors.Is(serr, errOwnerUnknown) && !m.containerGone(ctx, id) {
+			left = errors.Join(left, serr)
+		}
+	}
+	return foreign, left, err
+}
+
+// foreignOnly is what of err, or of the errors joined in it, only says that a resource, of these
+// kinds if any are given, is another instance's.
+func foreignOnly(err error, kinds ...string) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var foreign []error
+		for _, e := range joined.Unwrap() {
+			foreign = append(foreign, foreignOnly(e, kinds...))
+		}
+		return errors.Join(foreign...)
+	}
+	var theirs *foreignResourceError
+	if errors.As(err, &theirs) && (len(kinds) == 0 || slices.Contains(kinds, theirs.kind)) {
+		return err
+	}
+	return nil
 }
 
 // sidecarLeftLocked is err, of removePodFirewallLocked, if that left the sidecar because the
@@ -5917,18 +5968,23 @@ func (m *SandboxManager) removeResourcesLocked(ctx context.Context, ps *podState
 }
 
 // labelledContainers are ids of containers, by what they are to their Pod.
-type labelledContainers struct{ pods, helpers, sidecars []string }
+type labelledContainers struct {
+	pods, helpers, sidecars []string
+	renamedHelpers          []string // of helpers, those that have another name than the Pod's helper
+}
 
 // ownLabelledContainers lists the containers, stopped ones too, that are labelled as this
 // instance's and pod's: unlike their names, which someone can change and another instance's
 // container can have then, that proves whose they are. Without an instance id nothing does,
-// and it asks the engine nothing.
+// and it asks the engine nothing. A hiccup of the engine is asked again after (askOwner).
 func (m *SandboxManager) ownLabelledContainers(ctx context.Context, pod model.Pod) (own labelledContainers, err error) {
 	key := podResourceKey(pod)
 	if m.cfg.InstanceID == "" || key == "" {
 		return own, nil
 	}
-	list, err := m.docker.containersWith(ctx, "label", InstanceLabel+"="+m.cfg.InstanceID)
+	list, err := askOwner(ctx, func(ctx context.Context, label string) ([]ContainerSummary, error) {
+		return m.docker.containersWith(ctx, "label", label)
+	}, InstanceLabel+"="+m.cfg.InstanceID)
 	if err != nil {
 		return own, err
 	}
@@ -5940,6 +5996,9 @@ func (m *SandboxManager) ownLabelledContainers(ctx context.Context, pod model.Po
 		case c.Labels["ratchet.pod"] != key:
 		case c.Labels["ratchet.role"] == cryptHelperRole:
 			own.helpers = append(own.helpers, c.ID)
+			if !slices.Contains(c.Names, "/"+PodCryptHelperName(pod)) {
+				own.renamedHelpers = append(own.renamedHelpers, c.ID)
+			}
 		case c.Labels["ratchet.role"] == firewallSidecarRole:
 			own.sidecars = append(own.sidecars, c.ID)
 		}
@@ -6047,9 +6106,10 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 
 	// Foreign-instance pre-checks, matching ResetPodVM (backlog #135): a
 	// resource of another instance stops the reset before anything of this
-	// Pod's is torn down.
+	// Pod's is torn down, or, if it only has a name of the Pod's, before the
+	// volume is.
 	if pod.Encrypted {
-		if err := m.stopCryptHelperLocked(ctx, pod, false); errors.Is(err, ErrForeignInstance) {
+		if err := m.stopCryptHelperLocked(ctx, pod, false); errors.Is(err, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
 			return err
 		}
 	}
@@ -6061,24 +6121,10 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 	} else if err := lookFailed(kindPodVolume, vol, verr); err != nil {
 		return err
 	}
-	ids := m.podContainerIDs(ps, pod)
-	if err := m.removePodContainersLocked(ctx, ps, pod); err != nil {
-		if errors.Is(err, ErrForeignInstance) {
-			return err
-		}
-		// A container removal racing an exec session can make Podman answer
-		// the removal with an error even though the container is gone (the
-		// same race ResetPodVM tolerates). If the Pod container is really
-		// gone the reset succeeded; carry on with the rest of the teardown.
-		if !m.containersGone(ctx, pod, ids) {
-			m.removePodFirewallLocked(ctx, ps, pod)
-			return err
-		}
-	}
-	// Whatever becomes of the volume: the container is gone.
-	ps.containerID = ""
-	m.clearRunningPod(pod)
-	if err := m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod)); err != nil {
+	// Another instance's container under a name of the Pod's stops it here, as before:
+	// the volume is only replaced for a Pod that can run on the new one.
+	foreign, left, err := m.removeOwnContainersLocked(ctx, ps, pod)
+	if err := cmp.Or(err, errors.Join(foreign, left)); err != nil {
 		return err
 	}
 	// Remove the network only if its Internal flag differs from the Pod's

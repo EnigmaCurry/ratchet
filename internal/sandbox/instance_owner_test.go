@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -366,6 +367,14 @@ func TestCryptHelperOfOtherInstanceIsNotUnmounted(t *testing.T) {
 	if n := execsIn(f, helper, "umount"); n != before || !f.has(helper) {
 		t.Fatalf("DetachEncryptedWorkspace: umount execs %d -> %d, helper there %v", before, n, f.has(helper))
 	}
+	f.mu.Lock()
+	f.requestHook = func(method, path string) int {
+		if method == http.MethodDelete {
+			t.Errorf("the reset sent DELETE %s", path)
+		}
+		return 0
+	}
+	f.mu.Unlock()
 	err := m.ResetPodVM(ctx, pod)
 	if !errors.Is(err, ErrForeignInstance) || !strings.Contains(err.Error(), helper) {
 		t.Fatalf("ResetPodVM: err = %v, want ErrForeignInstance naming %s", err, helper)

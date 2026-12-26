@@ -942,7 +942,8 @@ func (m *SandboxManager) dropContainerLocked(ctx context.Context, ps *podState, 
 // count.
 func (m *SandboxManager) containersGone(ctx context.Context, pod model.Pod, ids []string) bool {
 	for _, target := range append(ids, PodContainerName(pod)) {
-		if _, err := m.docker.InspectContainer(ctx, target); !errors.Is(err, ErrNotFound) {
+		insp, err := m.docker.InspectContainer(ctx, target)
+		if !errors.Is(err, ErrNotFound) && (err != nil || m.foreignResource(kindPodContainer, target, insp.Config.Labels) == nil) {
 			return false
 		}
 	}
