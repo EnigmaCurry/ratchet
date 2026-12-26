@@ -229,11 +229,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
 		s.mux.HandleFunc("GET /login", s.handleLoginPage)
-		s.mux.HandleFunc("POST /api/auth/invite/inspect", s.handleAuthInviteInspect)
-		s.mux.HandleFunc("POST /api/auth/bootstrap/begin", s.handleAuthBootstrapBegin)
-		s.mux.HandleFunc("POST /api/auth/bootstrap/finish", s.handleAuthBootstrapFinish)
-		s.mux.HandleFunc("POST /api/auth/login/begin", s.handleAuthLoginBegin)
-		s.mux.HandleFunc("POST /api/auth/login/finish", s.handleAuthLoginFinish)
+		login := http.NewServeMux() // only the login page calls these
+		login.HandleFunc("POST /api/auth/invite/inspect", s.handleAuthInviteInspect)
+		login.HandleFunc("POST /api/auth/bootstrap/begin", s.handleAuthBootstrapBegin)
+		login.HandleFunc("POST /api/auth/bootstrap/finish", s.handleAuthBootstrapFinish)
+		login.HandleFunc("POST /api/auth/login/begin", s.handleAuthLoginBegin)
+		login.HandleFunc("POST /api/auth/login/finish", s.handleAuthLoginFinish)
+		for _, p := range []string{"invite/inspect", "bootstrap/begin", "bootstrap/finish", "login/begin", "login/finish"} {
+			s.mux.Handle("POST /api/auth/"+p, s.refuseForms(login, login))
+		}
 		for _, name := range []string{
 			"favicon.svg", "favicon.ico", "apple-touch-icon.png",
 			"manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png",
@@ -459,7 +463,7 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	protected := s.deps.AuthMiddleware(s.csrfGuard(s.admitUsers(authed)))
+	protected := s.deps.AuthMiddleware(s.csrfGuard(s.refuseForms(authed, s.admitUsers(authed))))
 	s.mux.Handle("/", protected)
 }
 

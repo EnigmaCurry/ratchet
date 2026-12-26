@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"net"
 	"net/http"
 	"net/netip"
@@ -176,6 +177,72 @@ func setPodBytesHeaders(h http.Header, contentType string) {
 		load = "img-src 'self'; media-src 'self'"
 	}
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "+load+"; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox")
+}
+
+// bodyRoutes are the routes whose body is not, or not only, JSON: the media type that they
+// take too, or "" for a file as it is, of any type that a form cannot send.
+var bodyRoutes = map[string]string{
+	"POST /api/transcribe":                    "multipart/form-data",
+	"POST /api/pods/{podID}/workspace/upload": "",
+	"POST /api/pods/{podID}/workspace/import": "",
+}
+
+// isNavigation reports whether the browser says that a link, a form or the address bar made r.
+func isNavigation(r *http.Request) bool {
+	return fetchMetadata(r, "Sec-Fetch-Mode") == "navigate" || fetchMetadata(r, "Sec-Fetch-Dest") == "document"
+}
+
+func fetchMetadata(r *http.Request, name string) string {
+	return strings.ToLower(strings.TrimSpace(r.Header.Get(name)))
+}
+
+// refuseForms lets only what a script or a program sends change anything through the routes of
+// mux: no form and no other navigation, also of our own origin, since a file from a Pod
+// can hold one (an SVG with XHTML in it). A browser's Sec-Fetch headers tell, and so does the
+// Content-Type, which a form always sends and which is never JSON; without either (a program, or a
+// request that has no body) there is nothing to refuse. It comes after csrfGuard, and before
+// any handler.
+func (s *Server) refuseForms(mux *http.ServeMux, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, route := mux.Handler(r)
+		dest := fetchMetadata(r, "Sec-Fetch-Dest")
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isNavigation(r) || dest != "" && dest != "empty" {
+			writeError(w, http.StatusForbidden, "request from a form or a link rejected")
+			return
+		}
+		for _, ct := range r.Header.Values("Content-Type") {
+			if !bodyTypeAllowed(route, ct) {
+				writeError(w, http.StatusUnsupportedMediaType, bodyTypeWanted(route))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func bodyTypeWanted(route string) string {
+	want := "application/json"
+	if also, special := bodyRoutes[route]; special {
+		want = cmp.Or(also, "application/octet-stream")
+	}
+	return "wrong Content-Type: send " + want
+}
+
+func bodyTypeAllowed(route, contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	also, special := bodyRoutes[route]
+	switch mediaType {
+	case "application/json":
+		return true
+	case "application/x-www-form-urlencoded", "multipart/form-data", "text/plain":
+		return special && also == mediaType
+	}
+	return special && also == ""
 }
 
 // checkWebSocketOrigin validates the WebSocket handshake Origin before hijacking.
