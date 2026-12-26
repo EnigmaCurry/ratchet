@@ -235,17 +235,21 @@ var (
 // encrypted or its helper does not run. It returns an error if the workspace
 // can still be mounted. It is for a lock (foreignLockedCryptHelper).
 func (m *SandboxManager) DetachEncryptedWorkspace(ctx context.Context, pod model.Pod) error {
-	return m.detachEncryptedWorkspace(ctx, pod, true)
-}
-
-// detachEncryptedWorkspace is DetachEncryptedWorkspace; locking is as in unmountCryptHelper.
-func (m *SandboxManager) detachEncryptedWorkspace(ctx context.Context, pod model.Pod, locking bool) error {
-	m.AbortPodMonitors(pod, "")
-	if !pod.Encrypted || strings.TrimSpace(podResourceKey(pod)) == "" {
+	if !m.detaching(pod) {
 		return nil
 	}
+	return m.unmountCryptHelper(ctx, pod, true)
+}
+
+// detaching notes that pod's workspace is about to be unmounted without the Pod's lock. It
+// reports false for a Pod that has no encrypted one.
+func (m *SandboxManager) detaching(pod model.Pod) bool {
+	m.AbortPodMonitors(pod, "")
+	if !pod.Encrypted || strings.TrimSpace(podResourceKey(pod)) == "" {
+		return false
+	}
 	m.getPodState(podKey(pod)).detachGen.Add(1)
-	return m.unmountCryptHelper(ctx, pod, locking)
+	return true
 }
 
 // stopCryptHelperLocked is unmountCryptHelper for a caller holding ps.mu. It logs an error.
@@ -257,34 +261,111 @@ func (m *SandboxManager) stopCryptHelperLocked(ctx context.Context, pod model.Po
 	return err
 }
 
-// cryptHelperGone reports whether the engine knows no crypt helper of pod's any more.
+// cryptHelperGone reports whether the engine knows no container any more that has the name of
+// pod's crypt helper.
 func (m *SandboxManager) cryptHelperGone(ctx context.Context, pod model.Pod) bool {
-	_, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
+	return m.containerGone(ctx, PodCryptHelperName(pod))
+}
+
+// anothersHelperJoined reports whether the container that has the name of pod's crypt helper has
+// joined a container of this instance. One of another instance then keeps the engine from
+// removing that. err is that the engine does not say (askOwner).
+func (m *SandboxManager) anothersHelperJoined(ctx context.Context, pod model.Pod) (joined bool, err error) {
+	name := PodCryptHelperName(pod)
+	helper, err := askOwner(ctx, m.docker.InspectContainer, name)
+	if err != nil {
+		return false, lookFailed(kindCryptHelper, name, err)
+	}
+	id, joined := strings.CutPrefix(helper.HostConfig.PidMode, "container:")
+	if !joined {
+		return false, nil
+	}
+	insp, err := askOwner(ctx, m.docker.InspectContainer, id)
+	if err != nil {
+		return false, lookFailed("container", id, err)
+	}
+	return m.foreignResource(kindPodContainer, id, insp.Config.Labels) == nil, nil
+}
+
+// containerGone reports whether the engine says that it has no container with this name or id.
+func (m *SandboxManager) containerGone(ctx context.Context, name string) bool {
+	_, err := m.docker.InspectContainer(ctx, name)
 	return errors.Is(err, ErrNotFound)
 }
 
-// unmountCryptHelper stops gocryptfs and detaches pod's workspace
+// unmountCryptHelper unmounts pod's encrypted workspace: in the container that has the name of
+// its crypt helper (unmountNamedCryptHelper), and in those that are labelled as its
+// helpers but that someone gave another name, which it also removes
+// (removeRenamedCryptHelpers). Both at the same time, so that neither waits for the other. An
+// engine that does not list its containers, within cryptLookTimeout, can have a renamed one:
+// that is an error. Needs no lock.
+func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, locking bool) error {
+	if strings.TrimSpace(podResourceKey(pod)) == "" {
+		return nil
+	}
+	if !inRemoval(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
+	renamed := make(chan error, 1)
+	go func() {
+		lctx, cancel := context.WithTimeout(ctx, cryptLookTimeout)
+		defer cancel()
+		own, err := m.ownLabelledContainers(lctx, pod)
+		if err != nil {
+			renamed <- fmt.Errorf("Pod %q: looking for a renamed crypt helper: %w", podKey(pod), err)
+			return
+		}
+		renamed <- m.removeRenamedCryptHelpers(ctx, pod, own.renamedHelpers)
+	}()
+	named := m.unmountNamedCryptHelper(ctx, pod, locking)
+	err := <-renamed
+	if err != nil && errors.Is(named, ErrForeignInstance) { // callers do not log that
+		log.Printf("ratchet [WARN] %v", err)
+	}
+	return errors.Join(named, err)
+}
+
+// removeRenamedCryptHelpers stops gocryptfs in these crypt helpers of pod's, which have another
+// name than theirs, and removes them. Their labels prove whose they are, so no other look is
+// needed. All of them together have cryptUmountTimeout, and then cryptRemoveTimeout for the
+// removals: none waits for another, since the engine can hang on one. The error names
+// those that can still be there. ctx is as in unmountNamedCryptHelper.
+func (m *SandboxManager) removeRenamedCryptHelpers(ctx context.Context, pod model.Pod, ids []string) error {
+	ctx, cancel := context.WithTimeout(ctx, cryptUmountTimeout+cryptRemoveTimeout)
+	defer cancel()
+	failed := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() {
+			uctx, ucancel := context.WithTimeout(ctx, cryptUmountTimeout)
+			defer ucancel()
+			if err := m.cryptmountInHelper(uctx, id, nil, "crypt helper umount", "umount", "-pid", "1", "-target", workspaceDir); err != nil {
+				log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace in its renamed crypt helper %s failed (%v); removing that", podKey(pod), id, err)
+			}
+			if err := m.docker.RemoveContainer(ctx, id, true); err != nil && !m.containerGone(ctx, id) {
+				failed[i] = fmt.Errorf("Pod %q: removing its renamed crypt helper %s: %w", podKey(pod), id, err)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(failed...)
+}
+
+// unmountNamedCryptHelper stops gocryptfs and detaches pod's workspace
 // (cryptmount umount), before the helper and the Pod container are removed:
 // on a lock the plaintext disappears in milliseconds, however long the
 // engine takes to remove containers. The exec is bounded by
-// cryptUmountTimeout and, unless ctx is a removalContext, which has its own end,
-// survives the caller's cancellation; if it fails or
+// cryptUmountTimeout (ctx is a removalContext, which has its own end, or does not
+// end with the caller); if it fails or
 // times out the helper container is removed. A helper labelled for another
 // instance gets neither the exec nor the removal: it serves that
 // instance's workspace, not this one's (backlog #135); its
 // foreignResourceError is logged and returned. If neither the unmount nor the
 // removal succeeds, that is returned. If the engine does not say whose the
 // helper is, it is removed only with locking, that is when the Pod is locked
-// (foreignLockedCryptHelper). Needs no lock.
-func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, locking bool) error {
-	if strings.TrimSpace(podResourceKey(pod)) == "" {
-		return nil
-	}
-	base := ctx
-	if !inRemoval(ctx) {
-		base = context.WithoutCancel(ctx)
-	}
-	uctx, cancel := context.WithTimeout(base, cryptUmountTimeout)
+// (foreignLockedCryptHelper).
+func (m *SandboxManager) unmountNamedCryptHelper(ctx context.Context, pod model.Pod, locking bool) error {
+	uctx, cancel := context.WithTimeout(ctx, cryptUmountTimeout)
 	defer cancel()
 	name := PodCryptHelperName(pod)
 	insp, err := m.docker.InspectContainer(uctx, name)
@@ -307,9 +388,9 @@ func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, 
 	// its own time, so that the removal has all of its own, however slowly the engine fails.
 	var rerr error
 	if locking {
-		rerr = m.foreignLockedCryptHelper(base, name)
+		rerr = m.foreignLockedCryptHelper(ctx, name)
 	}
-	rctx, rcancel := context.WithTimeout(base, cryptRemoveTimeout)
+	rctx, rcancel := context.WithTimeout(ctx, cryptRemoveTimeout)
 	defer rcancel()
 	switch {
 	case rerr != nil:

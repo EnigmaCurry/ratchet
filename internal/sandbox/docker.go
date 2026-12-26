@@ -1086,21 +1086,39 @@ func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, 
 	}
 }
 
-// RemoveContainer removes a container, optionally forcing it.
+// goneLookTimeout bounds the look of RemoveContainer. A variable for tests.
+var goneLookTimeout = 5 * time.Second
+
+// RemoveContainer removes a container, optionally forcing it. One that is not there is no
+// error. Podman's 500 "no such container" (DockerError.Is) can name the id of the one that was
+// asked for by its name, or another container, and that one is still there then: one
+// look tells, and if the engine does not say in it that the container is gone, that is an error.
 func (c *DockerClient) RemoveContainer(ctx context.Context, id string, force bool) error {
 	q := url.Values{}
 	if force {
 		q.Set("force", "true")
 	}
 	status, err := c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(id), q, nil, nil)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil // already gone
-		}
+	if !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	_ = status
-	return nil
+	if status == http.StatusNotFound {
+		return nil // already gone
+	}
+	lctx, cancel := context.WithTimeout(ctx, goneLookTimeout)
+	defer cancel()
+	_, lerr := c.InspectContainer(lctx, id)
+	if errors.Is(lerr, ErrNotFound) {
+		return nil
+	}
+	var answer *DockerError
+	if errors.As(err, &answer) {
+		err = &DockerError{Status: answer.Status, Message: answer.Message, notMissing: true}
+	}
+	if lerr != nil {
+		return fmt.Errorf("%w; whether the container is still there: %v", err, lerr)
+	}
+	return err
 }
 
 // RemoveVolume removes a named volume.

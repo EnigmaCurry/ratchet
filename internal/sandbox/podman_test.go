@@ -423,6 +423,8 @@ func TestDockerErrorPodmanExecRemovalRaceIsNotFound(t *testing.T) {
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/"):
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, raceBody)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/containers/"):
+			http.NotFound(w, r)
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{}`)
