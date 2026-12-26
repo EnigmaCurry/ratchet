@@ -2052,6 +2052,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if ferr != nil {
+				s.publishSavedPod(r.Context(), updated)
 				failure := "failed to apply pod firewall"
 				if change.EgressPolicy = nil; change != (model.PodChange{}) {
 					failure = "the other settings were saved, but the firewall policy was not applied"
@@ -2098,14 +2099,19 @@ func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID
 	s.writeOperationFailure(w, r, before, "sandbox", err)
 }
 
+// publishSavedPod is publishPod for a save of which a part was not applied.
+func (s *Server) publishSavedPod(ctx context.Context, pod model.Pod) {
+	if s.deps.Hub != nil {
+		actor.SetQuotaCaps(ctx, s.deps.Sandbox, &pod)
+		s.publishPod(ctx, pod)
+	}
+}
+
 // writeStoredLimitsError is writeLimitsError for limits that are stored. firewallErr is the
 // error of the firewall policy of the same request, if that was not applied either.
 // The other windows are shown what is stored.
 func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err, firewallErr error) {
-	if s.deps.Hub != nil {
-		actor.SetQuotaCaps(r.Context(), s.deps.Sandbox, &pod)
-		s.publishPod(r.Context(), pod)
-	}
+	s.publishSavedPod(r.Context(), pod)
 	// The engine can have taken long, and its words are for the Pod's owner only.
 	if oerr := s.stillOwner(context.WithoutCancel(r.Context()), userID, pod.ID); oerr != nil {
 		var lost *accessLostError

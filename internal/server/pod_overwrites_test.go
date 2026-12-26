@@ -1363,6 +1363,17 @@ func TestPolicyAfterFailedLimits(t *testing.T) {
 	}
 }
 
+// shownPod is the Pod of the last pod_updated of events, which other windows show, or nil.
+func shownPod(events <-chan model.SSEEvent) (pod *model.Pod) {
+	for len(events) > 0 {
+		if ev := <-events; ev.Type == "pod_updated" {
+			p := ev.Payload.(model.Pod)
+			pod = &p
+		}
+	}
+	return pod
+}
+
 // TestFirewallAfterFailedLimits: another limit is stored while a request changes limits and
 // firewall, and the engine does not take the two together. The rest of the request is applied
 // all the same: the container has the stored policy, and the answer names all that failed.
@@ -1410,14 +1421,7 @@ func TestFirewallAfterFailedLimits(t *testing.T) {
 			if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
 				t.Errorf("answered %q, %v\nwant %q", answer.Error, err, tc.says)
 			}
-			var shown *model.Pod // to the other windows
-			for len(events) > 0 {
-				if ev := <-events; ev.Type == "pod_updated" {
-					pod := ev.Payload.(model.Pod)
-					shown = &pod
-				}
-			}
-			if shown == nil || shown.DisplayName != "Two" || shown.CPULimit != 1.5 || shown.MemoryLimitMB != 900 || shown.EgressPolicy == nil || shown.EgressPolicy.Mode != tc.mode {
+			if shown := shownPod(events); shown == nil || shown.DisplayName != "Two" || shown.CPULimit != 1.5 || shown.MemoryLimitMB != 900 || shown.EgressPolicy == nil || shown.EgressPolicy.Mode != tc.mode {
 				t.Errorf("other windows are shown %+v", shown)
 			}
 			b.firewallIs("stored", tc.mode)
@@ -1455,9 +1459,14 @@ func TestFailedFirewallNamesWhatWasSaved(t *testing.T) {
 		b.do("owner", "PUT", "/api/pods/p1/firewall", `{"mode":"strict"}`, 200)
 		sb := &firewallHook{bootFakeSandbox: b.sb, hook: func(context.Context, model.Pod) error { return tc.err }}
 		b.serveWith(b.fst, sb)
+		events, stop := b.hub.Subscribe()
+		defer stop()
 		var answer struct{ Error string }
 		if err := json.Unmarshal(b.do("owner", "PUT", "/api/pods/p1", tc.body, tc.code), &answer); err != nil || answer.Error != tc.says {
 			t.Errorf("%s, %v: answered %q, %v", tc.body, tc.err, answer.Error, err)
+		}
+		if p := shownPod(events); p == nil || (p.DisplayName == "Two") != tc.saved || (p.CPULimit == 2) != tc.saved || p.EgressPolicy == nil || p.EgressPolicy.Mode != "strict" {
+			t.Errorf("%s, %v: other windows are shown %+v", tc.body, tc.err, p)
 		}
 		if pod := b.stored("p1"); (pod.DisplayName == "Two") != tc.saved || (pod.CPULimit == 2) != tc.saved {
 			t.Errorf("%s: stored %q, %v CPUs", tc.body, pod.DisplayName, pod.CPULimit)
