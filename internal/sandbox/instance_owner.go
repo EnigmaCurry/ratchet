@@ -147,7 +147,7 @@ func (m *SandboxManager) foreignContainer(ctx context.Context, kind, name string
 // removeOwnedContainer removes the container name (forced) unless it is
 // labelled for another instance or the engine does not say (foreignContainer),
 // whose error it then returns without removing anything (notOurs). The one
-// exception is removeLockedCryptHelper.
+// exception is the crypt helper of a locked Pod (foreignLockedCryptHelper).
 func (m *SandboxManager) removeOwnedContainer(ctx context.Context, kind, name string) error {
 	if err := m.foreignContainer(ctx, kind, name); err != nil {
 		return err
@@ -155,17 +155,19 @@ func (m *SandboxManager) removeOwnedContainer(ctx context.Context, kind, name st
 	return m.docker.RemoveContainer(ctx, name, true)
 }
 
-// removeLockedCryptHelper is removeOwnedContainer for the crypt helper of an encrypted Pod
-// that is being locked, and the only removal that goes on when the engine does not say whose
-// the container is: the helper serves the Pod's plaintext, and a lock must not leave that
-// mounted because an inspection failed. If the helper is another instance's after all, that
-// one's workspace is unmounted, and it makes a new helper at the next use. One that is
-// known to be another instance's stays.
-func (m *SandboxManager) removeLockedCryptHelper(ctx context.Context, name string) error {
-	if err := m.foreignContainer(ctx, kindCryptHelper, name); err != nil && !errors.Is(err, errOwnerUnknown) {
+// foreignLockedCryptHelper is foreignContainer for the crypt helper of an encrypted Pod that is
+// being locked. Its removal is the only one that goes on when the engine does not say whose the
+// container is, or not within cryptLookTimeout (nil): the helper serves the Pod's plaintext, and a
+// lock must not leave that mounted because an inspection failed. If the helper is another
+// instance's after all, that one's workspace is unmounted, and it makes a new helper at the next
+// use. One that is known to be another instance's stays.
+func (m *SandboxManager) foreignLockedCryptHelper(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, cryptLookTimeout)
+	defer cancel()
+	if err := m.foreignContainer(ctx, kindCryptHelper, name); !errors.Is(err, errOwnerUnknown) {
 		return err
 	}
-	return m.docker.RemoveContainer(ctx, name, true)
+	return nil
 }
 
 const (

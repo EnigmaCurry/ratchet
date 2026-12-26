@@ -216,6 +216,14 @@ func looksLikeMissingExecutable(err error) bool {
 // which kills gocryptfs just as surely. A variable for tests.
 var cryptUmountTimeout = 10 * time.Second
 
+// cryptLookTimeout bounds the question whose the crypt helper of a locked Pod is, all its
+// tries together, and cryptRemoveTimeout the removal of a crypt helper that could not
+// unmount. Variables for tests.
+var (
+	cryptLookTimeout   = 5 * time.Second
+	cryptRemoveTimeout = 30 * time.Second
+)
+
 // DetachEncryptedWorkspace stops pod's gocryptfs and detaches its plaintext
 // workspace at once, without taking the Pod's lock: a lock holder stuck on
 // the mount (a read of a FIFO the bot planted, a slow file listing) must not
@@ -225,7 +233,7 @@ var cryptUmountTimeout = 10 * time.Second
 // Callers (ResetPodVM, the lock paths) then tear the containers down under
 // the lock as usual. Safe to call for any Pod; a no-op if it is not
 // encrypted or its helper does not run. It returns an error if the workspace
-// can still be mounted. It is for a lock (removeLockedCryptHelper).
+// can still be mounted. It is for a lock (foreignLockedCryptHelper).
 func (m *SandboxManager) DetachEncryptedWorkspace(ctx context.Context, pod model.Pod) error {
 	return m.detachEncryptedWorkspace(ctx, pod, true)
 }
@@ -267,7 +275,7 @@ func (m *SandboxManager) cryptHelperGone(ctx context.Context, pod model.Pod) boo
 // foreignResourceError is logged and returned. If neither the unmount nor the
 // removal succeeds, that is returned. If the engine does not say whose the
 // helper is, it is removed only with locking, that is when the Pod is locked
-// (removeLockedCryptHelper). Needs no lock.
+// (foreignLockedCryptHelper). Needs no lock.
 func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, locking bool) error {
 	if strings.TrimSpace(podResourceKey(pod)) == "" {
 		return nil
@@ -295,13 +303,22 @@ func (m *SandboxManager) unmountCryptHelper(ctx context.Context, pod model.Pod, 
 			return nil
 		}
 	}
-	rctx, rcancel := context.WithTimeout(base, 30*time.Second)
-	defer rcancel()
-	remove := func() error { return m.removeOwnedContainer(rctx, kindCryptHelper, name) }
+	// Of a locked Pod's helper only what is known to be another instance's stays. The look has
+	// its own time, so that the removal has all of its own, however slowly the engine fails.
+	var rerr error
 	if locking {
-		remove = func() error { return m.removeLockedCryptHelper(rctx, name) }
+		rerr = m.foreignLockedCryptHelper(base, name)
 	}
-	if rerr := remove(); rerr != nil && !errors.Is(rerr, ErrNotFound) && !m.cryptHelperGone(rctx, pod) {
+	rctx, rcancel := context.WithTimeout(base, cryptRemoveTimeout)
+	defer rcancel()
+	switch {
+	case rerr != nil:
+	case locking:
+		rerr = m.docker.RemoveContainer(rctx, name, true)
+	default:
+		rerr = m.removeOwnedContainer(rctx, kindCryptHelper, name)
+	}
+	if rerr != nil && !errors.Is(rerr, ErrNotFound) && !m.cryptHelperGone(rctx, pod) {
 		return fmt.Errorf("Pod %q: unmounting its encrypted workspace: %w; removing its crypt helper: %w", podKey(pod), err, rerr)
 	}
 	log.Printf("ratchet [WARN] Pod %q: unmounting its encrypted workspace failed (%v); its crypt helper was removed", podKey(pod), err)
