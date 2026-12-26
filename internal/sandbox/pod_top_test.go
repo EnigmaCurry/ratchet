@@ -3,7 +3,10 @@ package sandbox
 import (
 	"context"
 	"io"
+	"os"
+	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -136,6 +139,20 @@ func (f *fakeDocker) setTopExecPID(pid int) {
 	}
 }
 
+// engineTop and selfTop are the script with a PID known from the engine, or from itself.
+func engineTop(pid string) *topExec {
+	n, _ := strconv.Atoi(pid)
+	return &topExec{pid: n, told: make(chan struct{})}
+}
+
+func selfTop(pid string) *topExec {
+	ex := &topExec{told: make(chan struct{})}
+	for _, part := range []string{"SE", "LF\t" + pid, "\n7\t1\n", "SELF\t900\n"} {
+		_, _ = ex.Write([]byte(part))
+	}
+	return ex
+}
+
 func TestTopScriptIsNoUserProcess(t *testing.T) {
 	script := "bash -c " + strings.ReplaceAll(procTopScript, "\n", " ")
 	table := &ContainerTopResponse{
@@ -148,7 +165,7 @@ func TestTopScriptIsNoUserProcess(t *testing.T) {
 			{"r", "700", "500", "0", "", "?", "", "awk mine"},
 			{"r", "701", "701", "0", "", "?", "", "its own parent"},
 			{"r", "800", "500", "0", "", "?", "", script}, // a copy
-			{"r", "801", "800", "0", "", "?", "", "work of the copy"},
+			{"r", "801", "800", "0", "", "?", "", "SELF 600 work of the copy"},
 			{"short"},
 		},
 	}
@@ -159,8 +176,17 @@ func TestTopScriptIsNoUserProcess(t *testing.T) {
 		{map[string]bool{"600": true}, []int{500, 700, 701, 800, 801}},
 		{map[string]bool{"700": true}, []int{500, 600, 601, 602, 700, 701, 800, 801}}, // another's PID
 		{nil, []int{500, 600, 601, 602, 700, 701, 800, 801}},
+		{map[string]bool{"801": true}, []int{500, 600, 601, 602, 700, 701, 800, 801}}, // has a copy's PID as its text
 	} {
-		top := withoutTopScript(table, c.ours)
+		ours := map[string]bool{}
+		for pid := range c.ours {
+			for _, ex := range []*topExec{engineTop(pid), selfTop(pid), {pid: 12345, told: selfTop(pid).told, self: selfTop(pid).self}} {
+				if in := ex.in(withTopScriptMark(table)); in != "" {
+					ours[in] = true
+				}
+			}
+		}
+		top := withoutTopScript(table, ours)
 		var got []int
 		for _, p := range processesFromTop(top) {
 			got = append(got, p.PID)
@@ -283,5 +309,124 @@ func TestListOfTheEngineCannotBeKilled(t *testing.T) {
 		if p.PID > 1 {
 			refused(p.PID)
 		}
+	}
+}
+
+// TestOpenTopLetsIdlePodBeReaped: Podman lists the PIDs in the container, and the exec has one of
+// the host. The script tells its own, for which a list that comes before it waits.
+func TestOpenTopLetsIdlePodBeReaped(t *testing.T) {
+	m, f := newTestManager(t, "", func(c *config.Config) { c.DefaultIdleReapS = 0 })
+	pod := testPod("podman")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	begun, tell, hold := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	f.mu.Lock()
+	c := f.containers[PodContainerName(pod)]
+	c.procs = append(c.procs, &fakeProc{pid: 40, cmd: "bash -c " + procTopScript, running: true})
+	f.streamHandler = func(cfg ExecConfig, _ io.Reader, stdout io.Writer) bool {
+		if len(cfg.Cmd) != 3 || cfg.Cmd[2] != procTopScript {
+			return false
+		}
+		begun <- struct{}{}
+		<-tell
+		_, _ = io.WriteString(stdout, "SELF\t40\n")
+		<-hold
+		_, _ = io.WriteString(stdout, topScriptRow)
+		return true
+	}
+	f.mu.Unlock()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = m.PodTop(ctx, pod) }()
+	defer func() { close(hold); <-done }()
+	<-begun
+	f.setTopExecPID(345678)
+	time.AfterFunc(50*time.Millisecond, func() { close(tell) })
+	for range 3 {
+		if st, err := m.PodStatus(ctx, pod); err != nil || st.State != "idle_grace" || st.UserProcs != 0 || st.IdleSince == nil {
+			t.Fatalf("%+v, %v", st, err)
+		}
+	}
+	user := &fakeProc{pid: 41, cmd: "bash -c 'SELF\t40' 40 " + procTopScriptMark, running: true}
+	f.mu.Lock()
+	c.procs = append(c.procs, user)
+	f.mu.Unlock()
+	if st, err := m.PodStatus(ctx, pod); err != nil || st.State != "active" || st.UserProcs != 1 {
+		t.Errorf("a process that claims the PID: %+v, %v", st, err)
+	}
+	f.mu.Lock()
+	c.procs = slices.DeleteFunc(c.procs, func(p *fakeProc) bool { return p == user })
+	f.mu.Unlock()
+	m.reapPass(ctx)
+	m.reapPass(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.containers[PodContainerName(pod)] != nil {
+		t.Error("an idle Pod with an open live top was not reaped")
+	}
+}
+
+// TestHangingTopDoesNotHoldUpReset: also not while the engine does not answer that the script's
+// exec is created.
+func TestHangingTopDoesNotHoldUpReset(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("hang")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	asked, hold := make(chan struct{}, 1), make(chan struct{})
+	defer close(hold)
+	f.mu.Lock()
+	f.createExecHook = func(cmd []string) {
+		if len(cmd) > 0 && cmd[len(cmd)-1] == procTopScript {
+			asked <- struct{}{}
+			<-hold
+		}
+	}
+	f.mu.Unlock()
+	type answer struct {
+		st  model.PodVMStatus
+		err error
+	}
+	top := make(chan answer, 1)
+	go func() { st, err := m.PodTop(ctx, pod); top <- answer{st, err} }()
+	<-asked
+	at := time.Now()
+	if err := m.ResetPodVM(ctx, pod); err != nil {
+		t.Error(err)
+	}
+	if d := time.Since(at); d > 5*time.Second {
+		t.Errorf("the reset took %v", d)
+	}
+	select {
+	case a := <-top:
+		if a.err != nil || a.st.State != "reaped" {
+			t.Errorf("%+v, %v", a.st, a.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the top still waits")
+	}
+}
+
+// TestTopScriptTellsItsPID runs the script on this machine, with an empty /proc of its own.
+func TestTopScriptTellsItsPID(t *testing.T) {
+	cmd := exec.Command("bash", "-c", procTopScript)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RATCHET_TOP_PROC=" + t.TempDir()}
+	out := &topExec{told: make(chan struct{})}
+	cmd.Stdout = out
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Wait()
+	select {
+	case <-out.told:
+		if out.self != pid {
+			t.Errorf("it told %d, not %d", out.self, pid)
+		}
+	default:
+		t.Errorf("it told nothing: %q", out.head)
 	}
 }

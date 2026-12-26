@@ -106,6 +106,7 @@ type fakeDocker struct {
 	containers      map[string]*fakeContainer
 	byID            map[string]*fakeContainer
 	execs           map[string]*fakeExec
+	createExecHook  func(cmd []string) // called before an exec is created, without f.mu
 
 	fs         map[string]string
 	dirs       map[string]bool
@@ -1223,6 +1224,12 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil { // cut short by a cancelled client
 		w.WriteHeader(http.StatusBadRequest)
 		return
+	}
+	f.mu.Lock()
+	hook := f.createExecHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(body.Cmd)
 	}
 	if why := badServerExec(body.Cmd, body.Tty); why != "" {
 		f.mu.Lock()
