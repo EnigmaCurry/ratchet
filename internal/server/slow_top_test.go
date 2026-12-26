@@ -16,6 +16,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 )
 
@@ -23,6 +24,8 @@ import (
 type slowTop struct {
 	*fakeSandbox
 	hub            *fakeHub
+	logs           *fakeLogs
+	statusFails    error
 	mu             sync.Mutex
 	takes          time.Duration
 	hang           chan struct{} // both wait for it, if not nil
@@ -78,6 +81,9 @@ func (s *slowTop) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.statusRunning--
+	if s.statusFails != nil {
+		return model.PodVMStatus{}, s.statusFails
+	}
 	if s.statusOfReaped {
 		return model.PodVMStatus{PodID: pod.ID, State: "reaped"}, nil
 	}
@@ -114,8 +120,8 @@ func newSlowTop(t *testing.T, limit time.Duration) (*slowTop, func(method, path 
 	if _, err := env.st.CreatePod(t.Context(), model.Pod{ID: "p", Slug: "p", CreatedBy: "ryan"}); err != nil {
 		t.Fatal(err)
 	}
-	sb := &slowTop{fakeSandbox: env.sb, hub: env.hub, cid: "c1"}
-	srv := server.New(server.Deps{Cfg: env.cfg, Store: env.st, Sandbox: sb, Hub: env.hub, Actor: env.fa, AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: asRyan})
+	sb := &slowTop{fakeSandbox: env.sb, hub: env.hub, logs: &fakeLogs{}, cid: "c1"}
+	srv := server.New(server.Deps{Cfg: env.cfg, Store: env.st, Sandbox: sb, Hub: env.hub, Logs: sb.logs, Actor: env.fa, AuthMiddleware: auth.Middleware(env.cfg.AuthUserHeader, ""), UserFromContext: asRyan})
 	return sb, func(method, path string) (int, model.PodVMStatus) {
 		req := httptest.NewRequest(method, "/api/pods/p"+path, strings.NewReader(""))
 		req.Header.Set("X-Forwarded-User", taskTestUser)
@@ -425,4 +431,74 @@ func TestLockAndDeletionForgetTheTop(t *testing.T) {
 			t.Errorf("%s: what was gathered before it is kept", pod.ID)
 		}
 	}
+}
+
+// TestKillIsToldAlsoWithoutList: a kill that was sent is not answered as one that failed because
+// there is no list after it.
+func TestKillIsToldAlsoWithoutList(t *testing.T) {
+	defer func(d time.Duration) { actor.PodTopTimeout = d }(actor.PodTopTimeout)
+	refused := errors.New("the engine refused")
+	for what, c := range map[string]struct {
+		top, status error
+		slow, had   bool
+		state, says string
+	}{
+		"at once":              {top: refused, state: "active", says: "the engine refused"},
+		"with a list before":   {top: refused, had: true, state: "active", says: "the engine refused"},
+		"foreign":              {top: sandbox.ErrForeignInstance, state: "active", says: sandbox.ErrForeignInstance.Error()},
+		"not found":            {top: model.ErrNotFound, state: "active", says: model.ErrNotFound.Error()},
+		"too long":             {slow: true, state: "active", says: "the processes could not be listed in time"},
+		"and no status either": {top: refused, status: refused, state: model.PodStateUnknown, says: "the engine refused"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			sb, ask := newSlowTop(t, time.Minute)
+			if c.had {
+				ask(http.MethodGet, topPath)
+			}
+			actor.PodTopTimeout = time.Minute
+			if c.slow {
+				actor.PodTopTimeout = 20 * time.Millisecond
+				sb.takes = time.Hour
+			}
+			sb.set(func() { sb.fails, sb.statusFails = c.top, c.status })
+			code, st := ask(http.MethodPost, killPath)
+			if code != http.StatusOK || st.State != c.state || st.ProcessesError != c.says || (len(st.Processes) == 1) != c.had || st.ProcessesBeforeKill != c.had {
+				t.Errorf("%d %+v", code, st)
+			}
+			for _, ev := range sb.hub.events() {
+				if told, ok := ev.Payload.(model.PodVMStatus); ok && (told.ProcessesError != "" || len(told.Processes) != 0 || told.State != "active") {
+					t.Errorf("the event: %+v", told)
+				}
+			}
+		})
+	}
+}
+
+// TestFailureOfTopIsLoggedOnce: however many ask, and however it is answered.
+func TestFailureOfTopIsLoggedOnce(t *testing.T) {
+	sb, ask := newSlowTop(t, 30*time.Millisecond)
+	entries := func(want int) {
+		t.Helper()
+		if got := len(sb.logs.List()); got != want {
+			t.Errorf("%d entries, want %d", got, want)
+		}
+	}
+	for _, takes := range []time.Duration{0, 45 * time.Millisecond} {
+		sb.set(func() { sb.takes, sb.fails = takes, errors.New("exec 0123456789abcdef: refused") })
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 5 {
+					ask(http.MethodGet, topPath)
+				}
+			})
+		}
+		wg.Wait()
+		ask(http.MethodPost, killPath)
+		sb.waitIdle()
+		entries(1)
+	}
+	sb.set(func() { sb.takes, sb.fails = 0, errors.New("another") })
+	ask(http.MethodGet, topPath)
+	entries(2)
 }

@@ -115,6 +115,7 @@ type Server struct {
 	// written into it (see pod_pronunciations.go).
 	podPronMu     sync.Mutex
 	podPronSynced map[string]string
+	topFailures   topFailures
 
 	// Speech relays running inside Pods that allow it (see pod_speech.go).
 	podSpeechMu    sync.Mutex
@@ -1133,7 +1134,8 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 // podTopSoon is the state of pod with its processes, within PodStatusTimeout. Whether the
 // sandbox answers is told by its status alone: the processes of a busy Pod take longer, and
 // until they are there it is the last ones, marked as such. After a kill only a gathering that
-// began since makes them new ones. err is also told to a client that left: it is logged.
+// began since makes them new ones, and err is always nil: the kill was sent, so that why there is
+// no list is only told in the state. The caller need not log err.
 func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) (st model.PodVMStatus, err error) {
 	defer func() {
 		if st.Locked { // its key went meanwhile
@@ -1148,10 +1150,8 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 		if st, err = top.Result(); err == nil && !top.Current() {
 			break
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			if err != nil {
-				actor.KeptPodTop(s.deps.Sandbox, pod.ID) // the caller logs it
-			}
+		if err == nil || (!afterKill && !errors.Is(err, context.DeadlineExceeded)) {
+			s.logTopFailure(ctx, pod, actor.KeptPodTop(s.deps.Sandbox, pod.ID))
 			return st, err
 		}
 	case <-wait.Done():
@@ -1167,23 +1167,34 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 	default:
 		st = model.PodVMStatus{}
 	}
+	if err != nil && serr != nil && !errors.Is(serr, sandbox.ErrForeignInstance) {
+		serr = context.DeadlineExceeded // it tells nothing, not that the Pod is stopped
+	}
 	st = s.podVMStatusFrom(pod, st, serr)
 	st.Processes = nil // with the engine's PIDs, not those in the container
+	if err != nil && afterKill {
+		defer func(err error) { // also if nothing is kept of it, or the state is not known
+			if st.ProcessesError == "" {
+				st.ProcessesError = topFailureText(err)
+			}
+		}(err)
+		s.logTopFailure(ctx, pod, actor.KeptPodTop(s.deps.Sandbox, pod.ID))
+	}
 	switch {
 	case st.State == "locked" || st.Locked:
 		actor.ForgetPodTop(s.deps.Sandbox, pod.ID)
 	case st.State == model.PodStateUnknown || st.State == "reaped":
-	case err != nil:
-		actor.KeptPodTop(s.deps.Sandbox, pod.ID)
+	case err != nil && !afterKill:
+		s.logTopFailure(ctx, pod, actor.KeptPodTop(s.deps.Sandbox, pod.ID))
 		return st, err
 	default:
-		s.fillLastTop(pod, &st)
+		s.fillLastTop(ctx, pod, &st)
 	}
 	return st, nil
 }
 
 // fillLastTop puts what is kept of the processes of pod into st, while newer ones are gathered.
-func (s *Server) fillLastTop(pod model.Pod, st *model.PodVMStatus) {
+func (s *Server) fillLastTop(ctx context.Context, pod model.Pod, st *model.PodVMStatus) {
 	st.ProcessesPending = true
 	last := actor.KeptPodTop(s.deps.Sandbox, pod.ID)
 	if last.Has && last.Status.ContainerID == st.ContainerID {
@@ -1193,18 +1204,15 @@ func (s *Server) fillLastTop(pod model.Pod, st *model.PodVMStatus) {
 	if last.Err == nil {
 		return
 	}
-	st.ProcessesError, st.ProcessesErrorAgeSec = last.Err.Error(), last.ErrAge.Seconds()
-	if errors.Is(last.Err, context.DeadlineExceeded) {
-		st.ProcessesError = "the processes could not be listed in time"
+	st.ProcessesError, st.ProcessesErrorAgeSec = topFailureText(last.Err), last.ErrAge.Seconds()
+	s.logTopFailure(ctx, pod, last)
+}
+
+func topFailureText(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "the processes could not be listed in time"
 	}
-	if !last.NewErr {
-		return
-	}
-	if s.deps.Logs != nil {
-		s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "sandbox", Message: "Operation failed", Details: last.Err.Error()})
-	} else {
-		log.Printf("ratchet [ERROR] sandbox: %s", last.Err)
-	}
+	return err.Error()
 }
 
 // podVMStatusesSoon is podVMStatusSoon of each of pods, which together take no longer.
@@ -2459,6 +2467,7 @@ func (s *Server) deletePodAndResources(ctx context.Context, pod model.Pod, may f
 	if s.deps.Sandbox != nil {
 		actor.ForgetPodTop(s.deps.Sandbox, pod.ID)
 	}
+	s.topFailures.forget(pod.ID)
 	s.podPronMu.Lock()
 	delete(s.podPronSynced, pod.ID)
 	s.podPronMu.Unlock()
@@ -2564,7 +2573,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.podTopSoon(r.Context(), pod, false)
 	if err != nil {
-		s.writeOperationError(w, r, "sandbox", err)
+		s.writeFailure(w, err, "sandbox", "Operation failed", true) // podTopSoon logged it
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -2687,18 +2696,14 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
 		return
 	}
-	st, err := s.podTopSoon(r.Context(), pod, true)
-	if err != nil {
-		writeError(w, conflictStatus(err, http.StatusBadRequest), err.Error())
-		return
-	}
+	st, _ := s.podTopSoon(r.Context(), pod, true)
 	if s.deps.Hub != nil && st.State != model.PodStateUnknown {
 		told := st
 		if st.ProcessesPending { // what is only of this answer, and a list from before the kill
 			told.Processes, told.ProcessesPending, told.ProcessesAgeSec = nil, false, 0
 			told.ProcessesBeforeKill, told.ProcessesFromEngine = false, false
-			told.ProcessesError, told.ProcessesErrorAgeSec = "", 0
 		}
+		told.ProcessesError, told.ProcessesErrorAgeSec = "", 0
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: told})
 	}
 	writeJSON(w, http.StatusOK, st)
