@@ -218,7 +218,7 @@ func TestRemovedContainerIsLookedFor(t *testing.T) {
 			if (err == nil) != tc.gone || errors.Is(err, ErrNotFound) || int(looks.Load()) != tc.looks {
 				t.Errorf("%v after %d looks, want gone %v after %d", err, looks.Load(), tc.gone, tc.looks)
 			}
-			if err != nil && !strings.Contains(err.Error(), "862f") {
+			if err != nil && !strings.Contains(err.Error(), "HTTP 500") || err != nil && !strings.Contains(err.Error(), "862f") {
 				t.Errorf("the answer to the removal is lost: %v", err)
 			}
 		})

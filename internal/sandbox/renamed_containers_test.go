@@ -35,8 +35,10 @@ func (c *collision) removeTheirs() {
 		if !strings.HasPrefix(name, "ratchet-") {
 			return false
 		}
-		delete(c.f.byID, c.f.containers[name].id)
-		delete(c.f.containers, name)
+		if ct := c.f.containers[name]; ct != nil {
+			delete(c.f.byID, ct.id)
+			delete(c.f.containers, name)
+		}
 		return true
 	})
 }

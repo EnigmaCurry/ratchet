@@ -5661,8 +5661,10 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// Only for a Pod that is locked that goes on if the engine does not say
 	// whose the helper is.
 	locked, _ := m.podLockState(pod)
-	if pod.Encrypted {
-		m.detachEncryptedWorkspace(ctx, pod, locked)
+	// Renamed helpers wait for removeOwnContainersLocked: a lock has asked for
+	// them before (DetachEncryptedWorkspace), and nothing may wait for them here.
+	if m.detaching(pod) {
+		_ = m.unmountNamedCryptHelper(ctx, pod, locked)
 	}
 	ps := m.getPodState(podKey(pod))
 	m.AbortPodMonitors(pod, "")
@@ -5681,13 +5683,15 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// and the error of that is returned.
 	var mounted error
 	if pod.Encrypted {
-		mounted = m.unmountCryptHelper(ctx, pod, locked)
-		if errors.Is(mounted, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
+		if mounted = m.unmountNamedCryptHelper(ctx, pod, locked); errors.Is(mounted, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
 			return mounted
 		}
 	}
 	foreign, left, err := m.removeOwnContainersLocked(ctx, ps, pod)
 	if err != nil {
+		if mounted != nil && !m.cryptHelperGone(ctx, pod) {
+			err = errors.Join(err, mounted)
+		}
 		return err
 	}
 	foreign = foreignOnly(foreign, kindPodContainer) // a crypt helper's is in mounted, or in nobody's way
@@ -5715,20 +5719,39 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 // delete). It forgets the Pod container, unless that can still be there, which is err. left is
 // that another of the Pod's containers can be: a renamed crypt helper, a sidecar if nobody
 // knows whose it is, or any, because the engine does not list them. foreign is that another
-// instance's container has a name of the Pod's, though the Pod's own container is gone. ctx is a
-// removalContext. Caller must hold ps.mu.
+// instance's container has a name of the Pod's, though the Pod's own container is gone.
+//
+// What is known without the labels goes first, then renamed Pod containers, then renamed
+// helpers: the engine can hang on those, and that must not keep the Pod container running.
+// An engine that does not remove a container that another one has joined (Podman) is asked again
+// after them. ctx is a removalContext. Caller must hold ps.mu.
 func (m *SandboxManager) removeOwnContainersLocked(ctx context.Context, ps *podState, pod model.Pod) (foreign, left, err error) {
+	var ids []string // of Pod containers
+	var rerr, sidecar error
+	remove := func(own labelledContainers) {
+		ids = m.podContainerIDs(ps, pod, slices.Concat(ids, own.pods)...)
+		rerr = m.removePodContainersLocked(ctx, ps, pod, own.pods...)
+		sidecar = m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod))
+		for _, id := range own.sidecars {
+			if serr := m.removeOwnedContainer(ctx, kindFirewall, id); errors.Is(serr, errOwnerUnknown) && !m.containerGone(ctx, id) {
+				sidecar = errors.Join(sidecar, serr)
+			}
+		}
+	}
+	remove(labelledContainers{})
 	own, lerr := m.ownLabelledContainers(ctx, pod)
 	if lerr != nil {
 		left = fmt.Errorf("sandbox: list the Pod's containers: %w", lerr)
 	}
-	for _, id := range own.renamedHelpers { // the helpers first, see removePodContainersLocked
-		if herr := m.removeOwnedContainer(ctx, kindCryptHelper, id); herr != nil && !m.containerGone(ctx, id) {
-			left = errors.Join(left, herr)
+	if len(own.pods)+len(own.sidecars) > 0 {
+		remove(own)
+	}
+	if len(own.renamedHelpers) > 0 {
+		left = errors.Join(left, m.removeRenamedCryptHelpers(ctx, pod, own.renamedHelpers))
+		if rerr != nil {
+			remove(own)
 		}
 	}
-	ids := m.podContainerIDs(ps, pod, own.pods...)
-	rerr := m.removePodContainersLocked(ctx, ps, pod, own.pods...)
 	// A container removal racing an exec session can make Podman
 	// answer the removal with an error even though the container is
 	// gone, sometimes with a body that does not name the missing
@@ -5742,13 +5765,7 @@ func (m *SandboxManager) removeOwnContainersLocked(ctx context.Context, ps *podS
 	} else {
 		err = errors.Join(left, rerr)
 	}
-	left = errors.Join(left, m.sidecarLeftLocked(ctx, pod, m.removePodFirewallLocked(ctx, ps, pod)))
-	for _, id := range own.sidecars { // by now only the renamed ones are there
-		if serr := m.removeOwnedContainer(ctx, kindFirewall, id); errors.Is(serr, errOwnerUnknown) && !m.containerGone(ctx, id) {
-			left = errors.Join(left, serr)
-		}
-	}
-	return foreign, left, err
+	return foreign, errors.Join(left, sidecar), err
 }
 
 // foreignOnly is what of err, or of the errors joined in it, only says that a resource, of these
@@ -6088,8 +6105,8 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 	// A reset of an encrypted Pod stops its gocryptfs and detaches the
 	// workspace first, before waiting for ps.mu (whose holder may be stuck
 	// on the mount), so the plaintext is gone at once.
-	if pod.Encrypted {
-		m.detachEncryptedWorkspace(ctx, pod, false)
+	if m.detaching(pod) {
+		_ = m.unmountNamedCryptHelper(ctx, pod, false)
 	}
 	ps := m.getPodState(podKey(pod))
 	m.AbortPodMonitors(pod, "")
@@ -6109,8 +6126,10 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 	// Pod's is torn down, or, if it only has a name of the Pod's, before the
 	// volume is.
 	if pod.Encrypted {
-		if err := m.stopCryptHelperLocked(ctx, pod, false); errors.Is(err, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
+		if err := m.unmountNamedCryptHelper(ctx, pod, false); errors.Is(err, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
 			return err
+		} else if err != nil {
+			log.Printf("ratchet [WARN] %v", err)
 		}
 	}
 	vol := PodVolumeName(pod)
