@@ -128,12 +128,31 @@ func readInstanceID(path string) (string, error) {
 	return id, nil
 }
 
-// WithInstanceID returns c with the instance id that EnsureInstanceID gives for it. Every
-// command that makes, changes or removes something on the container engine takes its
-// configuration from here, as the server does, and stops on an error: without the id nothing
-// tells another instance's containers and volumes from its own.
+// WithInstanceID returns c with the instance id that EnsureInstanceID gives for it. It is for
+// the server; other commands use WithExistingInstanceID.
 func (c Config) WithInstanceID() (Config, error) {
 	id, err := EnsureInstanceID(c.DataDir, c.InstanceID)
+	if err != nil {
+		return c, err
+	}
+	c.InstanceID = id
+	return c, nil
+}
+
+// ErrNoInstanceID is a data directory without an instance id, and none configured: no server
+// has run with it.
+var ErrNoInstanceID = errors.New("config: no instance id")
+
+// WithExistingInstanceID returns c with the instance id that WithInstanceID gives the server,
+// but makes none: it fails with ErrNoInstanceID if there is none yet. Every command that
+// changes or removes something of the Pods on the container engine takes its configuration
+// from here, and stops on an error: without the id nothing tells another instance's
+// containers and volumes from its own, and with a new one its own would be another's.
+func (c Config) WithExistingInstanceID() (Config, error) {
+	id, err := ReadInstanceID(c.DataDir, c.InstanceID)
+	if err == nil && id == "" {
+		err = fmt.Errorf("%w in %q", ErrNoInstanceID, c.DataDir)
+	}
 	if err != nil {
 		return c, err
 	}

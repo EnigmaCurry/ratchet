@@ -28,6 +28,7 @@ var emptyEngine http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) 
 // vault-reset says to restart a running server if it has deleted encrypted Pods.
 func TestVaultResetSaysToRestart(t *testing.T) {
 	cfg := fidoConfig(t)
+	t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
 	engine := httptest.NewServer(emptyEngine)
 	defer engine.Close()
 	t.Setenv("RATCHET_DOCKER_HOST", engine.URL) // comes before all others
@@ -95,6 +96,7 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stuck = "stuck"
 			fidoConfig(t)
+			t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
 			t.Setenv("RATCHET_DOCKER_HOST", tc.host)
 			cfg := config.FromEnv()
 			if cfg.DockerHost != tc.host {
@@ -168,6 +170,7 @@ func TestVaultResetKeepsPodsItCannotRemove(t *testing.T) {
 // "still there", and the next one finishes it.
 func TestVaultResetSaysWhatIsLeftOfAPod(t *testing.T) {
 	cfg := fidoConfig(t)
+	t.Setenv("RATCHET_INSTANCE_ID", "inst-a")
 	engine := httptest.NewServer(emptyEngine)
 	defer engine.Close()
 	t.Setenv("RATCHET_DOCKER_HOST", engine.URL)

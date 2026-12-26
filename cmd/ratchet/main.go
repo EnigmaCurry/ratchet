@@ -631,6 +631,20 @@ func runVaultReset(args []string) int {
 		}
 	}
 
+	if len(encPods) > 0 {
+		cfg, err = cfg.WithExistingInstanceID()
+		if errors.Is(err, config.ErrNoInstanceID) {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: the data directory %q has no instance id: no Ratchet server has run with it, or it is the wrong one. "+
+				"So this command cannot tell the containers and volumes of its %d encrypted Pod(s) from those of another Ratchet on the same engine. Nothing was changed.\n"+
+				"Start the server once with these settings, or set RATCHET_DATA_DIR to the server's data directory, and run this again.\n", cfg.DataDir, len(encPods))
+			return 1
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: instance id: %v\nNothing was changed: without its id, this command cannot tell its own containers and volumes from those of another Ratchet on the same engine.\n", err)
+			return 1
+		}
+	}
+
 	scopeLabel := "ALL users"
 	if targetUser != "" {
 		scopeLabel = fmt.Sprintf("user %q", targetUser)
@@ -656,10 +670,6 @@ func runVaultReset(args []string) int {
 	}
 
 	if len(encPods) > 0 {
-		if cfg, err = cfg.WithInstanceID(); err != nil {
-			fmt.Fprintf(os.Stderr, "ratchet vault-reset: instance id: %v\nNothing was changed: without its id, the containers and volumes of another Ratchet on the same engine could be taken for those of this one.\n", err)
-			return 1
-		}
 		// Without its row, nothing would remove what is left of a Pod: one whose
 		// containers or volume can still be there stays, with the keys that open it.
 		deleted := 0

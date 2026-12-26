@@ -966,8 +966,14 @@ Run it again when the cause is repaired.
 The command goes by the same instance id as the server (`RATCHET_INSTANCE_ID`, else
 `<data dir>/instance-id`), so run it with the server's settings. What another Ratchet has on the
 same container engine under the name of one of the Pods, as when the database is a copy of
-that one's, is left there and named in the output. If the id cannot be read or made, the
-command changes nothing and ends with status `1`.
+that one's, is left there and named in the output.
+
+The command makes no id. If there are encrypted Pods to delete and the data directory has no
+id, or one that cannot be read, it changes nothing and ends with status `1`: no server has run
+with that data directory, or it is the wrong one, so the command cannot tell the resources of
+this Ratchet from another's. Start the server once with these settings, or set
+`RATCHET_DATA_DIR` to the server's data directory, and run it again. With no encrypted Pods, it
+resets the keys without an id.
 
 ## Events left by a budget pause
 
