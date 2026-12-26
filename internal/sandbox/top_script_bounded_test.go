@@ -444,6 +444,13 @@ func TestTeardownWhileEarlierTopScriptRuns(t *testing.T) {
 	if d := time.Since(at); d > topAskLimit/2 {
 		t.Errorf("the reset waited %v", d)
 	}
+	h.f.mu.Lock()
+	h.f.createExecHook = func(cmd []string) {
+		if cmd[len(cmd)-1] == procTopScript {
+			t.Error("another script is begun in the container that is gone")
+		}
+	}
+	h.f.mu.Unlock()
 	release()
 	if got := <-list; got != "reaped <nil>" {
 		t.Error(got)
