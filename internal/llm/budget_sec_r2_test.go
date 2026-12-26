@@ -267,6 +267,7 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 	var storms sync.WaitGroup
 	stopStorm := make(chan struct{})
 	storms.Go(func() { storm(20, stopStorm) }) // each one also sends Bob back to look at his grant
+calls:
 	for i := 0; i < 5; i++ {
 		for _, call := range []struct {
 			who, userID, botID string
@@ -280,6 +281,7 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 			cancel()
 			if err != nil {
 				t.Errorf("%s call %d starved during Alice wake storm: %v", call.who, i, err)
+				break calls
 			}
 		}
 	}
@@ -292,6 +294,12 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 	<-waitersDone
 	if timedOut.Load() != 0 || canceled.Load() != numWaiters {
 		t.Errorf("expected all %d waiters canceled, got timedOut=%d canceled=%d", numWaiters, timedOut.Load(), canceled.Load())
+	}
+
+	if t.Failed() {
+		closeGateOnce()
+		wg.Wait()
+		return
 	}
 
 	// Being woken does not restart a waiter's time: the storm goes on until all have ended.
@@ -314,6 +322,56 @@ func TestR2_ThunderingHerdWakeStormLockOrderAndOwnerFairness(t *testing.T) {
 	}
 	if ownerHits.Load() != 5 || bobHits.Load() != 5 {
 		t.Errorf("owner=%d bob=%d, want 5/5", ownerHits.Load(), bobHits.Load())
+	}
+}
+
+// TestR2_WaitEndsInItsTime: a call that waits for budget alone gives up after the wait
+// timeout, not before it and not much later. If the machine stalls one wait, another is
+// timed; one that is too long by itself is so each time.
+func TestR2_WaitEndsInItsTime(t *testing.T) {
+	ctx := context.Background()
+	gate, entered := make(chan struct{}), make(chan struct{})
+	st, router, owner, alice, _, m, _ := setupBudgetFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		close(entered) // the only call that gets here
+		<-gate
+		writeSSEUsageResponse(w, "done", 100, 50, 0)
+	})
+	if _, err := st.UpdateLLMGrantBudget(ctx, owner.ID, m.ID, alice.ID, 1000, model.BudgetPeriodDay); err != nil {
+		t.Fatal(err)
+	}
+	target, err := router.ResolveBotModel(ctx, model.Pod{ID: "p", OwnerUserID: alice.ID}, model.Bot{ID: "b", PodID: "p"}, "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(ctx context.Context) error {
+		_, err := router.CompleteStream(ctx, model.ChatRequest{UserID: alice.ID, BotID: "b", Target: target, MaxTokens: 1000,
+			Messages: []model.ChatMessage{{Role: "user", Content: "hi"}}}, nil)
+		return err
+	}
+	var holder sync.WaitGroup
+	holder.Go(func() { _ = call(ctx) })
+	defer holder.Wait()
+	defer close(gate)
+	<-entered
+
+	const wait = 500 * time.Millisecond
+	router.SetBudgetWaitTimeout(wait)
+	for try := 1; ; try++ {
+		wctx, cancel := context.WithTimeout(ctx, 4*wait)
+		at := time.Now()
+		err := call(wctx)
+		took := time.Since(at)
+		cancel()
+		inTime := errors.Is(err, model.ErrGrantBudgetExceeded)
+		if !inTime && !errors.Is(err, context.DeadlineExceeded) || inTime && took < wait {
+			t.Fatalf("a wait of %v ended after %v with %v", wait, took, err)
+		}
+		if inTime {
+			return
+		}
+		if try == 3 {
+			t.Fatalf("a wait of %v was not over after %v, %d times", wait, took, try)
+		}
 	}
 }
 
