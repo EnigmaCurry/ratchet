@@ -4821,7 +4821,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			removed = stays == nil
 		}
 		cancel()
-		if leave != nil { // since the check above, perhaps
+		// What is told from here on can be younger than the check above: access can have been
+		// lost since, also during a removal that failed, whose error is the Pod's too. A Pod
+		// that is gone has nobody to ask about, and nothing of the removal is told then.
+		if leave != nil || stays != nil && !s.podGone(pod.ID) {
 			readers = s.importReaders(pod.ID, pod.OwnerUserID, user)
 		}
 		if removed {
