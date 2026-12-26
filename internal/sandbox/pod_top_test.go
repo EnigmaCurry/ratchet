@@ -430,3 +430,43 @@ func TestTopScriptTellsItsPID(t *testing.T) {
 		t.Errorf("it told nothing: %q", out.head)
 	}
 }
+
+// TestOnlySelfLineTellsPID: another first line is no PID, also if it is a number.
+func TestOnlySelfLineTellsPID(t *testing.T) {
+	for line, want := range map[string]int{"SELF\t40\n": 40, "40\n": 0, "\t40\n": 0, "SELF 40\n": 0, "PROC\t40\n": 0, "SELF\tx\n": 0} {
+		ex := &topExec{told: make(chan struct{})}
+		_, _ = ex.Write([]byte(line))
+		<-ex.told
+		if in := ex.in(map[string]bool{"40": true}); ex.self != want || (in == "40") != (want == 40) {
+			t.Errorf("%q: %d, in the list as %q", line, ex.self, in)
+		}
+	}
+}
+
+// TestSilentTopScriptHoldsUpLittle: a status waits only shortly for a script that does not tell
+// its PID, while another process has its text.
+func TestSilentTopScriptHoldsUpLittle(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("silent")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	c := f.containers[PodContainerName(pod)]
+	c.procs = append(c.procs, &fakeProc{pid: 41, cmd: "a copy: " + procTopScriptMark, running: true})
+	f.mu.Unlock()
+	running, hold := make(chan struct{}, 1), make(chan struct{})
+	slowTopScript(f, running, hold)
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = m.PodTop(ctx, pod) }()
+	defer func() { close(hold); <-done }()
+	<-running
+	at := time.Now()
+	if st, err := m.PodStatus(ctx, pod); err != nil || st.UserProcs != 1 {
+		t.Errorf("%+v, %v", st, err)
+	}
+	if d := time.Since(at); d > 800*time.Millisecond {
+		t.Errorf("the status took %v", d)
+	}
+}

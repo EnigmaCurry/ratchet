@@ -15,8 +15,21 @@ const code = [
   slice("function isPodPreviewPodSleeping(", "function parsePodPreviewZoom("),
 ].join("\n");
 
+const esc = vm.runInNewContext(`${slice("const ESC_MAP = ", "function num(")}; esc`);
+
+// element is one with the innerHTML of a browser, which has quotes in a text as they are.
+function element() {
+  let html = "";
+  const unquoted = (text) => text.replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'");
+  return {
+    get innerHTML() { return html; },
+    set innerHTML(to) { html = to.replace(/(^|>)[^<]+/g, unquoted); },
+    get textContent() { return unquoted(html.replace(/<[^>]*>/g, "")).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"); },
+  };
+}
+
 function page(pods = [], more = "") {
-  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc: String, escAttr: String, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
+  const p = { state: { pods }, timers: [], told: [], list: [], setTimeout: (f) => p.timers.push(f), api: async () => p.list, esc, escAttr: esc, fmtRelativeUntil: String, fmtCPU: String, fmtBytes: String };
   for (const name of ["RUNNING", "IDLE", "LOCKED", "UNLOCKED"]) p[`POD_${name}_EMOJI`] = name;
   p.handlePodVMStatus = (ev) => {
     p.told.push(ev);
@@ -112,7 +125,7 @@ function open(status, { live = true, tab = false } = {}) {
   const p = page([pod], "0");
   const els = {};
   const cells = [];
-  for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = { innerHTML: "" };
+  for (const id of ["gauges", "live", "note", "tbody"]) els[`#pod-top-${id}`] = element();
   const pane = { dataset: {} };
   const root = { querySelector: (sel) => (tab && (!sel.includes("[data-last-known]") || pane.dataset.lastKnown) ? pane : null) };
   Object.assign(p, {
@@ -459,4 +472,172 @@ test("nothing can be killed from a list of the engine, and the page says why", a
   }
   await p.ask({ ...ACTIVE, container_id: "c1" });
   assert.match(p.els["#pod-top-tbody"].innerHTML, /kill-pod-pid/);
+});
+
+test("a failure is worded the same however the page hears of it, and the list beside it has its age", async () => {
+  const p = open({ state: "active" });
+  const note = () => p.els["#pod-top-note"].innerHTML;
+  const api = p.api;
+  const fails = async () => {
+    p.api = async () => { throw new Error("docker exec: cannot start"); };
+    await p.fetchPodTop("p");
+    p.api = api;
+  };
+  const none = open(undefined);
+  none.api = async () => { throw new Error("docker exec: cannot start"); };
+  await none.fetchPodTop("p");
+  assert.match(none.els["#pod-top-note"].innerHTML, />Could not gather the processes: docker exec: cannot start</, "nothing is known at all");
+  await p.ask(BUSY);
+  await fails();
+  const once = note();
+  assert.match(once, />Could not gather the processes: docker exec: cannot start</);
+  await p.ask({ ...BUSY, processes_error: "docker exec: cannot start", processes_error_age_seconds: 1 });
+  assert.equal(note(), once);
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  p.podTop.vm.processes_at -= 7000;
+  await fails();
+  assert.match(note(), /cannot start · gathering… \(list 7 s old\)/);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /tmux/);
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  assert.equal(note(), "");
+  const tab = open({ state: "active" }, { live: false, tab: true });
+  tab.api = async () => { throw new Error("docker exec: cannot start"); };
+  await tab.loadPodVMPane("p", tab.$("#modal-root"));
+  assert.match(tab.pane.innerHTML, />Could not gather the processes: docker exec: cannot start</);
+});
+
+test("a paused live top gets one list from after a kill by itself", async () => {
+  const old = { ...LIST, processes_age_seconds: 1, processes_before_kill: true };
+  const fresh = { state: "active", container_id: "c1", processes: [{ pid: 8, command: "vim" }] };
+  const settle = () => new Promise((r) => setTimeout(r));
+  const start = async (paused, answers) => {
+    const p = open({ state: "active" });
+    await p.ask({ ...ACTIVE, container_id: "c1" });
+    p.podTop.paused = paused;
+    p.asked = 0;
+    p.api = async (url, opts) => {
+      if (opts) return old;
+      p.asked++;
+      const answer = answers.shift();
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    await p.killPodPid({ dataset: { podId: "p" } }, "7", "TERM");
+    await settle();
+    return p;
+  };
+  const p = await start(true, [old, fresh]);
+  assert.equal(p.asked, 1);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /TERM sent, waiting for a fresh list/);
+  assert.equal(p.timers.length, 1);
+  p.timers[0]();
+  await settle();
+  assert.equal(p.asked, 2);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /vim/);
+  assert.doesNotMatch(p.els["#pod-top-tbody"].innerHTML, /sent, waiting/);
+  assert.match(p.els["#pod-top-live"].innerHTML, /Paused/);
+  assert.equal(p.timers.length, 1, "then no more");
+
+  assert.equal((await start(false, [])).asked, 0, "the polling does it");
+  for (const fails of [new Error("cannot start"), { ...old, processes_error: "cannot start", processes_error_age_seconds: 0 }]) {
+    const q = await start(true, [fails]);
+    assert.equal(q.asked, 1);
+    assert.equal(q.timers.length, 0, "a failure ends it");
+    assert.match(q.els["#pod-top-note"].innerHTML, /cannot start/);
+  }
+  const r = await start(true, [old]);
+  r.podTop.podId = null; // closed
+  r.timers[0]();
+  await settle();
+  assert.equal(r.asked, 1);
+});
+
+test("a failure with quotes in its text leaves the age of the list there", async () => {
+  const p = open({ state: "active" });
+  const why = `exec: "bash" can't <start> & "go"`;
+  const api = p.api;
+  p.api = async () => { throw new Error(why); };
+  const note = () => p.els["#pod-top-note"].textContent;
+  await p.fetchPodTop("p");
+  assert.equal(note(), `Could not gather the processes: ${why}`);
+  p.api = api;
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  p.podTop.vm.processes_at -= 7000;
+  p.api = async () => { throw new Error(why); };
+  await p.fetchPodTop("p");
+  assert.equal(note(), `Could not gather the processes: ${why} · gathering… (list 7 s old)`);
+  const locked = open({ state: "locked", locked: true });
+  await locked.ask({ state: "locked", locked: true });
+  locked.api = async () => { throw new Error(why); };
+  await locked.fetchPodTop("p");
+  assert.equal(locked.els["#pod-top-note"].textContent, `Could not gather the processes: ${why}`, "where no list is shown");
+});
+
+// killing is a page with a paused live top that has a list of the Pod. p.kill sends a signal,
+// p.next has the page sleep until it asks again, sec seconds later. p.asked has the Pods asked for.
+async function killing(answer) {
+  const old = { ...LIST, processes_age_seconds: 1, processes_before_kill: true };
+  const p = open({ state: "active" });
+  const settle = () => new Promise((r) => setTimeout(r));
+  let skew = 0;
+  p.Date = class extends Date { static now() { return Date.now() + skew; } };
+  await p.ask({ ...ACTIVE, container_id: "c1" });
+  p.podTop.paused = true;
+  p.asked = [];
+  p.answer = answer || old;
+  p.api = async (url, opts) => {
+    if (opts) return old;
+    p.asked.push(url.split("/")[3]);
+    return p.answer;
+  };
+  p.old = old;
+  p.kill = async (podId = "p") => { await p.killPodPid({ dataset: { podId } }, "7", "TERM"); await settle(); };
+  p.next = async (sec) => { skew += sec * 1000; for (const f of p.timers.splice(0)) f(); await settle(); };
+  return p;
+}
+
+test("a paused live top gets its list after a kill also while that of another Pod had none", async () => {
+  const p = await killing();
+  p.state.pods.push({ id: "q", vm_status: { state: "active" } });
+  await p.kill("p");
+  assert.deepEqual(p.asked, ["p"]);
+  Object.assign(p.podTop, { podId: "q", vm: { ...ACTIVE, container_id: "c1" } });
+  await p.kill("q");
+  assert.deepEqual(p.asked, ["p", "q"]);
+  await p.next(1);
+  assert.deepEqual(p.asked, ["p", "q", "q"], "that of p has ended");
+  p.answer = { state: "active", container_id: "c1", processes: [{ pid: 8, command: "vim" }] };
+  await p.next(1);
+  assert.match(p.els["#pod-top-tbody"].innerHTML, /vim/);
+  assert.equal(p.timers.length, 0);
+});
+
+test("a paused live top asks for a list after a kill for a minute, one request at a time", async () => {
+  const p = await killing();
+  await p.kill();
+  await p.next(50);
+  assert.equal(p.asked.length, 2);
+  await p.kill();
+  assert.equal(p.asked.length, 2, "one asks already");
+  assert.equal(p.timers.length, 1);
+  await p.next(20);
+  assert.equal(p.asked.length, 3, "the minute is that of the last kill");
+  await p.next(35);
+  assert.equal(p.asked.length, 4);
+  await p.next(10);
+  assert.equal(p.asked.length, 4, "it is over");
+  assert.equal(p.timers.length, 0);
+  await p.kill();
+  assert.equal(p.asked.length, 5, "a kill begins another");
+});
+
+test("a failure from before a kill does not end the asking after it", async () => {
+  const p = await killing();
+  p.answer = { ...p.old, processes_error: "an old one", processes_error_age_seconds: 30 };
+  await p.kill();
+  assert.equal(p.timers.length, 1);
+  p.answer = { ...p.old, processes_error: "a new one", processes_error_age_seconds: 0 };
+  await p.next(1);
+  assert.equal(p.asked.length, 2);
+  assert.equal(p.timers.length, 0);
 });

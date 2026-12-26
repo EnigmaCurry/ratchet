@@ -6934,8 +6934,8 @@ type topExec struct {
 }
 
 // topSelfWait is how long a list of processes waits for a script that has just begun to tell
-// its PID.
-const topSelfWait = time.Second
+// its PID. ps.mu is held meanwhile, and PodStatus is to answer within 2 s also behind another.
+const topSelfWait = 300 * time.Millisecond
 
 // Write gets the output of the script, whose first line has its PID.
 func (ex *topExec) Write(p []byte) (int, error) {
@@ -6947,8 +6947,9 @@ func (ex *topExec) Write(p []byte) (int, error) {
 	default:
 		ex.head = append(ex.head, p[:min(len(p), cap(ex.head)-len(ex.head))]...)
 		if line, _, ok := bytes.Cut(ex.head, []byte("\n")); ok {
-			pid, _ := strings.CutPrefix(string(line), "SELF\t")
-			ex.self, _ = strconv.Atoi(pid)
+			if pid, ok := strings.CutPrefix(string(line), "SELF\t"); ok {
+				ex.self, _ = strconv.Atoi(pid)
+			}
 			close(ex.told)
 		}
 	}
