@@ -268,19 +268,23 @@ func (m *SandboxManager) cryptHelperGone(ctx context.Context, pod model.Pod) boo
 }
 
 // anothersHelperJoined reports whether the container that has the name of pod's crypt helper has
-// joined a container of this instance, or that this is not known. One of another instance
-// then keeps the engine from removing that.
-func (m *SandboxManager) anothersHelperJoined(ctx context.Context, pod model.Pod) bool {
-	helper, err := m.docker.InspectContainer(ctx, PodCryptHelperName(pod))
+// joined a container of this instance. One of another instance then keeps the engine from
+// removing that. err is that the engine does not say (askOwner).
+func (m *SandboxManager) anothersHelperJoined(ctx context.Context, pod model.Pod) (joined bool, err error) {
+	name := PodCryptHelperName(pod)
+	helper, err := askOwner(ctx, m.docker.InspectContainer, name)
 	if err != nil {
-		return !errors.Is(err, ErrNotFound)
+		return false, lookFailed(kindCryptHelper, name, err)
 	}
 	id, joined := strings.CutPrefix(helper.HostConfig.PidMode, "container:")
 	if !joined {
-		return false
+		return false, nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, id)
-	return err == nil && m.foreignResource(kindPodContainer, id, insp.Config.Labels) == nil || err != nil && !errors.Is(err, ErrNotFound)
+	insp, err := askOwner(ctx, m.docker.InspectContainer, id)
+	if err != nil {
+		return false, lookFailed("container", id, err)
+	}
+	return m.foreignResource(kindPodContainer, id, insp.Config.Labels) == nil, nil
 }
 
 // containerGone reports whether the engine says that it has no container with this name or id.

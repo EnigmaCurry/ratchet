@@ -246,6 +246,97 @@ func TestRenamedHelpersFailOneByOne(t *testing.T) {
 	}
 }
 
+// Another instance's helper has the name of ours, and the engine then fails to say whether it has
+// joined our container: what is left of ours is in the error, not only that name, so
+// that a lock is tried again.
+func TestResetsWithUnknownForeignHelper(t *testing.T) {
+	ctx := context.Background()
+	for op, run := range ends {
+		for from := 1; from <= 8; from++ {
+			for _, count := range []int{1, 1000} {
+				c := newCollision(t, "helper")
+				if op == "lock" {
+					c.lock(c.m)
+				}
+				looks := 0
+				c.hook(func(method, path string) int {
+					if method == http.MethodGet && path == "/containers/"+PodCryptHelperName(c.pod)+"/json" {
+						if looks++; looks >= from && looks < from+count {
+							return http.StatusInternalServerError
+						}
+					}
+					return 0
+				})
+				err := run(ctx, c.m, c.pod)
+				onlyForeign := err == nil || foreignOnly(err) != nil && err.Error() == foreignOnly(err).Error()
+				c.f.mu.Lock()
+				left := c.f.byID[c.own["pod"]] != nil || c.f.byID[c.own["sidecar"]] != nil || c.f.byID[c.own["helper"]] != nil
+				c.f.mu.Unlock()
+				if left && onlyForeign {
+					t.Errorf("%s, %d looks from the %dth on fail: ours is left, but the error is %v", op, count, from, err)
+				}
+				c.hook(nil)
+				// The one exception: a lock removes a helper of which nobody knows whose it is.
+				removed := op == "lock" && count > 1 && !c.f.has(PodCryptHelperName(c.pod))
+				if removed {
+					c.removeTheirs()
+				}
+				if err := run(ctx, c.m, c.pod); errors.Is(err, ErrForeignInstance) == removed || removed && err != nil {
+					t.Errorf("%s again: %v", op, err)
+				}
+				c.check(t, op+" again", true)
+			}
+		}
+	}
+}
+
+func TestAnothersHelperJoined(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		pidMode string // "ours", "theirs", "gone" or none
+		fails   string // the inspection of "helper" or "container"
+		joined  bool
+		unknown bool
+	}{
+		"ours":                {"ours", "", true, false},
+		"theirs":              {"theirs", "", false, false},
+		"one that is gone":    {"gone", "", false, false},
+		"none":                {"", "", false, false},
+		"helper unknown":      {"ours", "helper", false, true},
+		"container unknown":   {"ours", "container", false, true},
+		"no matter, not ours": {"", "container", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCollision(t, "helper")
+			c.f.mu.Lock()
+			helper := c.f.containers[PodCryptHelperName(c.pod)]
+			helper.pidMode = map[string]string{"ours": "container:" + c.own["pod"], "theirs": "container:" + c.f.containers["theirs-elsewhere"].id, "gone": "container:none"}[tc.pidMode]
+			c.f.mu.Unlock()
+			c.hook(func(_, path string) int {
+				if tc.fails == "helper" && strings.Contains(path, PodCryptHelperName(c.pod)) || tc.fails == "container" && strings.Contains(path, c.own["pod"]) {
+					return http.StatusInternalServerError
+				}
+				return 0
+			})
+			joined, err := c.m.anothersHelperJoined(ctx, c.pod)
+			if joined != tc.joined || (err != nil) != tc.unknown || errors.Is(err, ErrForeignInstance) || tc.unknown != errors.Is(err, errOwnerUnknown) {
+				t.Errorf("%v, %v", joined, err)
+			}
+			if !tc.unknown {
+				return
+			}
+			// A reset then ends nothing, and says why.
+			c.f.mu.Lock()
+			delete(c.f.byID, c.own["helper"]) // the unknown one is the only one
+			delete(c.f.containers, "renamed-helper")
+			c.f.mu.Unlock()
+			if err := c.m.ResetPodVM(ctx, c.pod); err == nil || foreignOnly(err) != nil && err.Error() == foreignOnly(err).Error() {
+				t.Errorf("reset: %v", err)
+			}
+		})
+	}
+}
+
 // Everything that a reset leaves is in its error, whatever else is.
 func TestResetNamesAllThatIsLeft(t *testing.T) {
 	ctx := context.Background()

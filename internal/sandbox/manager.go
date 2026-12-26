@@ -5683,8 +5683,10 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	// and the error of that is returned.
 	var mounted error
 	if pod.Encrypted {
-		if mounted = m.unmountNamedCryptHelper(ctx, pod, locked); errors.Is(mounted, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
-			return mounted
+		if mounted = m.unmountNamedCryptHelper(ctx, pod, locked); errors.Is(mounted, ErrForeignInstance) {
+			if joined, jerr := m.anothersHelperJoined(ctx, pod); joined || jerr != nil {
+				return errors.Join(mounted, jerr) // jerr is not only another instance's: a lock is tried again
+			}
 		}
 	}
 	foreign, left, err := m.removeOwnContainersLocked(ctx, ps, pod)
@@ -6126,8 +6128,10 @@ func (m *SandboxManager) RecreatePodWorkspace(client context.Context, pod model.
 	// Pod's is torn down, or, if it only has a name of the Pod's, before the
 	// volume is.
 	if pod.Encrypted {
-		if err := m.unmountNamedCryptHelper(ctx, pod, false); errors.Is(err, ErrForeignInstance) && m.anothersHelperJoined(ctx, pod) {
-			return err
+		if err := m.unmountNamedCryptHelper(ctx, pod, false); errors.Is(err, ErrForeignInstance) {
+			if joined, jerr := m.anothersHelperJoined(ctx, pod); joined || jerr != nil {
+				return errors.Join(err, jerr)
+			}
 		} else if err != nil {
 			log.Printf("ratchet [WARN] %v", err)
 		}
