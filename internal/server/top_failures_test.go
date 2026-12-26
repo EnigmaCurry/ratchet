@@ -146,7 +146,7 @@ func TestLongTopFailure(t *testing.T) {
 		began := time.Now()
 		_, first := f.due("p", long+"a")
 		notes, second := f.due("p", long+"b")
-		if took := time.Since(began); took > 100*time.Millisecond {
+		if took := time.Since(began); took > time.Second { // a few ms, some 100 with -race, and 9 s of the whole text
 			t.Errorf("%s: %v", part, took)
 		}
 		if !first || second || notes.full || f.of["p"].kept[0].more != 1 {

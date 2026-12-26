@@ -119,9 +119,20 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 			}
 		}
 	}
+	save := func(when string) {
+		t.Helper()
+		events := len(env.hub.events())
+		env.put("/api/pods/plain", `{"display_name":"x"}`)
+		for _, ev := range env.hub.events()[events:] {
+			if ev.Type == "pod_vm_status" {
+				t.Errorf("%s: the save tells %+v", when, ev.Payload)
+			}
+		}
+	}
 	check("it answers", "reaped", "")
 	env.sb.statusErr = errors.New("the engine refused") // as in the answer to /top
 	check("it fails", "unknown", "the sandbox did not answer in time")
+	save("it fails")
 	env.sb.statusErr = foreignErr()
 	check("another instance has it", "reaped", foreignErr().Error())
 	env.sb.statusErr = nil
@@ -134,17 +145,5 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 			t.Errorf("the top of %s: %+v %v", id, st, err)
 		}
 	}
-	save := func(when string) {
-		t.Helper()
-		events := len(env.hub.events())
-		env.put("/api/pods/plain", `{"display_name":"x"}`)
-		for _, ev := range env.hub.events()[events:] {
-			if ev.Type == "pod_vm_status" {
-				t.Errorf("%s: the save tells %+v", when, ev.Payload)
-			}
-		}
-	}
 	save("it gives up")
-	env.sb.onStatus, env.sb.statusErr = nil, errors.New("the engine refused")
-	save("it fails")
 }
