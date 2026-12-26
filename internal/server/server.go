@@ -4804,11 +4804,13 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		may = nil // it is nobody's any more
 	} // else ErrPodDeleted says only that a delete was begun: it can fail, and the Pod stays
 	removed := false
+	var stays error // why the removal failed
 	if held, _ := s.podImports.Load(pod.ID); rollbackOnErr && leave == nil && held == turn {
 		dctx, cancel := context.WithTimeout(context.Background(), importRollbackLimit)
 		// Asked before the bots end, and again after the wait for the Pod.
 		if may == nil || may(dctx) == nil {
-			removed = s.deletePodAndResources(dctx, pod, may) == nil
+			stays = s.deletePodAndResources(dctx, pod, may)
+			removed = stays == nil
 		}
 		cancel()
 		if leave != nil { // since the check above, perhaps
@@ -4830,8 +4832,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			why = "whether who began the restore may still do that could not be checked: " + leave.Error()
 		}
 		kept = " (The Pod was not removed: " + why + ".)" + kept
+	} else if stays != nil {
+		kept = " (The Pod could not be removed: " + stays.Error() + ".)" + kept
 	}
-	if errors.Is(err, model.ErrPodDeleted) && (leave == nil || s.podGone(pod.ID)) {
+	if (stays != nil || errors.Is(err, model.ErrPodDeleted)) && s.podGone(pod.ID) {
 		kept = ""
 	}
 	status, msg := http.StatusInternalServerError, err.Error()+kept

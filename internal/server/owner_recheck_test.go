@@ -337,3 +337,37 @@ func TestImportEndedByADeleteThatFailed(t *testing.T) {
 		}
 	}
 }
+
+// The same, and the removal of the Pod fails too, or none was asked for: the Pod is still there
+// with what the import stored, and both who began it and the owner are told so.
+func TestImportEndedByADeleteLeavesThePod(t *testing.T) {
+	for _, tc := range []struct {
+		query    string
+		lateErr  error
+		code     int
+		removals int
+	}{
+		{"?rollback_on_error=1", model.ErrPodDeleted, 409, 1},
+		{"?rollback_on_error=1", errors.New("bad file"), 500, 1},
+		{"", model.ErrPodDeleted, 409, 0},
+	} {
+		b := newBootAPI(t)
+		b.sb.gate, b.sb.lateErr, b.sb.removeErr = b.srv, tc.lateErr, errors.New("the engine is down")
+		_, owner, stop := b.hub.SubscribeClient("u-owner")
+		defer stop()
+		answer := string(b.do("owner", http.MethodPost, "/api/pods/p1/workspace/import"+tc.query, archive(`{"pod":{"env":{"K":"v"}}}`, map[string]string{"a": "a"}), tc.code))
+		if _, err := b.st.GetPod(t.Context(), "p1"); err != nil || b.sb.removals != tc.removals {
+			t.Errorf("%s, %v: the Pod: %v, removed %d times", tc.query, tc.lateErr, err, b.sb.removals)
+		}
+		ev := importEnds(owner)
+		if len(ev) != 1 || ev[0].Removed {
+			t.Fatalf("%s, %v: the owner's events %+v", tc.query, tc.lateErr, ev)
+		}
+		for _, text := range []string{answer, ev[0].Error} {
+			if !strings.Contains(text, tc.lateErr.Error()) || !strings.Contains(text, "environment variables") ||
+				strings.Contains(text, "The Pod could not be removed: the engine is down.") != (tc.removals > 0) {
+				t.Errorf("%s, %v: told %s", tc.query, tc.lateErr, text)
+			}
+		}
+	}
+}

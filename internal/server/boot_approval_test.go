@@ -47,6 +47,7 @@ type bootFakeSandbox struct {
 	importErr  error  // when set, the import fails with it at once
 	lateErr    error  // when set, it does so after the extraction
 	removals   int    // the containers and the volume were removed
+	removeErr  error  // of the removal
 	removing   func() // the wait for the Pod, before that
 }
 
@@ -62,6 +63,9 @@ func (f *bootFakeSandbox) DeletePodResources(ctx context.Context, pod model.Pod,
 
 func (f *bootFakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, volume bool) error {
 	f.removals++
+	if f.removeErr != nil {
+		return f.removeErr
+	}
 	return f.fakeSandbox.RemovePodResources(ctx, pod, volume)
 }
 
