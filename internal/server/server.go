@@ -2015,7 +2015,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if limitsFailed || errors.Is(err, model.ErrUserQuotaExceeded) || errors.Is(err, model.ErrLimitsNotApplied) {
-		s.writeLimitsError(w, r, u.ID, existing, err)
+		s.writeLimitsError(w, r, u.ID, existing, "", err)
 		return
 	}
 	if err != nil {
@@ -2079,9 +2079,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeLimitsError answers a change of a Pod's limits that failed at the engine or the quota.
-func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err error) {
+// before is what the answer says first; the log has only err.
+func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, before string, err error) {
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
-		writeError(w, http.StatusTooManyRequests, model.QuotaErrorText(err, userID))
+		writeError(w, http.StatusTooManyRequests, before+model.QuotaErrorText(err, userID))
 		return
 	}
 	if errors.Is(err, model.ErrLimitsNotApplied) { // the store is fine
@@ -2091,15 +2092,20 @@ func (s *Server) writeLimitsError(w http.ResponseWriter, r *http.Request, userID
 		} else {
 			log.Printf("ratchet [WARN] sandbox: pod %s: %v", pod.Slug, err)
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, before+err.Error())
 		return
 	}
-	s.writeOperationError(w, r, "sandbox", err)
+	s.writeOperationFailure(w, r, before, "sandbox", err)
 }
 
 // writeStoredLimitsError is writeLimitsError for limits that are stored. firewallErr is the
 // error of the firewall policy of the same request, if that was not applied either.
+// The other windows are shown what is stored.
 func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, userID string, pod model.Pod, err, firewallErr error) {
+	if s.deps.Hub != nil {
+		actor.SetQuotaCaps(r.Context(), s.deps.Sandbox, &pod)
+		s.publishPod(r.Context(), pod)
+	}
 	// The engine can have taken long, and its words are for the Pod's owner only.
 	if oerr := s.stillOwner(context.WithoutCancel(r.Context()), userID, pod.ID); oerr != nil {
 		var lost *accessLostError
@@ -2110,10 +2116,12 @@ func (s *Server) writeStoredLimitsError(w http.ResponseWriter, r *http.Request, 
 		}
 		return
 	}
+	before := "everything was saved, but the limits were not applied: "
 	if firewallErr != nil {
+		before = ""
 		err = fmt.Errorf("all but the firewall policy was saved, but the limits were not applied: %w; the firewall policy was not applied either: %v", err, firewallErr)
 	}
-	s.writeLimitsError(w, r, userID, pod, err)
+	s.writeLimitsError(w, r, userID, pod, before, err)
 }
 
 func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
@@ -2573,7 +2581,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.podTopSoon(r.Context(), pod, false)
 	if err != nil {
-		s.writeFailure(w, err, "sandbox", "Operation failed", true) // podTopSoon logged it
+		s.writeFailure(w, err, "", "sandbox", "Operation failed", true) // podTopSoon logged it
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -5956,7 +5964,7 @@ func writeGoneMeanwhile(w http.ResponseWriter, err error) {
 // writeStoreError answers a failed call of the store. A read or write that ended because
 // its request did is no fault, and is not logged.
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
-	s.writeFailure(w, err, "store", "Database error", errors.Is(err, context.Canceled))
+	s.writeFailure(w, err, "", "store", "Database error", errors.Is(err, context.Canceled))
 }
 
 // writeOperationError is writeStoreError, with the same answer, for a call that does more
@@ -5965,6 +5973,11 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 // come, so a call of it that was cancelled, or ran out of time, inside such an operation is
 // logged under source, if at all.
 func (s *Server) writeOperationError(w http.ResponseWriter, r *http.Request, source string, err error) {
+	s.writeOperationFailure(w, r, "", source, err)
+}
+
+// writeOperationFailure is writeOperationError, with before in front of the answer's text.
+func (s *Server) writeOperationFailure(w http.ResponseWriter, r *http.Request, before, source string, err error) {
 	message := "Operation failed"
 	if store.IsStoreError(err) {
 		source, message = "store", "Database error"
@@ -5972,42 +5985,43 @@ func (s *Server) writeOperationError(w http.ResponseWriter, r *http.Request, sou
 	// The engine's errors often have the reason only as text.
 	left := errors.Is(r.Context().Err(), context.Canceled) &&
 		(errors.Is(err, context.Canceled) || strings.Contains(err.Error(), context.Canceled.Error()))
-	s.writeFailure(w, err, source, message, left)
+	s.writeFailure(w, err, before, source, message, left)
 }
 
 // writeFailure answers err by what it is. One that is nothing known, and so a server fault,
-// is logged under source and message unless quiet.
-func (s *Server) writeFailure(w http.ResponseWriter, err error, source, message string, quiet bool) {
+// is logged under source and message unless quiet. The answer, not the log, has before in
+// front of the text.
+func (s *Server) writeFailure(w http.ResponseWriter, err error, before, source, message string, quiet bool) {
 	if errors.Is(err, sandbox.ErrForeignInstance) {
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, before+err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrPodLocked) {
-		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		writeError(w, http.StatusLocked, before+"Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
 		return
 	}
 	if errors.Is(err, model.ErrEncryptedPodsUnavailable) {
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, before+err.Error())
 		return
 	}
 	if errors.Is(err, secrets.ErrKeyUnavailable) {
-		writeError(w, http.StatusInternalServerError, "server secrets key unavailable — contact administrator")
+		writeError(w, http.StatusInternalServerError, before+"server secrets key unavailable — contact administrator")
 		return
 	}
 	if errors.Is(err, model.ErrUserQuotaExceeded) {
-		writeError(w, http.StatusTooManyRequests, err.Error())
+		writeError(w, http.StatusTooManyRequests, before+err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrBotArchived) {
-		writeError(w, http.StatusConflict, msgBotArchived)
+		writeError(w, http.StatusConflict, before+msgBotArchived)
 		return
 	}
 	if errors.Is(err, model.ErrBotEnding) || errors.Is(err, model.ErrPodDeleted) || errors.Is(err, model.ErrPodSlugFixed) {
-		writeError(w, http.StatusConflict, err.Error())
+		writeError(w, http.StatusConflict, before+err.Error())
 		return
 	}
 	if errors.Is(err, model.ErrPodImageNotApproved) {
-		writeError(w, http.StatusConflict, msgSandboxImageAwaiting)
+		writeError(w, http.StatusConflict, before+msgSandboxImageAwaiting)
 		return
 	}
 	if store.IsForeignKeyViolation(err) {
@@ -6016,7 +6030,7 @@ func (s *Server) writeFailure(w http.ResponseWriter, err error, source, message 
 	}
 	msg := err.Error()
 	if isNotFoundError(err) {
-		writeError(w, http.StatusNotFound, msg)
+		writeError(w, http.StatusNotFound, before+msg)
 		return
 	}
 	if !strings.HasPrefix(msg, "store:") {
@@ -6032,10 +6046,10 @@ func (s *Server) writeFailure(w http.ResponseWriter, err error, source, message 
 		} else {
 			log.Printf("ratchet [ERROR] %s: %s", source, msg)
 		}
-		writeError(w, http.StatusInternalServerError, msg)
+		writeError(w, http.StatusInternalServerError, before+msg)
 		return
 	}
-	writeError(w, http.StatusBadRequest, msg)
+	writeError(w, http.StatusBadRequest, before+msg)
 }
 
 // removePodDiskDirs deletes <BlobsDir>/<podID> and <DataDir>/media/<podID> for

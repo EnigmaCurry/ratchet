@@ -103,7 +103,7 @@ func (b *errorBench) request(method, path, body string) *httptest.ResponseRecord
 
 // TestLogNamesWhatFailed: an error of the engine, the actor or Matrix is not logged as one
 // of the database, a real one still is, and a client that left is none. The answer to the
-// user is the error's text in any case.
+// user is the error's text in any case, for limits that are stored after saying so.
 func TestLogNamesWhatFailed(t *testing.T) {
 	b, bot := newErrorBench(t)
 	broken := newBootAPI(t).st
@@ -111,11 +111,11 @@ func TestLogNamesWhatFailed(t *testing.T) {
 	_, closed := broken.ListPods(context.Background())
 	sqliteErr := sqliteError(t)
 
-	for _, site := range []struct{ source, method, path, body string }{
-		{"sandbox", "GET", "/api/pods/p1/top", ""},
-		{"actor", "POST", "/api/bots/" + bot.ID + "/messages", `{"content":"hello"}`},
-		{"matrix", "GET", "/api/account/matrix", ""},
-		{"sandbox", "PUT", "/api/pods/p1", `{"display_name":"One","cpu_limit":%d}`}, // stored, then not applied
+	for _, site := range []struct{ source, method, path, body, says string }{
+		{"sandbox", "GET", "/api/pods/p1/top", "", ""},
+		{"actor", "POST", "/api/bots/" + bot.ID + "/messages", `{"content":"hello"}`, ""},
+		{"matrix", "GET", "/api/account/matrix", "", ""},
+		{"sandbox", "PUT", "/api/pods/p1", `{"display_name":"One","cpu_limit":%d}`, "everything was saved, but the limits were not applied: "}, // stored, then not applied
 	} {
 		for i, tc := range []struct {
 			name   string
@@ -146,7 +146,7 @@ func TestLogNamesWhatFailed(t *testing.T) {
 			}
 			before := len(b.logs.List())
 			rec := b.request(site.method, site.path, body)
-			if want := fmt.Sprintf("{\"error\":%q}\n", tc.err.Error()); rec.Code != tc.code || rec.Body.String() != want {
+			if want := fmt.Sprintf("{\"error\":%q}\n", site.says+tc.err.Error()); rec.Code != tc.code || rec.Body.String() != want {
 				t.Errorf("%s %s, %s: %d %q, want %d %q", site.method, site.path, tc.name, rec.Code, rec.Body, tc.code, want)
 			}
 			entries := b.logs.List()
