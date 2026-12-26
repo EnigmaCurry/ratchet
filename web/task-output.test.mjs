@@ -133,7 +133,7 @@ for (const [where, render] of Object.entries(cards)) {
 }
 
 // Text that marked takes the square of its length for. Counted, not timed: how many characters it looked at.
-for (const [what, piece] of [["bold", "**a "], ["italic", "_a "], ["links", "![a]("], ["code", "`a"], ["bold that ends", "**a**"]]) {
+for (const [what, piece] of [["bold", "**a "], ["italic", "_a "], ["links", "![a]("], ["code", "`a"], ["bold that ends", "**a**"], ["bold in italic that does not end", "*a b**c "]]) {
   test(`many marks of one kind cost no more than the bound: ${what}`, () => {
     for (const size of [24000, 200000]) {
       const sb = load();
@@ -147,7 +147,7 @@ for (const [what, piece] of [["bold", "**a "], ["italic", "_a "], ["links", "![a
       const ms = performance.now() - t0;
       assert.ok(looked <= 3e6 + size + 1, `${size}: ${looked} characters looked at`);
       assert.ok(ms < 2500, `${size}: ${ms} ms`); // unbounded: 4 s for 24,000, minutes for 200,000
-      if (piece === "**a ") assert.equal(looked, 0, "a mark that nothing ends is looked for");
+      if (/^(\*\*a |_a |\*a b\*\*c )$/.test(piece)) assert.equal(looked, 0, "a mark that nothing ends is looked for");
       checkSafe(html, what);
       assert.equal(html.match(/a/g).length >= text.length / piece.length, true, "text is lost");
     }
@@ -172,6 +172,7 @@ const pasted = {
   "a log of 100 lines": lines(100, logLine),
   "a log of 5,000 lines": lines(5000, logLine),
   "300 lines of code": lines(300, (i) => `self._value_${i} = kwargs.get("_x", [i ** 2 for i in range(${i})]) or __import__`),
+  "3,000 lines of calls": lines(3000, (i) => `handlers[${i}](event, state)`),
   "a list of [ ] items": lines(1500, (i) => `[ ] item ${i} is_open`),
   "one long line of JSON": JSON.stringify(Array.from({ length: 600 }, (_, i) => ({ id_: i, user_name: "a_b", tags: ["x", ["y"]], note: "*" }))),
 };

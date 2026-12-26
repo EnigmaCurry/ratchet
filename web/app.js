@@ -2832,7 +2832,7 @@ function configureMarkdown() {
 // depth); MARKDOWN_INLINE_LIMIT for the rewriting. Past them marks stay as they
 // are written. Logs and code pasted without a fence stay far below.
 const MARKDOWN_SEARCH_LIMIT = 3e6;
-const MARKDOWN_INLINE_LIMIT = 5e8;
+const MARKDOWN_INLINE_LIMIT = 3e9;
 let markdownSearched = 0;
 let markdownInline = 0;
 let markdownParagraph = null; // what is noted of the text being read: {text, depth, runs, tildes}
@@ -2937,8 +2937,8 @@ function boundInlineText() {
       // Code, escapes, tags and links are hidden one by one.
       const hidden = Object.keys(this.tokens.links || {}).length ? /[`\\<[]/g : /[`\\<]|\]\(/g;
       cost = src.length * (src.match(hidden) || []).length;
-      // At each mark in a long word marked looks for an e-mail address up to its end.
-      for (const [word] of src.matchAll(/[\w.!#$%&'*+/=?`{|}~-]{200,}/g)) cost += word.length * (word.match(/[*_`~]/g) || []).length;
+      // At each mark in a long word marked looks for an e-mail address up to its end, which takes ten times as long.
+      for (const [word] of src.matchAll(/[\w.!#$%&'*+/=?`{|}~-]{200,}/g)) cost += 10 * word.length * (word.match(/[*_`~]/g) || []).length;
     }
     const depth = outer ? outer.depth + 1 : 0;
     markdownSearched += src.length * depth;
