@@ -132,6 +132,47 @@ for (const [where, render] of Object.entries(cards)) {
   }
 }
 
+// Text that marked takes the square of its length for. Counted, not timed: how many characters it looked at.
+for (const [what, piece] of [["bold", "**a "], ["italic", "_a "], ["links", "![a]("], ["code", "`a"], ["bold that ends", "**a**"]]) {
+  test(`many marks of one kind cost no more than the bound: ${what}`, () => {
+    for (const size of [24000, 200000]) {
+      const sb = load();
+      let looked = 0;
+      const { emStrong, link } = sb.marked.Tokenizer.prototype;
+      sb.marked.Tokenizer.prototype.emStrong = function (src, ...r) { const t = emStrong.call(this, src, ...r); if (!t && /^[*_]/.test(src)) looked += src.length; return t; };
+      sb.marked.Tokenizer.prototype.link = function (src) { const t = link.call(this, src); if (!t && /^!?\[/.test(src)) looked += src.length; return t; };
+      const text = piece.repeat(Math.ceil(size / piece.length));
+      const t0 = performance.now();
+      const html = body(cards["the completion card"](sb, text));
+      const ms = performance.now() - t0;
+      assert.ok(looked <= 3e6 + size + 1, `${size}: ${looked} characters looked at`);
+      assert.ok(ms < 2500, `${size}: ${ms} ms`); // unbounded: 4 s for 24,000, minutes for 200,000
+      checkSafe(html, what);
+      assert.equal(html.match(/a/g).length >= text.length / piece.length, true, "text is lost");
+    }
+  });
+}
+
+test("past the bound the text is still escaped, and the next text is not affected", () => {
+  const sb = load();
+  const bad = "`a".repeat(60000) + " <img src=x onerror=alert(1)> **b**";
+  const html = sb.renderMarkdown(bad);
+  checkSafe(html, "past the bound");
+  assert.ok(html.includes("&lt;img src=x onerror=alert(1)&gt; **b**"));
+  assert.ok(sb.renderMarkdown("**a ".repeat(6000) + "\n\n**b**").includes("<p>**b**</p>"));
+  assert.match(sb.renderMarkdown("**b** ~~c~~ [d](https://example.com)"), /<strong>b<\/strong> <del>c<\/del> <a href/);
+});
+
+test("a long real document is rendered as without the bound", () => {
+  const doc = readFileSync(join(here, "..", "docs", "design.md"), "utf8");
+  const sb = load();
+  const free = load();
+  const bounded = sb.renderMarkdown(doc);
+  vm.runInContext("markdownSearched = markdownInline = -Infinity; createHeadingSlugger = ((own) => () => { markdownSearched = markdownInline = -Infinity; return own(); })(createHeadingSlugger)", free);
+  assert.equal(bounded, free.renderMarkdown(doc));
+  assert.ok(vm.runInContext("markdownSearched < MARKDOWN_SEARCH_LIMIT / 10 && markdownInline < MARKDOWN_INLINE_LIMIT / 10", sb));
+});
+
 test("Copy gives the Markdown source", () => {
   const sb = load();
   const thread = { messages: [message(REPORT)] };

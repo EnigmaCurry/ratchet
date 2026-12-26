@@ -2814,7 +2814,52 @@ function configureMarkdown() {
     if (!src) return alt ? `<span class="md-image-missing">${alt}</span>` : "";
     return `<img src="${escAttr(src)}" alt="${alt}" loading="lazy">`;
   };
-  window.marked.use({ gfm: true, breaks: false, renderer });
+  window.marked.use({ gfm: true, breaks: false, renderer, tokenizer: boundedTokenizer() });
+  boundInlineText();
+}
+
+// Bounds on what one text may cost to render (24,000 characters of "**a " took
+// 4 seconds, and that squared with the length). marked looks for the end of an
+// opened `**`, link or `~~` through the rest of the paragraph, for each one
+// anew, and rewrites the paragraph for each mark in it. Both are counted, in
+// characters looked at, from the start of each renderMarkdown; past the bound
+// the marks of the rest of the text stay as they are written. Real documents
+// stay far below (docs/design.md: under a hundredth).
+const MARKDOWN_SEARCH_LIMIT = 3e6;
+const MARKDOWN_INLINE_LIMIT = 1e9;
+let markdownSearched = 0;
+let markdownInline = 0;
+
+function boundedTokenizer() {
+  const own = window.marked.Tokenizer.prototype;
+  const opens = { emStrong: /^[*_]/, link: /^!?\[/, del: /^~/ };
+  const tokenizer = {};
+  for (const [name, open] of Object.entries(opens)) {
+    // (false would mean: do as without this.)
+    tokenizer[name] = function (src, ...rest) {
+      if (!open.test(src) || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
+      const token = own[name].call(this, src, ...rest);
+      if (!token) markdownSearched += src.length;
+      return token;
+    };
+  }
+  return tokenizer;
+}
+
+function boundInlineText() {
+  const lexer = window.marked.Lexer.prototype;
+  const own = lexer.inlineTokens;
+  lexer.inlineTokens = function (src, tokens = []) {
+    if (src.length > 1000) {
+      const cost = src.length * (src.match(/[`*_[\\<~]/g) || []).length;
+      if (markdownInline + cost > MARKDOWN_INLINE_LIMIT) {
+        tokens.push({ type: "text", raw: src, text: src, escaped: false });
+        return tokens;
+      }
+      markdownInline += cost;
+    }
+    return own.call(this, src, tokens);
+  };
 }
 
 // Mermaid draws in a sandboxed frame (mermaid-frame.js), never in the page.
@@ -2846,6 +2891,7 @@ function renderMarkdown(text) {
   if (!s.trim()) return "";
   const prevSlugger = activeHeadingSlugger;
   activeHeadingSlugger = createHeadingSlugger();
+  markdownSearched = markdownInline = 0;
   try {
     if (window.marked) {
       try {
