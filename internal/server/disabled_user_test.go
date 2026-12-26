@@ -3,8 +3,6 @@ package server_test
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,6 +262,7 @@ func TestDisabledUserHasNoEventStream(t *testing.T) {
 type staleUser struct {
 	model.Store
 	mu      sync.Mutex
+	skip    int // reads before that
 	between func()
 }
 
@@ -272,7 +271,12 @@ func (s *staleUser) GetUser(ctx context.Context, id string) (model.User, error) 
 	if id == "u-member" {
 		s.mu.Lock()
 		f := s.between
-		s.between = nil
+		if f != nil && s.skip > 0 {
+			f = nil
+			s.skip--
+		} else {
+			s.between = nil
+		}
 		s.mu.Unlock()
 		if f != nil {
 			f()
@@ -308,6 +312,32 @@ func TestDisabledWhileAStreamOpens(t *testing.T) {
 			t.Error("the stream is still open")
 		}
 	})
+}
+
+// The same for an SSH connection, at each of the two checks before it opens.
+func TestDisabledWhileSSHOpens(t *testing.T) {
+	for skip := range 2 {
+		st := &staleUser{skip: skip}
+		e := newAccessEnv(t, "proxy", func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+		if _, err := e.st.CreateSSHClient(t.Context(), model.SSHClient{ID: "ws", UserID: "u-member", Name: "n", SecretHash: sshTestHash("s"), Status: model.SSHClientStatusActive}); err != nil {
+			t.Fatal(err)
+		}
+		st.mu.Lock()
+		st.between = func() { e.disable("member", true) }
+		st.mu.Unlock()
+		ws, code, _ := dialTestWS(t, e.ts.URL+"/api/ssh/pods/p1/connect", http.Header{"Authorization": {"Bearer ws.s"}}, nil)
+		if ws == nil {
+			if code != 403 {
+				t.Errorf("after read %d: %d", skip+1, code)
+			}
+			continue
+		}
+		_ = ws.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.Copy(io.Discard, ws.br); err != nil {
+			t.Errorf("after read %d: still open: %v", skip+1, err)
+		}
+		ws.close()
+	}
 }
 
 // lateEdit holds the answer of the edit that disables.
@@ -559,8 +589,7 @@ func TestUserWhoCannotBeRead(t *testing.T) {
 func TestDisabledUserHasNoDevices(t *testing.T) {
 	inBothModes(t, func(t *testing.T, mode string) {
 		e := newAccessEnv(t, mode, nil)
-		hash := func(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
-		if _, err := e.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "d", User: "u-member", Endpoint: "https://push.example/x", P256DH: "k", AuthSecret: "a", DeviceSecretHash: hash("s"), Status: model.PushDeviceStatusActive}); err != nil {
+		if _, err := e.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "d", User: "u-member", Endpoint: "https://push.example/x", P256DH: "k", AuthSecret: "a", DeviceSecretHash: sshTestHash("s"), Status: model.PushDeviceStatusActive}); err != nil {
 			t.Fatal(err)
 		}
 		if err := e.st.UpdatePushDeviceLatestEvent(t.Context(), "d", "ev", time.Now(), `{"body":"secret"}`); err != nil {
@@ -617,5 +646,130 @@ func TestAdminDisablesThemselves(t *testing.T) {
 	e.disable("member", false)
 	if code, _ := e.do(e.header("member"), "GET", "/api/me", ""); code != 401 {
 		t.Errorf("the login from before: %d", code)
+	}
+}
+
+// brokenEdit stores the edit of a user, and says that it did not.
+type brokenEdit struct {
+	model.Store
+	edit, read bool // what is broken; read, after an edit
+}
+
+func (s *brokenEdit) EditUser(ctx context.Context, id string, edit func(model.User, int) (model.UserChange, error)) (before, after model.User, err error) {
+	before, after, err = s.Store.EditUser(ctx, id, edit)
+	if s.edit && err == nil {
+		s.edit = false
+		return model.User{}, model.User{}, errors.New("no store")
+	}
+	return before, after, err
+}
+
+func (s *brokenEdit) GetUser(ctx context.Context, id string) (model.User, error) {
+	if s.read && !s.edit && id == "u-member" {
+		return model.User{}, errors.New("no store")
+	}
+	return s.Store.GetUser(ctx, id)
+}
+
+// Disabling that is stored although it reports an error takes effect too, also if the store
+// cannot say so.
+func TestDisabledWithAnError(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		inBothModes(t, func(t *testing.T, mode string) {
+			st := &brokenEdit{}
+			e := newAccessEnv(t, mode, func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+			_, lines := e.stream(e.header("member"))
+			_, boss := e.stream(e.header("boss"))
+			st.edit, st.read = true, read
+			if code, body := e.do(e.header("boss"), "PUT", "/api/admin/users/u-member", `{"disabled":true}`); code != 500 {
+				t.Fatalf("%d %s", code, body)
+			}
+			wantEnd(t, lines)
+			e.publish("others")
+			wantEvent(t, boss, "others")
+			st.read = false
+			if mode == "fido" && !read {
+				if code, _ := e.do(e.header("member"), "GET", "/api/me", ""); code != 401 {
+					t.Errorf("the login from before: %d", code)
+				}
+			}
+			e.disable("member", false)
+			if mode == "fido" {
+				e.login("member")
+			}
+			_, lines = e.stream(e.header("member"))
+			e.publish("after")
+			wantEvent(t, lines, "after")
+		})
+	}
+}
+
+// An edit that failed takes nothing from a user who is enabled, nor does enabling them again.
+// Disabling again one who is stored as disabled ends what is open all the same.
+func TestDisablingAgain(t *testing.T) {
+	e := newAccessEnv(t, "proxy", nil)
+	_, lines := e.stream(e.header("member"))
+	_, boss := e.stream(e.header("boss"))
+	e.disable("member", false)
+	if code, _ := e.do(e.header("boss"), "PUT", "/api/admin/users/u-boss", `{"disabled":true}`); code != 400 {
+		t.Errorf("the last admin: %d", code)
+	}
+	e.publish("still")
+	wantEvent(t, lines, "account_llm_updated")
+	wantEvent(t, lines, "still")
+	wantEvent(t, boss, "still")
+	if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: "u-member", Username: "member", Role: model.UserRoleUser, Disabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.disable("member", true)
+	wantEnd(t, lines)
+}
+
+// cutOff ends a request of member while its handler works.
+type cutOff struct {
+	model.Store
+	during func()
+}
+
+func (s *cutOff) ListSSHAuthorizedKeys(ctx context.Context, user string) ([]model.SSHAuthorizedKey, error) {
+	s.during()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListSSHAuthorizedKeys(ctx, user)
+}
+
+// A request that fails because its user is disabled meanwhile says so.
+func TestDisabledDuringARequest(t *testing.T) {
+	inBothModes(t, func(t *testing.T, mode string) {
+		st := &cutOff{}
+		e := newAccessEnv(t, mode, func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+		st.during = func() { e.disable("member", true) }
+		if code, body := e.do(e.header("member"), "GET", "/api/ssh/keys", ""); code != 403 || body != "{\"error\":\"account is disabled\"}\n" {
+			t.Errorf("%d %s", code, body)
+		}
+		st.during = func() {}
+		if code, _ := e.do(e.header("boss"), "GET", "/api/ssh/keys", ""); code != 200 {
+			t.Errorf("another: %d", code)
+		}
+		if n := e.srv.OpenRequests(); n != 0 {
+			t.Errorf("%d users have requests registered that are over", n)
+		}
+	})
+}
+
+// A device whose user has no row, as of one deleted by hand, is refused.
+func TestDeviceOfNobody(t *testing.T) {
+	e := newAccessEnv(t, "proxy", nil)
+	if _, err := e.st.CreateSSHClient(t.Context(), model.SSHClient{ID: "ws", UserID: "nobody", Name: "n", SecretHash: sshTestHash("s"), Status: model.SSHClientStatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.CreatePushDevice(t.Context(), model.PushDevice{ID: "d", User: "nobody", Endpoint: "https://push.example/x", P256DH: "k", AuthSecret: "a", DeviceSecretHash: sshTestHash("s"), Status: model.PushDeviceStatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range [][3]string{{"GET", "/api/ssh/pods", "ws.s"}, {"GET", "/api/ssh/pods/p1/connect", "ws.s"}, {"GET", "/api/push/device/d/check", "s"}, {"POST", "/api/push/device/d/tts", "s"}} {
+		if code, body := e.do(http.Header{"Authorization": {"Bearer " + r[2]}}, r[0], r[1], `{"text":"hi"}`); code != 403 {
+			t.Errorf("%v: %d %s", r, code, body)
+		}
 	}
 }

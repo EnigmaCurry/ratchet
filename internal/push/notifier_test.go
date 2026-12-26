@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -879,5 +880,38 @@ func TestDisabledWhileAPushWaits(t *testing.T) {
 	_ = n.Close()
 	if got := posts.Load(); got != 1 {
 		t.Errorf("%d attempts, want the one before they were disabled", got)
+	}
+}
+
+// noUsers cannot say who is disabled.
+type noUsers struct{ model.Store }
+
+func (noUsers) GetUser(context.Context, string) (model.User, error) {
+	return model.User{}, errors.New("no store")
+}
+
+// Without knowing that the user is enabled, and of a user who is gone, nothing is sent.
+func TestNoPushToAnUnknownUser(t *testing.T) {
+	s := newDeviceStore(t)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+	dev, _, _ := newDevice(t, s, "member", srv.URL)
+	dev.ID, dev.User = "of-nobody", "nobody"
+	if _, err := s.CreatePushDevice(t.Context(), dev); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		st   model.Store
+		user string
+	}{{noUsers{s}, "member"}, {s, "nobody"}} {
+		n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, tc.st, nil, nil)
+		n.NotifyBotEvent(t.Context(), model.PushEvent{Kind: "alert", Bot: model.Bot{ID: "b"}, Pod: model.Pod{OwnerUserID: tc.user}, Body: "x"})
+		n.NotifyUserEvent(t.Context(), tc.user, model.PushPayload{Body: "x"})
+		n.enqueue(pushJob{device: dev})
+		_ = n.Close()
+	}
+	if got := rec.count(); got != 0 {
+		t.Errorf("%d pushes", got)
 	}
 }

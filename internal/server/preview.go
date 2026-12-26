@@ -213,18 +213,19 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request, target 
 	}
 	// A valid session means: this Pod, this port, a login that still holds,
 	// and a user who still owns the Pod. All of it is re-checked per request.
-	sess, ok := p.authenticate(r, pod, target.port)
+	sess, ctx, done, ok := p.authenticate(r, pod, target.port)
 	if !ok {
 		p.writeAuthRequired(w, r)
 		return
 	}
+	defer done()
 	if p.s.isPodLocked(pod) {
 		p.auth.dropPod(pod.ID)
 		p.tunnels.closePod(pod.ID)
 		p.writeError(w, r, http.StatusLocked, "pod_locked", "Pod is locked", "Unlock this Pod in Ratchet to preview it.", false)
 		return
 	}
-	ctx := context.WithValue(r.Context(), previewCtxKey{}, target)
+	ctx = context.WithValue(ctx, previewCtxKey{}, target)
 	ctx = context.WithValue(ctx, previewSessionCtxKey{}, sess)
 	p.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
@@ -368,6 +369,8 @@ func (p *previewProxy) modifyResponse(resp *http.Response) error {
 func (p *previewProxy) handleProxyError(w http.ResponseWriter, r *http.Request, err error) {
 	target, _ := r.Context().Value(previewCtxKey{}).(previewTarget)
 	switch {
+	case context.Cause(r.Context()) == errAccountDisabled:
+		p.writeAuthRequired(w, r)
 	case errors.Is(err, context.Canceled):
 		// The browser went away; there is nobody to answer.
 		w.WriteHeader(http.StatusBadGateway)

@@ -7,6 +7,13 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// OpenRequests returns for how many users requests are registered.
+func (s *Server) OpenRequests() int {
+	s.openRequests.mu.Lock()
+	defer s.openRequests.mu.Unlock()
+	return len(s.openRequests.byUser)
+}
+
 // SetPreviewClock replaces the clock preview tickets and sessions use.
 func (s *Server) SetPreviewClock(now func() time.Time) {
 	s.preview.auth.mu.Lock()

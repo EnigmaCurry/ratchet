@@ -707,11 +707,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r, done, ok := s.admitRequest(w, r, client.UserID)
-	if !ok {
-		return
-	}
-	defer done()
+	s.admitRequest(w, r, client.UserID, func(w http.ResponseWriter, r *http.Request) {
+		s.connectPodSSH(w, r, client)
+	})
+}
+
+func (s *Server) connectPodSSH(w http.ResponseWriter, r *http.Request, client *model.SSHClient) {
 	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)

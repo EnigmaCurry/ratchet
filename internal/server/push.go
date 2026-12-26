@@ -833,11 +833,12 @@ func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
 	if !s.requireActiveOwner(w, r, dev.User) {
 		return
 	}
-	r, done, ok := s.admitRequest(w, r, dev.User)
-	if !ok {
-		return
-	}
-	defer done()
+	s.admitRequest(w, r, dev.User, func(w http.ResponseWriter, r *http.Request) {
+		s.streamDeviceTTS(w, r, dev)
+	})
+}
+
+func (s *Server) streamDeviceTTS(w http.ResponseWriter, r *http.Request, dev model.PushDevice) {
 	if dev.Status != model.PushDeviceStatusActive {
 		writeError(w, http.StatusUnauthorized, "device is not active")
 		return

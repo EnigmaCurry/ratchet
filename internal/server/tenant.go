@@ -427,7 +427,16 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return c, nil
 	})
+	// The rest belongs to the change, also if the client leaves, or if this admin has just
+	// ended their own requests.
+	ctx := context.WithoutCancel(r.Context())
 	if err != nil {
+		// An error does not say that nothing was stored.
+		if cur, gerr := s.deps.Store.GetUser(ctx, target.ID); gerr == nil {
+			s.applyUserAccess(ctx, target, cur)
+		} else if req.Disabled != nil && *req.Disabled {
+			s.openRequests.endAll(target.ID) // nor can it be asked; who may come back is asked again
+		}
 		switch {
 		case errors.Is(err, errLastAdmin):
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -438,12 +447,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	// The rest belongs to the change, also if the client leaves, or if this admin has just
-	// ended their own requests.
-	r = r.WithContext(context.WithoutCancel(r.Context()))
-	if updated.Disabled || before.Disabled {
-		s.applyUserAccess(r.Context(), updated)
-	}
+	r = r.WithContext(ctx)
+	s.applyUserAccess(ctx, before, updated)
 	if s.deps.LLMRouter != nil && (req.AllowPrivateLLMEndpoints != nil || req.Role != nil || req.Disabled != nil) {
 		if eps, eerr := s.deps.Store.ListLLMEndpointsByOwner(r.Context(), updated.ID); eerr == nil {
 			for _, ep := range eps {
@@ -461,17 +466,6 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		s.publishAccountLLMUpdated(append([]string{updated.ID}, grantees...)...)
 	} else if req.AllowPrivateLLMEndpoints != nil {
 		s.publishAccountLLMUpdated(updated.ID)
-	}
-	if updated.Disabled {
-		_ = s.deps.Store.DeleteAllAuthSessions(r.Context(), updated.ID)
-		// Disabling also ends the user's previews in proxy and dev modes,
-		// which have no login session to delete.
-		s.RevalidatePreviewSessions(r.Context())
-		if s.deps.Matrix != nil {
-			s.deps.Matrix.OnUserDisabled(r.Context(), updated.ID)
-		}
-	} else if before.Disabled && s.deps.Matrix != nil {
-		s.deps.Matrix.Kick()
 	}
 	if updated.MaxTotalCPUs != before.MaxTotalCPUs || updated.MaxTotalMemoryMB != before.MaxTotalMemoryMB {
 		s.publishQuotaChange(r.Context(), updated.ID)
