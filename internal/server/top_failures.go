@@ -36,7 +36,7 @@ type podTopFailures struct {
 	kept   []*topFailure // the last seen one last
 	since  time.Time     // from when logged counts, for topFailureEvery
 	logged int
-	held   int // others that were not logged, since an entry said how many
+	held   int // others that were not logged, nor are in the more of a kept one, since an entry said how many
 }
 
 type topFailure struct {
@@ -73,8 +73,15 @@ var topFailureVaries = regexp.MustCompile(strings.Join([]string{
 // topFailureWord is what can be an IPv6 address.
 var topFailureWord = regexp.MustCompile(`[0-9A-Za-z_.:%]*:[0-9A-Za-z_.%]*:[0-9A-Za-z_.:%]*`)
 
-// sameTopFailure is text with a # for all that differs each time.
+// topFailureTextKept is how much of a text tells failures apart. It bounds what is kept, and the
+// time that topFailureVaries takes, which for some texts grows with the square of their length.
+const topFailureTextKept = 1024
+
+// sameTopFailure is the begin of text with a # for all that differs each time.
 func sameTopFailure(text string) string {
+	if len(text) > topFailureTextKept {
+		text = strings.ToValidUTF8(text[:topFailureTextKept], "") // without a part of a rune
+	}
 	text = topFailureWord.ReplaceAllStringFunc(text, func(word string) string {
 		for _, end := range []string{"", ":", "."} { // of the sentence
 			if ip, found := strings.CutSuffix(word, end); found {
@@ -120,6 +127,7 @@ func (f *topFailures) due(podID, text string) (notes topFailureNotes, ok bool) {
 		notes.full = true
 	} else {
 		if len(pod.kept) >= topFailuresKept {
+			pod.held += pod.kept[0].more // nothing else will tell of them
 			pod.kept = slices.Delete(pod.kept, 0, 1)
 		}
 		last = &topFailure{text: text}
@@ -147,8 +155,8 @@ func (w *statusOnly) Write(p []byte) (int, error) { return len(p), nil }
 func (w *statusOnly) WriteHeader(status int)      { w.status = status }
 
 // logTopFailure logs why the processes of pod could not be listed: once for each gathering that
-// failed, the same only every topFailureEvery, and not many different ones in that time. What writeFailure does not take for a fault
-// of the server is not logged, nor that a client left.
+// failed, the same only every topFailureEvery, and not many different ones in that time. What
+// writeFailure does not take for a fault of the server is not logged, nor that a client left.
 func (s *Server) logTopFailure(ctx context.Context, pod model.Pod, last actor.LastPodTop) {
 	err := last.Err
 	if err == nil || !last.NewErr {

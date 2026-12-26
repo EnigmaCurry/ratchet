@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -126,13 +128,71 @@ func TestTopFailureFlood(t *testing.T) {
 		if logged > c.most || logged < 12 {
 			t.Errorf("%s: %d entries in an hour, want at most %d", name, logged, c.most)
 		}
-		if name != "9 in turn" && told != 1800 { // there it forgets some, with their count
+		if told != 1800 {
 			t.Errorf("%s: %d of 1800 are told", name, told)
 		}
 		if (full > 0) != (c.most > 12) {
 			t.Errorf("%s: %d entries say that there are more", name, full)
 		}
 	}
+}
+
+// TestLongTopFailure: a long text takes no long time, and its begin tells which failure it is.
+func TestLongTopFailure(t *testing.T) {
+	setTopFailureEvery(t, time.Hour)
+	for _, part := range []string{"1.1234h", "1234h1.", "é1:"} {
+		var f topFailures
+		long := "x" + strings.Repeat(part, 32<<10/len(part)) // é is on the odd bytes, the cut in one
+		began := time.Now()
+		_, first := f.due("p", long+"a")
+		notes, second := f.due("p", long+"b")
+		if took := time.Since(began); took > 100*time.Millisecond {
+			t.Errorf("%s: %v", part, took)
+		}
+		if !first || second || notes.full || f.of["p"].kept[0].more != 1 {
+			t.Errorf("%s: logged %v %v, want only the first", part, first, second)
+		}
+		if text := f.of["p"].kept[0].text; len(text) > topFailureTextKept || !utf8.ValidString(text) {
+			t.Errorf("%s: %d bytes are kept: %q", part, len(text), text)
+		}
+		if _, ok := f.due("p", "y"+long); !ok {
+			t.Errorf("%s: another begin is the same", part)
+		}
+	}
+}
+
+// TestTopFailureWindow: the 8 entries are counted from the first of them, also those of a
+// failure that was there before, which is counted while it is not logged.
+func TestTopFailureWindow(t *testing.T) {
+	setTopFailureEvery(t, time.Hour)
+	var f topFailures
+	want := func(text string, notes topFailureNotes, ok bool) {
+		t.Helper()
+		if n, o := f.due("p", text); n != notes || o != ok {
+			t.Errorf("%s: %+v %v, want %+v %v", text, n, o, notes, ok)
+		}
+	}
+	for i := range 8 {
+		want(fmt.Sprintf("failure %d", i), topFailureNotes{}, true)
+		f.later("p", 5*time.Minute)
+	}
+	want("failure 8", topFailureNotes{full: true}, true)
+	want("failure 8", topFailureNotes{}, false) // it is not one of the kept, but held
+	f.later("p", 19*time.Minute)                // 59 since the first
+	want("failure 9", topFailureNotes{}, false)
+	f.later("p", 2*time.Minute)
+	want("failure 0", topFailureNotes{held: 2}, true)
+
+	f.later("p", 2*time.Hour)
+	for i := range 7 {
+		want(fmt.Sprintf("failure %d", i), topFailureNotes{}, true)
+	}
+	want("another", topFailureNotes{}, true) // for failure 7
+	want("one more", topFailureNotes{full: true}, true)
+	f.of["p"].kept[3].at = time.Now().Add(-2 * time.Hour)
+	want("failure 3", topFailureNotes{}, false) // due, but there were 8
+	f.later("p", 2*time.Hour)
+	want("failure 3", topFailureNotes{more: 1}, true)
 }
 
 // TestTopFailuresHeldBack: the entry after topFailuresKept others says that more are held back,
@@ -199,6 +259,8 @@ func TestSameTopFailure(t *testing.T) {
 		{"2026/12/26 10:11:12 HTTP 500", "2026/12/27 01:02:03 HTTP 500", true},
 		{"2026/12/26 10:11:12 HTTP 500", "2026/12/26 10:11:12 HTTP 404", false},
 		{"Sat, 26 Dec 2026 10:11:12 GMT", "Fri, 1 Jan 2027 01:02:03 GMT", true},
+		{"no route to fd00::1.", "no route to fd00::2.", true},
+		{"PID 12 is gone", "PID 345 is gone", true},
 		{"unit 0b7e1c52 failed", "unit AC8F2D63 failed", true},
 		{"pid 12 is gone", "pid 345 is gone", true},
 		{"process 12: exit status 126", "process 345: exit status 126", true},
