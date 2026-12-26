@@ -1116,9 +1116,23 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 	return s.podVMStatusFrom(pod, st, err)
 }
 
+// saysNoneRuns: err is why no container of the Pod can run, in words for its members.
+func saysNoneRuns(err error) bool {
+	return errors.Is(err, sandbox.ErrForeignInstance) || errors.Is(err, model.ErrEncryptedPodsUnavailable)
+}
+
+// noStatus is why a page that asks again gets no status of a Pod: any other failure than those
+// that say that none runs tells as little as no answer, not that the Pod is stopped.
+func noStatus(err error) error {
+	if err == nil || saysNoneRuns(err) {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
 // podVMStatusSoon is podVMStatus for a request that has more to do: it does not wait long
-// for a sandbox that hangs, or for a Pod that starts. Without an answer in time the state is
-// PodStateUnknown.
+// for a sandbox that hangs, or for a Pod that starts. Without an answer in time, or with a
+// failure (noStatus), the state is PodStateUnknown.
 func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.PodVMStatus, answered bool) {
 	if s.deps.Sandbox == nil {
 		return s.podVMStatusFrom(pod, st, errors.ErrUnsupported), true
@@ -1127,7 +1141,7 @@ func (s *Server) podVMStatusSoon(ctx context.Context, pod model.Pod) (st model.P
 	if !answered {
 		err = context.DeadlineExceeded
 	}
-	st = s.podVMStatusFrom(pod, st, err)
+	st = s.podVMStatusFrom(pod, st, noStatus(err))
 	return st, st.State != model.PodStateUnknown
 }
 
@@ -1167,10 +1181,7 @@ func (s *Server) podTopSoon(ctx context.Context, pod model.Pod, afterKill bool) 
 	default:
 		st = model.PodVMStatus{}
 	}
-	if serr != nil && !errors.Is(serr, sandbox.ErrForeignInstance) {
-		serr = context.DeadlineExceeded // it tells nothing, not that the Pod is stopped
-	}
-	st = s.podVMStatusFrom(pod, st, serr)
+	st = s.podVMStatusFrom(pod, st, noStatus(serr))
 	st.Processes = nil // with the engine's PIDs, not those in the container
 	if err != nil && afterKill {
 		defer func(err error) { // also if nothing is kept of it, or the state is not known
@@ -1241,11 +1252,10 @@ func (s *Server) podVMStatusFrom(pod model.Pod, st model.PodVMStatus, err error)
 		Image:         pod.SandboxImage,
 	}
 	// The container under the Pod's name is another instance's: say so,
-	// rather than a bare "reaped" (backlog #139).
-	if errors.Is(err, sandbox.ErrForeignInstance) {
+	// rather than a bare "reaped" (backlog #139). So too if the host can run no encrypted Pod.
+	if saysNoneRuns(err) {
 		st.Error = err.Error()
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		st.State, st.Error = model.PodStateUnknown, "the sandbox did not answer in time"
 	}
 	st.ImageQuarantined = pod.SandboxImageStatusFor(s.operatorSandboxImage()) == model.SandboxImageStatusQuarantined

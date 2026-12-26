@@ -1103,7 +1103,7 @@ type SkillMeta struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-// PodStateUnknown is the state of a Pod whose sandbox did not answer in time. Only what the
+// PodStateUnknown is the state of a Pod whose sandbox did not answer in time, or failed to. Only what the
 // server knows by itself, such as the lock, is in that status; the page keeps the rest that it has.
 const PodStateUnknown = "unknown"
 

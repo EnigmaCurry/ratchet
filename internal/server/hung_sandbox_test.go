@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"runtime"
 	"strings"
@@ -109,7 +110,9 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 		for _, p := range list {
 			want, says, locked := plain, message, false
 			if p.ID == "enc" {
-				want, says, locked = "locked", "", true
+				if want, locked = "locked", true; plain == "unknown" {
+					says = ""
+				}
 			}
 			if st := p.VMStatus; st.State != want || st.Error != says || st.Locked != locked || st.PodID != p.ID {
 				t.Errorf("%s, %s: %+v, want %s %q", when, p.ID, st, want, says)
@@ -117,6 +120,11 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 		}
 	}
 	check("it answers", "reaped", "")
+	env.sb.statusErr = errors.New("the engine refused") // as in the answer to /top
+	check("it fails", "unknown", "the sandbox did not answer in time")
+	env.sb.statusErr = foreignErr()
+	check("another instance has it", "reaped", foreignErr().Error())
+	env.sb.statusErr = nil
 	env.sb.onStatus = func() { time.Sleep(25 * time.Millisecond) } // then its ctx is over
 	check("it gives up", "unknown", "the sandbox did not answer in time")
 	env.sb.onTop = env.sb.onStatus

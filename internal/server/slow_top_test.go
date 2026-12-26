@@ -503,6 +503,21 @@ func TestFailureOfTopIsLoggedOnce(t *testing.T) {
 	entries(2)
 }
 
+// TestStatusThatSaysWhyNoneRuns: that the container is another instance's, or that the host runs
+// no encrypted Pods, is an answer: no container of the Pod runs, and the reason is told.
+func TestStatusThatSaysWhyNoneRuns(t *testing.T) {
+	for _, err := range []error{foreignErr(), fmt.Errorf("SELinux is on: %w", model.ErrEncryptedPodsUnavailable)} {
+		sb, ask := newSlowTop(t, 40*time.Millisecond)
+		sb.set(func() { sb.takes, sb.statusFails = 100*time.Millisecond, err })
+		for _, r := range [][2]string{{http.MethodPost, killPath}, {http.MethodGet, topPath}} {
+			if code, st := ask(r[0], r[1]); code != http.StatusOK || st.State != "reaped" || st.Error != err.Error() {
+				t.Errorf("%s: %d %+v, want %q", r[1], code, st, err)
+			}
+		}
+		sb.waitIdle()
+	}
+}
+
 // TestFailedStatusIsNotStopped: while a list is gathered, a status that fails at once tells
 // nothing: the Pod is not said to be stopped, in the answer or to the other pages.
 func TestFailedStatusIsNotStopped(t *testing.T) {
