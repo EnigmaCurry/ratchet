@@ -96,7 +96,9 @@ const sandbox = {
   openTerminalTileForPod: (id) => { calls.push(["newTile", id]); },
   isAnyTileMaximized: () => false,
   // One workspace only (the others: web/sidebar-terminal.test.mjs).
-  currentTileWorkspaces: () => null,
+  baseTileWorkspaces: () => null,
+  releaseTerminalKeyboard: () => {},
+  takeTerminalKeyboard: (ctrl) => ctrl.term.focus(),
   activeTileWorkspaceId: "ws1",
   findTileWorkspaceForTool: () => null,
   requestAnimationFrame: (fn) => fn(),

@@ -14138,7 +14138,7 @@ function openTerminalTileForPod(podId) {
     openUnlockPodModal(pod.id);
     return;
   }
-  placeToolTileBeside("", "terminal", pod.id);
+  if (placeToolTileBeside("", "terminal", pod.id)) releaseTerminalKeyboard();
 }
 
 // Adds a tool tile of `kind` for podId beside the tile `anchorId` (default: the
@@ -14265,13 +14265,10 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
   let existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
   if (!existing && !opts.newTile) {
-    const hit = findTileWorkspaceForTool(currentTileWorkspaces(), "terminal", pod.id, activeTileWorkspaceId);
+    // As saved, not as this tab last knew: another tab may have closed the tile.
+    const hit = findTileWorkspaceForTool(baseTileWorkspaces(), "terminal", pod.id, activeTileWorkspaceId);
     // Switching leaves a maximized tile by itself.
-    if (hit && switchTileWorkspace(hit.workspace.id)) {
-      existing = terminalTilesOfPod(pod.id)[0] || null;
-      if (!existing) return; // closed there by another tab meanwhile
-      pickedTerminalTileId = existing.id;
-    }
+    if (hit && switchTileWorkspace(hit.workspace.id)) existing = terminalTilesOfPod(pod.id)[0] || null;
   }
   if (isAnyTileMaximized()) leaveMaximizedTile();
   if (!existing) {
@@ -14279,8 +14276,9 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     return;
   }
   revealToolTile(existing.id);
+  releaseTerminalKeyboard();
   const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
-  if (ctrl && ctrl.term) requestAnimationFrame(() => ctrl.term && ctrl.term.focus());
+  if (ctrl) requestAnimationFrame(() => takeTerminalKeyboard(ctrl));
 }
 
 // ---- Files tiles ------------------------------------------------------------
@@ -38574,18 +38572,22 @@ function terminalSessionHTML(pod, ctrl) {
     </div>`;
 }
 
-// The terminal tile the >_ button went to in another workspace. The terminals
-// of that workspace connect at the same time, and each takes the keyboard once
-// it is ready: while the picked tile holds the focus, the others do not
-// (takeTerminalKeyboard).
-let pickedTerminalTileId = "";
-
-// A terminal that is ready takes the keyboard.
+// The keyboard goes to the tile the user last asked for (state.focusedToolTileId:
+// >_, a new tile, a click), and to no terminal they did not ask for. Terminals
+// connect in any order, so one that is ready takes the keyboard only when it is
+// that tile's, or when its tile is the only one here; a dialog keeps it.
 function takeTerminalKeyboard(ctrl) {
-  if (!ctrl.term) return;
-  const picked = pickedTerminalTileId;
-  if (picked && picked === state.focusedToolTileId && ctrl.tileId !== terminalViewIdForTile(picked)) return;
+  if (!ctrl.term || (typeof isModalOpen === "function" && isModalOpen())) return;
+  const asked = state.focusedToolTileId;
+  if (asked ? terminalViewIdForTile(asked) !== ctrl.tileId : collectTileLeaves(state.tileRoot).length !== 1) return;
   ctrl.term.focus();
+}
+
+// Until the terminal the user asked for is ready, what they type goes to no other.
+function releaseTerminalKeyboard() {
+  const el = document.activeElement;
+  const host = el && typeof el.closest === "function" ? el.closest(".term-tile-host") : null;
+  if (host && host.dataset.termTile !== terminalViewIdForTile(state.focusedToolTileId)) el.blur();
 }
 
 function renderTerminalActive(host, pod, ctrl) {

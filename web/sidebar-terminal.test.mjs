@@ -31,7 +31,8 @@ const code = [
   slice("function focusTile(", "function closeTile("),
   slice("function selectBot(botId)", "async function stopBot("),
   slice("function getTerminalTileCtrl(tileId)", "// The controllers of every terminal tile"),
-  slice("// The terminal tile the >_ button went to", "function renderTerminalActive("),
+  slice("// The keyboard goes to the tile the user last asked for", "function renderTerminalHost("),
+  slice("function handleTerminalTextMessage(", "function connectPodTerminal("),
 ].join("\n");
 
 const chat = (id, botId) => ({ type: "leaf", id, botId, podId: "" });
@@ -215,21 +216,152 @@ test("on a narrow window the terminal tile of the other workspace is the one sho
   assert.equal(t.state.narrowTileId, "t2a");
 });
 
-test("the tile gone to keeps the keyboard while the other terminals there connect", () => {
-  const t = browser();
-  const ready = (tileId) => {
-    const ctrl = { tileId, term: { focus: () => { typed = tileId; t.run(`focusToolTile("${tileId}")`); } } };
-    t.run("takeTerminalKeyboard")(ctrl);
+// The keyboard. A terminal of each terminal tile shown, not ready until it says so (ready); what the user types
+// goes to the one that was focused last, while its tile is shown.
+function withKeyboard(t) {
+  const host = (view) => ({ isConnected: true, dataset: { termTile: view }, querySelector: () => ({ innerHTML: "" }) });
+  const terms = t.state.terminalsByTile;
+  let holder = "";
+  t.document = {
+    get activeElement() {
+      return holder ? { closest: (sel) => (sel === ".term-tile-host" ? host(holder) : null), blur: () => (holder = "") } : null;
+    },
+    querySelector: () => null,
   };
-  let typed = "";
-  t.click("p1");
-  ready("t1a");
-  ready("t2a");
-  ready("t1b");
-  assert.equal(typed, "t1a");
-  assert.equal(t.state.focusedToolTileId, "t1a");
-  // Once another tile has the focus, a terminal that is ready takes the keyboard as ever.
-  t.run('focusToolTile("t2a")');
-  ready("t1b");
-  assert.equal(typed, "t1b");
+  const mount = () => {
+    const shown = tiles.collectToolTileLeaves(t.state.tileRoot, "terminal");
+    for (const view of [...terms.keys()]) if (!shown.some((l) => l.id === view)) {
+      terms.delete(view);
+      if (holder === view) holder = "";
+    }
+    for (const l of shown) if (!terms.has(l.id)) terms.set(l.id, { tileId: l.id, podId: l.podId, term: null, ready: false });
+  };
+  t.renderMain = mount;
+  mount();
+  Object.assign(t, {
+    refreshTerminalTileHead: () => {},
+    terminalToolbarHTML: () => "",
+    updateTerminalToolbar: () => {},
+    fitTerminalCtrl: () => {},
+    startTerminalCountdown: () => {},
+    terminalSlot: () => ({ innerHTML: "" }),
+    observeTerminalResize: () => {},
+  });
+  const podOf = (ctrl) => t.state.pods.find((p) => p.id === ctrl.podId);
+  // The tiles' terminals get ready, those of `last` (Pods) after the others.
+  t.ready = (last = [], only = [P, Q, R]) => {
+    const all = [...terms.values()].filter((c) => !c.ready && only.includes(c.podId)).sort((a, b) => last.indexOf(a.podId) - last.indexOf(b.podId));
+    for (const c of all) {
+      c.ready = true;
+      // As in the page: a tile's terminal that is focused makes it the focused tile.
+      c.term = { focus: () => { holder = c.tileId; t.run(`focusToolTile(${JSON.stringify(c.tileId)})`); } };
+      t.run("handleTerminalTextMessage")(podOf(c), c, '{"type":"ready"}');
+    }
+  };
+  // A terminal drawn again (its tile was).
+  t.redraw = (view) => t.run("renderTerminalActive")(host(view), podOf(terms.get(view)), terms.get(view));
+  t.typed = () => (holder ? terms.get(holder).podId : "nobody");
+  return t;
+}
+const P = "p1", Q = "p2", R = "p3";
+const wsOf = (list, active) => {
+  const store = new Map([["ratchet.sidebarMigrated", "1"], ["ratchet.tileWorkspaces.v1", JSON.stringify({ v: 1, closed: [], workspaces: list.map(([id, tileRoot, focusedTileId = ""]) => ({ id, name: id, tileRoot, focusedTileId })) })]]);
+  const t = open(store);
+  if (t.active() !== active) t.run(`switchTileWorkspace("${active}")`);
+  assert.equal(t.active(), active);
+  return withKeyboard(Object.assign(t, { store }));
+};
+const w0 = ["w0", chat("z", "bot-c"), "z"];
+const w1 = ["w1", split("s1", chat("a", "bot-a"), term("t3", R)), "a"];
+const w5 = ["w5", split("s5", term("q5", Q), term("r5", R))];
+
+const sequences = {
+  "a jump, then Shift+click of another Pod": [[w0, w1], "w0", (t) => { t.click(R); t.ready(); t.click(P, { newTile: true }); }, P],
+  "a jump, then a Pod with no tile anywhere": [[w0, w1], "w0", (t) => { t.click(R); t.ready(); t.click(Q); }, Q],
+  "a terminal here, then Shift+click of another Pod": [[w1], "w1", (t) => { t.click(R); t.ready(); t.click(P, { newTile: true }); }, P],
+  "a jump, then another terminal there": [[w0, ["w1", split("s1", split("s9", chat("a", "bot-a"), term("pp", P)), term("t3", R)), "a"]], "w0", (t) => { t.click(R); t.ready(); t.click(P); }, P],
+  "a jump, then a jump on": [[w0, w1, w5], "w0", (t) => { t.click(R); t.ready(); t.click(Q); }, Q],
+  "a jump to a slow terminal beside a quick one": [[w0, w5], "w0", (t) => { t.click(Q); }, Q],
+  "a jump, a slow new tile": [[w0, w1], "w0", (t) => { t.click(R); t.click(P, { newTile: true }); }, P],
+};
+for (const [what, [list, active, steps, want]] of Object.entries(sequences)) {
+  test(`the keyboard goes to the tile asked for last: ${what}`, () => {
+    for (const last of [[want], [P, Q, R].filter((p) => p !== want)]) {
+      const t = wsOf(list, active);
+      steps(t);
+      assert.ok(["nobody", want].includes(t.typed()), `before it is ready, what is typed goes to ${t.typed()}`);
+      t.ready(last);
+      assert.equal(t.typed(), want, `${last} last`);
+      assert.equal(t.terms()[t.active()].split(" ").find((x) => x.startsWith(t.state.focusedToolTileId + "@")).split("@")[1], want);
+    }
+  });
+}
+
+test("a terminal that only connects or is drawn again takes no keyboard", () => {
+  // After a switch by the tab, a chat has the focus, or nothing has.
+  for (const list of [[w0, w1], [w0, w5]]) {
+    const t = wsOf(list, "w0");
+    t.run(`switchTileWorkspace("${list[1][0]}")`);
+    t.ready();
+    assert.equal(t.typed(), "nobody");
+  }
+  const t = wsOf([w0, w5], "w0");
+  t.click(Q);
+  t.ready();
+  t.redraw("r5");
+  assert.equal(t.typed(), Q);
+  t.redraw("q5");
+  assert.equal(t.typed(), Q);
+  // The user goes to the other one, and that is the one that keeps it.
+  t.run('focusToolTile("r5")');
+  t.redraw("q5");
+  assert.equal(t.state.focusedToolTileId, "r5");
+  t.redraw("r5");
+  assert.equal(t.typed(), R);
+});
+
+test("the only tile of a workspace has the keyboard, unless a dialog is open", () => {
+  const t = wsOf([w0, ["w1", term("t3", R)]], "w0");
+  t.run('switchTileWorkspace("w1")');
+  t.isModalOpen = () => true;
+  t.ready();
+  assert.equal(t.typed(), "nobody");
+  t.isModalOpen = () => false;
+  t.redraw("t3");
+  assert.equal(t.typed(), R);
+});
+
+test("a tile another tab has just closed is not gone to: a new one here", () => {
+  for (const [name, now] of [
+    ["its workspace too", [w1]],
+    ["the tile only", [w1, ["w2", term("tq", Q)]]],
+  ]) {
+    const t = wsOf([w1, ["w2", split("s2", term("tq", Q), term("p2", P))]], "w1");
+    const doc = JSON.parse(t.store.get("ratchet.tileWorkspaces.v1"));
+    doc.workspaces = now.map(([id, tileRoot, focusedTileId = ""]) => ({ id, name: id, tileRoot, focusedTileId }));
+    t.store.set("ratchet.tileWorkspaces.v1", JSON.stringify(doc));
+    t.click(P);
+    t.ready();
+    assert.equal(t.active(), "w1", name);
+    assert.match(t.terms().w1, /@p1\b/, name);
+    assert.equal(t.typed(), P, name);
+  }
+});
+
+test("a terminal here that is not ready yet: what is typed goes to no other meanwhile", () => {
+  const t = wsOf([w5], "w5");
+  t.click(R);
+  t.ready([], [R]);
+  assert.equal(t.typed(), R);
+  t.click(Q);
+  assert.equal(t.typed(), "nobody");
+  t.ready();
+  assert.equal(t.typed(), Q);
+});
+
+test("Shift+click adds a tile though the Pod has one here", () => {
+  const t = wsOf([w1], "w1");
+  t.click(R, { newTile: true });
+  assert.equal(t.terms().w1.match(/@p3/g).length, 2);
+  assert.notEqual(t.state.focusedToolTileId, "t3");
 });

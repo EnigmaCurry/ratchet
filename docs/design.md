@@ -1343,11 +1343,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     Pod's terminal tile in the active workspace, picking the focused one for
     that Pod first, else its first terminal tile; when that workspace has none,
     it switches to the first workspace in tab order that has one and focuses
-    its first there (that tile keeps the keyboard while the other terminals of
-    that workspace connect); and it adds one to the active workspace when none
+    its first there; and it adds one to the active workspace when none
     is open anywhere (including in an empty workspace with no chat tile).
     **Shift+click** on `>_` always adds a new terminal tile to the active
-    workspace. None of these
+    workspace. The keyboard goes to the tile the user last asked for, once its
+    terminal is ready, and to no terminal they did not ask for: one that merely
+    connects (in the workspace switched to, after a reload) does not take it,
+    unless its tile is the only one there. None of these
     starts tmux or wakes the container: the tile's own **Start** does.
   - **The old sidebar's layout moves in once:** a browser that had the right
     sidebar open keeps its tools. On the first Pod refresh that finds a chat
