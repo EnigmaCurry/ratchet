@@ -177,6 +177,26 @@ func (s *Server) applyUserAccess(ctx context.Context, before, u model.User) {
 	}
 }
 
+// applyAskedAccess is for a change that failed, of a user who cannot be read: it may be
+// stored or not. Either way nobody gets in by this, as each new request reads the user.
+func (s *Server) applyAskedAccess(userID string, disabled bool) {
+	s.userAccessMu.Lock()
+	defer s.userAccessMu.Unlock()
+	if disabled {
+		s.openRequests.endAll(userID)
+	} else {
+		s.setHubDisabled(userID, false) // or they would get no events once they are let in
+	}
+}
+
+func (s *Server) setHubDisabled(userID string, disabled bool) {
+	if hub, ok := s.deps.Hub.(interface {
+		SetUserDisabled(userID string, disabled bool)
+	}); ok {
+		hub.SetUserDisabled(userID, disabled)
+	}
+}
+
 // applyOpenAccess is applyUserAccess for requests and events. It returns the user as stored.
 func (s *Server) applyOpenAccess(ctx context.Context, u model.User) model.User {
 	s.userAccessMu.Lock()
@@ -184,11 +204,7 @@ func (s *Server) applyOpenAccess(ctx context.Context, u model.User) model.User {
 	if cur, err := s.deps.Store.GetUser(ctx, u.ID); err == nil {
 		u = cur
 	}
-	if hub, ok := s.deps.Hub.(interface {
-		SetUserDisabled(userID string, disabled bool)
-	}); ok {
-		hub.SetUserDisabled(u.ID, u.Disabled)
-	}
+	s.setHubDisabled(u.ID, u.Disabled)
 	if u.Disabled {
 		s.openRequests.endAll(u.ID)
 	}

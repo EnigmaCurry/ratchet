@@ -434,8 +434,8 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		// An error does not say that nothing was stored.
 		if cur, gerr := s.deps.Store.GetUser(ctx, target.ID); gerr == nil {
 			s.applyUserAccess(ctx, target, cur)
-		} else if req.Disabled != nil && *req.Disabled {
-			s.openRequests.endAll(target.ID) // nor can it be asked; who may come back is asked again
+		} else if req.Disabled != nil {
+			s.applyAskedAccess(target.ID, *req.Disabled)
 		}
 		switch {
 		case errors.Is(err, errLastAdmin):

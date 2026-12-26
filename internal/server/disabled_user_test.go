@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/matrix"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
@@ -37,6 +39,7 @@ type accessEnv struct {
 	hub    *actor.EventHub
 	sb     *sshUntilDone
 	srv    *server.Server
+	matrix *matrix.Bridge
 	ts     *httptest.Server
 	logins map[string]*http.Cookie
 }
@@ -94,7 +97,8 @@ func newAccessEnv(t *testing.T, mode string, wrap func(*store.SQLiteStore) model
 		e.login("boss")
 		e.login("member")
 	}
-	e.srv = server.New(server.Deps{Cfg: cfg, Store: seen, Sandbox: e.sb, Vault: vault.New(), Hub: e.hub, Presence: e.hub, Actor: &fakeActor{st: st},
+	e.matrix = matrix.New(cfg, st, nil, nil)
+	e.srv = server.New(server.Deps{Cfg: cfg, Store: seen, Sandbox: e.sb, Vault: vault.New(), Hub: e.hub, Presence: e.hub, Actor: &fakeActor{st: st}, Matrix: e.matrix,
 		AuthMiddleware: mw, UserFromContext: auth.UserFromContext, UIHandler: ui.Handler()})
 	e.ts = httptest.NewServer(e.srv)
 	t.Cleanup(func() { // Close waits for the streams
@@ -704,6 +708,61 @@ func TestDisabledWithAnError(t *testing.T) {
 	}
 }
 
+// Enabling that is stored although it reports an error gives them their events back, also if
+// the store cannot say so.
+func TestEnabledWithAnError(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		st := &brokenEdit{}
+		e := newAccessEnv(t, "proxy", func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+		e.disable("member", true)
+		st.edit, st.read = true, read
+		if code, body := e.do(e.header("boss"), "PUT", "/api/admin/users/u-member", `{"disabled":false}`); code != 500 {
+			t.Fatalf("%d %s", code, body)
+		}
+		st.read = false
+		code, lines := e.stream(e.header("member"))
+		if code != 200 {
+			t.Fatalf("unreadable %v: %d", read, code)
+		}
+		e.publish("after")
+		wantEvent(t, lines, "after")
+	}
+}
+
+// Another edit with an error, of a user who cannot be read, takes nothing from them.
+func TestOtherEditWithAnError(t *testing.T) {
+	for _, edit := range []string{`{"max_total_cpus":3}`, `{"role":"admin"}`, `{"disabled":false}`} {
+		st := &brokenEdit{}
+		e := newAccessEnv(t, "proxy", func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+		_, lines := e.stream(e.header("member"))
+		st.edit, st.read = true, true
+		if code, body := e.do(e.header("boss"), "PUT", "/api/admin/users/u-member", edit); code != 500 {
+			t.Fatalf("%s: %d %s", edit, code, body)
+		}
+		e.publish("still")
+		wantEvent(t, lines, "still")
+	}
+}
+
+// Matrix is told when a user is disabled or enabled, not of other edits.
+func TestMatrixIsToldOfADisabling(t *testing.T) {
+	kicks := func(e *accessEnv) int { return reflect.ValueOf(e.matrix).Elem().FieldByName("kick").Len() }
+	for _, disabled := range []bool{true, false} {
+		e := newAccessEnv(t, "proxy", nil)
+		if code, body := e.do(e.header("boss"), "PUT", "/api/admin/users/u-member", `{"max_total_cpus":3}`); code != 200 || kicks(e) != 0 {
+			t.Errorf("another edit: %d %s, told %d times", code, body, kicks(e))
+		}
+		if !disabled {
+			if _, err := e.st.UpdateUserAdmin(t.Context(), model.User{ID: "u-member", Username: "member", Role: model.UserRoleUser, Disabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if e.disable("member", disabled); kicks(e) != 1 {
+			t.Errorf("disabled %v: Matrix was not told", disabled)
+		}
+	}
+}
+
 // An edit that failed takes nothing from a user who is enabled, nor does enabling them again.
 // Disabling again one who is stored as disabled ends what is open all the same.
 func TestDisablingAgain(t *testing.T) {
@@ -770,6 +829,23 @@ func TestDisabledDuringARequest(t *testing.T) {
 		}
 		if n := e.srv.OpenRequests(); n != 0 {
 			t.Errorf("%d users have requests registered that are over", n)
+		}
+	})
+}
+
+// A request that ends for another reason does not say that.
+func TestCancelledRequestOfAnEnabledUser(t *testing.T) {
+	inBothModes(t, func(t *testing.T, mode string) {
+		st := &cutOff{}
+		e := newAccessEnv(t, mode, func(real *store.SQLiteStore) model.Store { st.Store = real; return st })
+		ctx, cancel := context.WithCancel(t.Context())
+		st.during = cancel // the client leaves
+		req := httptest.NewRequestWithContext(ctx, "GET", "/api/ssh/keys", nil)
+		req.Header = e.header("member")
+		rec := httptest.NewRecorder()
+		e.srv.ServeHTTP(rec, req)
+		if ctx.Err() == nil || rec.Code == 403 || rec.Code < 400 || strings.Contains(rec.Body.String(), "disabled") {
+			t.Errorf("%v: %d %s", ctx.Err(), rec.Code, rec.Body)
 		}
 	})
 }
