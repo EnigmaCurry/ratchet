@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -415,7 +416,8 @@ func TestResetNamesAllThatIsLeft(t *testing.T) {
 }
 
 // An answer that is no list of containers is not "none": every path that must find the Pod's
-// containers fails, and names that. An empty list is "none".
+// containers fails, and names that. An empty list is "none", and so is null, as which Go encodes a
+// nil slice.
 func TestListThatIsNone(t *testing.T) {
 	ctx := context.Background()
 	all := map[string]func(*collision) error{
@@ -424,7 +426,7 @@ func TestListThatIsNone(t *testing.T) {
 	for op, run := range ends {
 		all[op] = func(c *collision) error { return run(ctx, c.m, c.pod) }
 	}
-	for _, body := range []string{"", "null", "[{}]", `[{"Id":""}]`, "{}", "204", "[]", "[] "} {
+	for _, body := range []string{"", "204", "{}", "[{}]", "[null]", `[{"Id":""}]`, `[{"Id":"cid-1"}`, "[", "nul", "<html>", `"null"`, "[]", "[]\n", "null", "null\n"} {
 		for op, run := range all {
 			c := newCollision(t)
 			if op == "lock" {
@@ -440,7 +442,7 @@ func TestListThatIsNone(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
 			err := run(c)
-			if none := strings.TrimSpace(body) == "[]"; none != (err == nil) {
+			if none := slices.Contains([]string{"[]", "null"}, strings.TrimSpace(body)); none != (err == nil) {
 				t.Errorf("%s, list %q: %v", op, body, err)
 			}
 			if op == "delete" && (err != nil) != c.f.volumes[PodVolumeName(c.pod)] {

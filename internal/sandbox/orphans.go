@@ -231,12 +231,19 @@ func (c *DockerClient) containersWith(ctx context.Context, filter, value string)
 	if err != nil {
 		return nil, err
 	}
-	_, err = c.doJSON(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filters)}}, nil, &out)
-	if err != nil {
+	var body json.RawMessage
+	if _, err = c.doJSON(ctx, http.MethodGet, "/containers/json", url.Values{"all": {"1"}, "filters": {string(filters)}}, nil, &body); err != nil {
 		return nil, err
 	}
-	// Not taken for "none": no list at all (null, or no body), or what is no container.
-	if out == nil || slices.ContainsFunc(out, func(c ContainerSummary) bool { return c.ID == "" }) {
+	// "None" is [], or null, as which Go encodes a nil slice. No body at all is not, nor is
+	// a list of what is no container.
+	if len(body) == 0 {
+		return nil, errors.New("docker: the engine's answer to a list of containers is empty")
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("docker: the engine's answer is no list of containers: %w", err)
+	}
+	if slices.ContainsFunc(out, func(c ContainerSummary) bool { return c.ID == "" }) {
 		return nil, errors.New("docker: the engine's answer is no list of containers")
 	}
 	return out, nil
