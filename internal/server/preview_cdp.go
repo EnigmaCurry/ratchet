@@ -912,6 +912,7 @@ type cdpStatusMsg struct {
 	URL      string           `json:"url,omitempty"`
 	Viewport cdpViewportState `json:"viewport"`
 	Error    string           `json:"error,omitempty"`
+	Code     string           `json:"code,omitempty"` // "pod_asleep" says why it stopped; the page does not go by Error
 }
 
 type cdpFrameMsg struct {
@@ -3174,9 +3175,9 @@ func (s *Server) sendCDPViewerError(pod model.Pod, viewer *cdpViewer, sess *podC
 	sess.mu.Unlock()
 
 	status := "error"
-	errText := err.Error()
+	errText, code := err.Error(), ""
 	if errors.Is(err, sandbox.ErrPodNotRunning) {
-		status = "stopped"
+		status, code = "stopped", "pod_asleep"
 		errText = "Pod is asleep — wake it in Ratchet to preview."
 	}
 	viewer.enqueueControl(cdpStatusMsg{
@@ -3187,6 +3188,7 @@ func (s *Server) sendCDPViewerError(pod model.Pod, viewer *cdpViewer, sess *podC
 		URL:      curURL,
 		Viewport: vp,
 		Error:    errText,
+		Code:     code,
 	})
 }
 

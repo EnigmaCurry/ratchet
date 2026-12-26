@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -587,6 +588,86 @@ func TestFileWriteExact(t *testing.T) {
 	}
 }
 
+// TestStoppedFileWrite: a write that Stop cuts, before or after the new content is in place, is
+// told to the bot and on the card as stopped, not as failed. Other errors stay failures.
+func TestStoppedFileWrite(t *testing.T) {
+	const plain, memory, stopped = "/workspace/a.txt", "/workspace/bots/dev/MEMORY.md", "stopped; the file may have changed"
+	for _, c := range []struct {
+		name, path, after string
+		call              model.ToolCall
+	}{
+		{"write", plain, "NEW", writeCall(plain, "NEW", false)},
+		{"append", plain, "OLDNEW", writeCall(plain, "NEW", true)},
+		{"edit", plain, "NEW", editCall(plain, "OLD", "NEW")},
+		{"memory", memory, "NEW", toolCallJSON("m", "memory_update", map[string]any{"action": "write", "content": "NEW"})},
+		{"approved write", sshConfig, "NEW", writeCall(sshConfig, "NEW", false)},
+		{"approved append", sshConfig, "OLDNEW", writeCall(sshConfig, "NEW", true)},
+		{"approved edit", sshConfig, "NEW", editCall(sshConfig, "OLD", "NEW")},
+	} {
+		for _, how := range []string{"before", "after", "real error"} {
+			t.Run(c.name+" "+how, func(t *testing.T) {
+				g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+				g.put(c.path, "OLD")
+				g.sandbox.cutAfter = how == "after"
+				g.sandbox.cutWrite = func() { g.engine.StopBot(g.bot.ID) }
+				if how == "real error" {
+					g.sandbox.cutWrite = nil
+					g.sandbox.writeErr = errors.New("sandbox: write failed (exit 1): no space")
+				}
+				events, unsubscribe := g.hub.Subscribe()
+				defer unsubscribe()
+				g.llm.mu.Lock()
+				g.llm.byModel["m-file"] = []model.ChatResponse{{ToolCalls: []model.ToolCall{c.call}}, {Content: "done"}}
+				g.llm.mu.Unlock()
+				if _, err := g.engine.SendUserMessage(context.Background(), g.bot.ID, "alice", "go"); err != nil {
+					t.Fatal(err)
+				}
+				approved := c.path == sshConfig
+				if approved {
+					waitFor(t, func() bool { return len(g.pending(t)) == 1 }, "a card")
+					apr := g.one(t)
+					if _, err := g.engine.ResolveBashApproval(context.Background(), g.bot.ID, apr.ID, "alice", model.BashApprovalActionRequest{Decision: "approve", CommandSHA256: apr.CommandSHA256}, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want, verdict := stopped, model.BashApprovalVerdictStopped
+				if how == "real error" {
+					want, verdict = "error: sandbox: write failed (exit 1): no space", model.BashApprovalVerdictFailed
+				}
+				waitFor(t, func() bool {
+					told := g.told(t)
+					return strings.Contains(told, want) && (!approved || strings.Contains(told, `"verdict":"`+verdict+`"`))
+				}, "the bot is told "+want)
+				told := g.told(t)
+				if strings.Contains(told, "context canceled") || (how != "real error") == strings.Contains(told, "error: ") {
+					t.Errorf("told:\n%s", told)
+				}
+				if approved {
+					other := model.BashApprovalVerdictStopped + model.BashApprovalVerdictFailed
+					other = strings.Replace(other, verdict, "", 1)
+					if strings.Contains(told, `"verdict":"`+other+`"`) || how != "real error" && !strings.Contains(told, `"reason":"`+stopped+`"`) {
+						t.Errorf("the card:\n%s", told)
+					}
+				}
+				content := "OLD"
+				if how == "after" {
+					content = c.after
+				}
+				if s, _ := g.file(c.path); s != content {
+					t.Errorf("content %q, want %q", s, content)
+				}
+				shown := false // an open view of the file reads it again
+				for len(events) > 0 {
+					shown = (<-events).Type == "workspace_changed" || shown
+				}
+				if shown != (how != "real error") {
+					t.Errorf("workspace_changed: %v", shown)
+				}
+			})
+		}
+	}
+}
+
 type unreadableSandbox struct {
 	*fakeSandbox
 	err error
@@ -614,6 +695,13 @@ func TestAppendUnreadable(t *testing.T) {
 				t.Errorf("%s, %s: %q\n%s", path, msg, s, g.told(t))
 			}
 		}
+	}
+	cut := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
+	cut.put("/workspace/a.txt", "KEEP ME\n")
+	cut.engine.deps.Sandbox = unreadableSandbox{cut.sandbox, fmt.Errorf("sandbox: read: %w", context.Canceled)}
+	cut.say(t, model.BotStateSleeping, writeCall("/workspace/a.txt", "more\n", true))
+	if s, _ := cut.file("/workspace/a.txt"); s != "KEEP ME\n" || !strings.Contains(cut.told(t), "stopped; nothing was appended") || strings.Contains(cut.told(t), "error: ") {
+		t.Errorf("stopped while it is read: %q\n%s", s, cut.told(t))
 	}
 	g := newFileGate(t, model.Pod{BashApprovalPolicy: rulesPolicy()}, nil)
 	g.say(t, model.BotStateSleeping, writeCall("/workspace/new.txt", "first\n", true), writeCall("/workspace/new.txt", "second\n", true))

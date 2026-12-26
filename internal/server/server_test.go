@@ -627,6 +627,7 @@ type fakeSandbox struct {
 	quotaCPUs   float64         // the QuotaCPUCap and QuotaMemoryCapMB of PodStatus
 	quotaMemMB  int64
 	onStatus    func() // called by PodStatus first, if not nil
+	onTop       func() // called by PodTop first, if not nil
 	renames     []renameReq
 
 	volumeUsage   model.PodVolumeUsage
@@ -1259,6 +1260,9 @@ func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVM
 	return st, nil
 }
 func (f *fakeSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if f.onTop != nil {
+		f.onTop()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.topStatus, f.topErr

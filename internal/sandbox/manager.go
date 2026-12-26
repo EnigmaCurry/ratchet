@@ -380,6 +380,18 @@ type podState struct {
 
 	// Per-process CPU delta samples keyed by "<pid>:<starttime>".
 	procSamples map[string]procCPUSample
+
+	// The execs of procTopScript that may still run, by their id.
+	topExecs map[string]*topExec
+	// What the last list of procTopScript had, nil if it could not make one: only these
+	// can be killed by their PID (KillPodPID). Not guarded by mu.
+	listed atomic.Pointer[listedProcs]
+}
+
+// listedProcs are the PIDs, as in the container, of a list of its processes.
+type listedProcs struct {
+	containerID string
+	pids        map[int]bool
 }
 
 // lock takes ps.mu and returns ctx bound to the Pod's holder aborts: the
@@ -576,7 +588,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{key: key, jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
+		ps = &podState{key: key, jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, topExecs: map[string]*topExec{}, shaderSlot: make(chan struct{}, 1), monitors: map[string]*podMonitor{}}
 		m.pods[key] = ps
 	}
 	return ps
@@ -1944,7 +1956,7 @@ func (m *SandboxManager) listProcessesLocked(ctx context.Context, ps *podState) 
 		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", j.ProcID, j.Command, state, j.LogPath))
 	}
 	if ps.containerID != "" {
-		if top, err := m.docker.ContainerTop(ctx, ps.containerID); err == nil {
+		if top, err := m.containerTopLocked(ctx, ps, ps.containerID); err == nil {
 			for _, p := range userProcesses(top) {
 				lines = append(lines, fmt.Sprintf("pid\t%d\t%s", p.PID, p.Command))
 			}
@@ -4127,7 +4139,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 
 	userProcs := 0
 	var procs []model.ProcessInfo
-	if top, err := m.docker.ContainerTop(ctx, cid); err == nil {
+	if top, err := m.containerTopLocked(ctx, ps, cid); err == nil {
 		userProcs = countUserProcs(top)
 		procs = processesFromTop(top)
 	}
@@ -4261,8 +4273,10 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 // shell ($$) so the probe never appears in `top`, and emits tab-separated rows:
 // pid, ppid, user, state, threads, utime, stime, starttime, rss_kb, uptime
 // (centiseconds), cmdline — plus "PROC\t<procID>\t<pid>" rows for tracked jobs.
+// The first line is "SELF\t<pid>", its own (topExec).
 // It reads /proc, or $RATCHET_TOP_PROC in tests (the exec's env is empty).
 const procTopScript = `set -u
+printf 'SELF\t%s\n' "$$"
 P=${RATCHET_TOP_PROC:-/proc}
 uptime=$(awk '{printf "%.0f", $1 * 100}' "$P/uptime" 2>/dev/null || echo 0)
 mypid=$$
@@ -4277,6 +4291,8 @@ for pf in /workspace/.ratchet/procs/*.pid; do
   printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
 done
 for p in "$P"/[0-9]*; do
+  # Nobody waits longer (serverExecTimeout), and no second one is to run beside it.
+  [ "$SECONDS" -lt 30 ] || exit 1
   pid=${p##*/}
   [ "$pid" = "$mypid" ] && continue
   stat=$(cat "$p/stat" 2>/dev/null) || continue
@@ -4301,6 +4317,10 @@ for p in "$P"/[0-9]*; do
   [ -n "$cmd" ] || cmd="[${comm//[$'\t\n\r']/ }]"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$user" "$state" "$threads" "$utime" "$stime" "$start" "$rss" "$uptime" "$cmd"
 done`
+
+// procTopScriptMark is in the command line of procTopScript. Another process can have it too:
+// see topExec.in.
+const procTopScriptMark = "P=${RATCHET_TOP_PROC:-/proc}"
 
 // parseProcTopOutput parses procTopScript output into ProcessInfo with
 // instantaneous per-process CPU deltas against ps.procSamples. Returns the
@@ -4499,29 +4519,46 @@ func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 
 // PodTop gathers fresh container + per-process telemetry without booting a
 // reaped container.
+//
+// ps.mu is not held while the script runs: it takes seconds in a busy Pod, for which
+// neither its status nor its bots' tools are to wait.
 func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	for {
+		st, again, err := m.podTop(ctx, pod)
+		if !again {
+			return st, err
+		}
+		if err := ctx.Err(); err != nil {
+			return model.PodVMStatus{}, err
+		}
+	}
+}
+
+// podTop is one try of PodTop. again: the container was replaced or removed meanwhile.
+func (m *SandboxManager) podTop(callCtx context.Context, pod model.Pod) (st model.PodVMStatus, again bool, err error) {
+	ctx := callCtx
 	if reaped := m.reapedStatus(pod); reaped.Locked {
-		return reaped, nil
+		return reaped, false, nil
 	}
 	insp, err := m.inspectPodContainer(ctx, pod)
 	if errors.Is(err, ErrNotFound) {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 	if err != nil {
-		return model.PodVMStatus{}, err
+		return model.PodVMStatus{}, false, err
 	}
 	if !insp.State.Running {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 
 	ps := m.getPodState(podKey(pod))
-	ctx, unlock := ps.lock(ctx)
-	defer unlock()
+	ctx, unlock := ps.lock(callCtx)
+	defer func() { unlock() }()
 	if insp, err = m.trackLocked(ctx, ps, pod, insp); err != nil {
-		return model.PodVMStatus{}, err
+		return model.PodVMStatus{}, false, err
 	}
 	if insp == nil {
-		return m.reapedStatus(pod), nil
+		return m.reapedStatus(pod), false, nil
 	}
 	ps.seePod(pod)
 
@@ -4530,20 +4567,58 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 
 	var procs []model.ProcessInfo
 	pidToProc := map[int]string{}
-	topCtx, topCancel := context.WithTimeout(ctx, serverExecTimeout)
-	stdout, _, code, err := m.execInContainer(topCtx, insp.ID, cleanUserExec(ExecConfig{
+	topCtx, topCancel := context.WithTimeout(callCtx, serverExecTimeout)
+	defer topCancel()
+	cfg := cleanUserExec(ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
-	}, nil, "bash", "-c", procTopScript), false)
-	topCancel()
-	if err == nil && code == 0 {
-		procs, pidToProc = parseProcTopOutput(stdout, now, ps.lastMemLimit, ps)
+	}, nil, "bash", "-c", procTopScript)
+	if cfg.User == "" {
+		cfg.User = sandboxUserSpec
 	}
-	if len(procs) == 0 {
-		// Graceful fallback (e.g. tests without a /proc emulation).
-		if top, terr := m.docker.ContainerTop(ctx, insp.ID); terr == nil {
-			procs = processesFromTop(top)
+	var stdout []byte
+	code := 0
+	createCtx, createCancel := context.WithTimeout(ctx, serverExecTimeout) // a teardown ends it
+	execID, err := m.docker.CreateExec(createCtx, insp.ID, cfg)
+	createCancel()
+	if err != nil && ctx.Err() != nil && callCtx.Err() == nil {
+		return model.PodVMStatus{}, true, nil
+	}
+	if err == nil {
+		script := &topExec{told: make(chan struct{})}
+		ps.topExecs[execID] = script
+		unlock()
+		stdout, _, code, err = m.docker.startExecWatched(topCtx, execID, nil, script)
+		ctx, unlock = ps.lock(callCtx)
+		if script.left = err != nil; !script.left {
+			delete(ps.topExecs, execID)
 		}
+	}
+	if ps.containerID != insp.ID {
+		return model.PodVMStatus{}, true, nil
+	}
+	if err == nil && code == 0 {
+		procs, pidToProc = parseProcTopOutput(string(stdout), now, ps.lastMemLimit, ps)
+	}
+	fromEngine := len(procs) == 0
+	if fromEngine {
+		// The engine's list has its own PIDs, which are not to be taken for those in the
+		// container.
+		ps.listed.Store(nil)
+		top, terr := m.containerTopLocked(ctx, ps, insp.ID)
+		if terr != nil && ctx.Err() != nil && callCtx.Err() == nil {
+			return model.PodVMStatus{}, true, nil // a teardown waits for ps.mu
+		}
+		if terr != nil {
+			return model.PodVMStatus{}, false, errors.Join(err, terr)
+		}
+		procs = processesFromTop(top)
+	} else {
+		listed := &listedProcs{containerID: insp.ID, pids: map[int]bool{}}
+		for _, p := range procs {
+			listed.pids[p.PID] = true
+		}
+		ps.listed.Store(listed)
 	}
 
 	for i := range procs {
@@ -4567,7 +4642,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	if runningImage == "" {
 		runningImage = m.sandboxImage(pod)
 	}
-	st := model.PodVMStatus{
+	st = model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "active",
@@ -4583,7 +4658,10 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		MemoryLimitBytes: memLimitBytes,
 		MemoryLimitMB:    caps.memoryMB,
 		Processes:        procs,
+		TmuxActive:       hasTmuxProcess(procs),
 		SampledAt:        ps.lastSampledAt,
+
+		ProcessesFromEngine: fromEngine && len(procs) > 0,
 	}
 	m.setQuotaCaps(ctx, pod, &st)
 	if ps.activeTurns > 0 || userProcs > 0 {
@@ -4599,7 +4677,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	st.Error = ps.bootPendingError(st.ContainerID)
 	st.BootHeld = m.bootHeldFor(ctx, pod, st.ContainerID)
 	m.applyLockMeta(pod, &st)
-	return st, nil
+	return st, false, nil
 }
 
 // operatorSandboxImage is the operator-configured sandbox image
@@ -5135,7 +5213,9 @@ func killPodPIDScript(pid int, sig string) string {
 }
 
 // KillPodPID signals a single process (or its process group) inside a running
-// container, guarding the `sleep infinity` anchor.
+// container, guarding the `sleep infinity` anchor. pid has to be in the last list that PodTop
+// made in this container: one from elsewhere (an engine's, or of an earlier container) could be
+// that of another process.
 func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	if pid <= 1 {
 		return fmt.Errorf("sandbox: cannot kill pid %d (pid must be > 1)", pid)
@@ -5154,6 +5234,10 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 	}
 	if !insp.State.Running {
 		return errors.New("sandbox: pod container is not running")
+	}
+
+	if l := m.getPodState(podKey(pod)).listed.Load(); l == nil || l.containerID != insp.ID || !l.pids[pid] {
+		return fmt.Errorf("sandbox: PID %d is not in the last list of the processes in this container; wait for a fresh list", pid)
 	}
 
 	script := killPodPIDScript(pid, sig)
@@ -5399,7 +5483,7 @@ func (m *SandboxManager) idleLocked(ctx context.Context, ps *podState, cid strin
 	if ps.activeTurns > 0 {
 		return false
 	}
-	top, err := m.docker.ContainerTop(ctx, cid)
+	top, err := m.containerTopLocked(ctx, ps, cid)
 	return err == nil && countUserProcs(top) == 0
 }
 
@@ -6656,7 +6740,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	}
 	m.dropStaleIDLocked(probe, ps, ps.pod)
 	cid := ps.containerID
-	top, err := m.docker.ContainerTop(probe, cid)
+	top, err := m.containerTopLocked(probe, ps, cid)
 	if err != nil {
 		dead := errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict)
 		if !dead {
@@ -6721,6 +6805,155 @@ func topColumnIndices(titles []string) (pidIdx, cmdIdx, stateIdx int) {
 // namespace PID 1.
 func countUserProcs(top *ContainerTopResponse) int {
 	return len(userProcesses(top))
+}
+
+// topExec is an exec of procTopScript.
+type topExec struct {
+	pid  int           // the engine's PID of its shell, 0 while not known
+	told chan struct{} // closed once the script told self, its own PID in the container
+	self int
+	left bool // nobody waits for it any more, but it may still run
+	head []byte
+}
+
+// topSelfWait is how long a list of processes waits for a script that has just begun to tell
+// its PID.
+const topSelfWait = time.Second
+
+// Write gets the output of the script, whose first line has its PID.
+func (ex *topExec) Write(p []byte) (int, error) {
+	if ex.head == nil {
+		ex.head = make([]byte, 0, 32)
+	}
+	select {
+	case <-ex.told:
+	default:
+		ex.head = append(ex.head, p[:min(len(p), cap(ex.head)-len(ex.head))]...)
+		if line, _, ok := bytes.Cut(ex.head, []byte("\n")); ok {
+			pid, _ := strings.CutPrefix(string(line), "SELF\t")
+			ex.self, _ = strconv.Atoi(pid)
+			close(ex.told)
+		}
+	}
+	return len(p), nil
+}
+
+// in is the PID that the script has in a list of the engine's, "" if it is not there. An engine
+// lists its own PIDs, or like Podman those in the container. The PID decides; that it also
+// has the script as its command only tells it from another with the same number.
+func (ex *topExec) in(script map[string]bool) string {
+	if pid := strconv.Itoa(ex.pid); ex.pid > 0 && script[pid] {
+		return pid
+	}
+	select {
+	case <-ex.told:
+		if pid := strconv.Itoa(ex.self); ex.self > 0 && script[pid] {
+			return pid
+		}
+	default:
+	}
+	return ""
+}
+
+// containerTopLocked is the engine's list of the processes in container cid, without those of
+// procTopScript: a Pod is not busy because somebody looks at its processes. Which they are is
+// known by the PID of the exec, from the engine and from the script's own output; a process
+// cannot make itself one of them. Caller must hold ps.mu.
+func (m *SandboxManager) containerTopLocked(ctx context.Context, ps *podState, cid string) (*ContainerTopResponse, error) {
+	m.findTopExecsLocked(ctx, ps, false)
+	top, err := m.docker.ContainerTop(ctx, cid)
+	if err != nil {
+		return nil, err
+	}
+	if len(ps.topExecs) == 0 {
+		return top, nil
+	}
+	m.findTopExecsLocked(ctx, ps, true) // one that began in between
+	script := withTopScriptMark(top)
+	ours := map[string]bool{}
+	var wait <-chan time.Time
+	for _, ex := range ps.topExecs {
+		pid := ex.in(script)
+		if pid == "" && !ex.left && len(script) > len(ours) {
+			if wait == nil {
+				wait = time.After(topSelfWait)
+			}
+			select {
+			case <-ex.told:
+				pid = ex.in(script)
+			case <-wait:
+			case <-ctx.Done():
+			}
+		}
+		if pid != "" {
+			ours[pid] = true
+		}
+	}
+	return withoutTopScript(top, ours), nil
+}
+
+// withTopScriptMark are the PIDs in top of what looks like procTopScript.
+func withTopScriptMark(top *ContainerTopResponse) map[string]bool {
+	pids := map[string]bool{}
+	pidIdx, cmdIdx, _ := topColumnIndices(top.Titles)
+	if pidIdx < 0 || cmdIdx < 0 {
+		return pids
+	}
+	for _, p := range top.Processes {
+		if len(p) > max(pidIdx, cmdIdx) && strings.Contains(p[cmdIdx], procTopScriptMark) {
+			pids[strings.TrimSpace(p[pidIdx])] = true
+		}
+	}
+	return pids
+}
+
+// findTopExecsLocked asks the engine for the PIDs of ps.topExecs, or only for those not known
+// yet, and forgets the ones that were left and have ended.
+func (m *SandboxManager) findTopExecsLocked(ctx context.Context, ps *podState, unknown bool) {
+	for id, ex := range ps.topExecs {
+		if unknown && ex.pid > 0 {
+			continue
+		}
+		insp, err := m.docker.InspectExec(ctx, id)
+		switch {
+		case ex.left && (errors.Is(err, ErrNotFound) || (err == nil && !insp.Running)):
+			delete(ps.topExecs, id)
+		case err == nil && insp.Running:
+			ex.pid = insp.Pid
+		}
+	}
+}
+
+// withoutTopScript leaves out the processes with a PID of ours and their descendants.
+func withoutTopScript(top *ContainerTopResponse, ours map[string]bool) *ContainerTopResponse {
+	pidIdx, _, _ := topColumnIndices(top.Titles)
+	ppidIdx := slices.IndexFunc(top.Titles, func(t string) bool { return strings.EqualFold(strings.TrimSpace(t), "PPID") })
+	if len(ours) == 0 || pidIdx < 0 {
+		return top
+	}
+	parent := map[string]string{}
+	for _, p := range top.Processes {
+		if ppidIdx >= 0 && len(p) > max(pidIdx, ppidIdx) {
+			parent[strings.TrimSpace(p[pidIdx])] = strings.TrimSpace(p[ppidIdx])
+		}
+	}
+	out := *top
+	out.Processes = slices.DeleteFunc(slices.Clone(top.Processes), func(p []string) bool {
+		if len(p) <= pidIdx {
+			return false
+		}
+		pid := strings.TrimSpace(p[pidIdx])
+		for range len(parent) + 1 { // ends also if the table goes round in a circle
+			if ours[pid] {
+				return true
+			}
+			if pid = parent[pid]; pid == "" {
+				break
+			}
+		}
+		return false
+	})
+	return &out
 }
 
 func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {

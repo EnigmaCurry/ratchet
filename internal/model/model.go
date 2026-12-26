@@ -1103,11 +1103,11 @@ type SkillMeta struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-// PodVMStatus describes the live container state of a Pod's stateless sandbox.
 // PodStateUnknown is the state of a Pod whose sandbox did not answer in time. Only what the
 // server knows by itself, such as the lock, is in that status; the page keeps the rest that it has.
 const PodStateUnknown = "unknown"
 
+// PodVMStatus describes the live container state of a Pod's stateless sandbox.
 type PodVMStatus struct {
 	PodID            string  `json:"pod_id"`
 	PodSlug          string  `json:"pod_slug"`
@@ -1127,13 +1127,26 @@ type PodVMStatus struct {
 	QuotaCPUCap      float64       `json:"quota_cpu_cap,omitempty"`
 	QuotaMemoryCapMB int64         `json:"quota_memory_cap_mb,omitempty"`
 	Processes        []ProcessInfo `json:"processes,omitempty"`
-	TmuxActive       bool          `json:"tmux_active,omitempty"`
-	Encrypted        bool          `json:"encrypted,omitempty"`
-	Locked           bool          `json:"locked,omitempty"`
-	UnlockedUntil    *time.Time    `json:"unlocked_until,omitempty"`
-	AutoLockSeconds  int           `json:"auto_lock_seconds,omitempty"`
-	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
-	IdleSince        *time.Time    `json:"idle_since,omitempty"`
+	// Of the live top: newer processes are still being gathered. Processes are the last ones,
+	// from so many seconds ago, or none if there were none lately.
+	ProcessesPending bool    `json:"processes_pending,omitempty"`
+	ProcessesAgeSec  float64 `json:"processes_age_seconds,omitempty"`
+	// With ProcessesPending: a process was killed since Processes began to be gathered, and
+	// why (and how long ago) the last gathering failed, if none succeeded since.
+	ProcessesBeforeKill  bool    `json:"processes_before_kill,omitempty"`
+	ProcessesError       string  `json:"processes_error,omitempty"`
+	ProcessesErrorAgeSec float64 `json:"processes_error_age_seconds,omitempty"`
+	// Of the live top: Processes are the engine's list, as there is none from inside the
+	// container. Its PIDs are not those in the container and cannot be killed by.
+	ProcessesFromEngine bool `json:"processes_from_engine,omitempty"`
+
+	TmuxActive      bool       `json:"tmux_active,omitempty"`
+	Encrypted       bool       `json:"encrypted,omitempty"`
+	Locked          bool       `json:"locked,omitempty"`
+	UnlockedUntil   *time.Time `json:"unlocked_until,omitempty"`
+	AutoLockSeconds int        `json:"auto_lock_seconds,omitempty"`
+	SampledAt       *time.Time `json:"sampled_at,omitempty"`
+	IdleSince       *time.Time `json:"idle_since,omitempty"`
 	// Error, when set, says why the Pod cannot boot (e.g. an encrypted Pod
 	// on Podman); the Pod's state and data are otherwise unchanged.
 	Error            string `json:"error,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 )
@@ -48,6 +49,7 @@ func (s *Server) finishPodLock(podID string) error {
 	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		failed = append(failed, ownFailure(s.deps.Sandbox.ResetPodVM(ctx, pod)))
+		actor.ForgetPodTop(s.deps.Sandbox, pod.ID) // its processes are not to stay in memory
 	}
 	s.publishPodVMStatus(ctx, pod)
 	return errors.Join(failed...)

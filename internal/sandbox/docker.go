@@ -242,6 +242,7 @@ type ExecInspect struct {
 	ID       string `json:"ID"`
 	Running  bool   `json:"Running"`
 	ExitCode int    `json:"ExitCode"`
+	Pid      int    `json:"Pid"` // the engine's, not the one in the container
 }
 
 // DockerClient is a minimal pure-Go Docker Engine HTTP client supporting
@@ -1293,11 +1294,21 @@ func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady 
 // Past execStdoutMax bytes of stdout the exec is cut off and fails with
 // errExecOutputTooLarge; stderr past execStderrMax is dropped.
 func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, stdin io.Reader) (stdout, stderr []byte, exitCode int, err error) {
+	return c.startExecWatched(ctx, execID, stdin, nil)
+}
+
+// startExecWatched is StartExecAttached for who wants the stdout also as it comes: watch, if
+// not nil, gets it too.
+func (c *DockerClient) startExecWatched(ctx context.Context, execID string, stdin io.Reader, watch io.Writer) (stdout, stderr []byte, exitCode int, err error) {
 	xctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	so := &capBuffer{max: execStdoutMax, cut: cancel}
 	se := &capBuffer{max: execStderrMax}
-	code, err := c.StartExecStream(xctx, execID, stdin, so, se)
+	var out io.Writer = so
+	if watch != nil {
+		out = io.MultiWriter(so, watch)
+	}
+	code, err := c.StartExecStream(xctx, execID, stdin, out, se)
 	if so.over {
 		return nil, se.buf, 0, errExecOutputTooLarge
 	}

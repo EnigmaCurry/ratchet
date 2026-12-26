@@ -1437,6 +1437,12 @@ export function formatDecisionBadge(decision) {
         cls: "danger",
         detail: decision.reason ? `Error: ${decision.reason}` : "",
       };
+    case "stopped":
+      return {
+        label: `Approved by ${who}, then ${decision.reason || "stopped; the file may have changed"}`,
+        cls: "warn",
+        detail: "",
+      };
     case "cancelled":
       return {
         label: "Cancelled",
@@ -1458,6 +1464,7 @@ export function decisionToast(decision, tool, ruleAdded) {
 }
 
 export function writeFailedToast(decision) {
+  if (decision && decision.verdict === "stopped") return `The approved ${FILE_TOOLS.includes(decision.tool) ? decision.tool : "file write"} was ${decision.reason || "stopped"}`;
   if (!decision || decision.verdict !== "failed") return "";
   return `The approved ${FILE_TOOLS.includes(decision.tool) ? decision.tool : "file write"} failed: see the card`;
 }
@@ -1467,7 +1474,9 @@ export function writeFailedToast(decision) {
 export function approvedResultBadge(content) {
   const [, tool] = /Approved file write \([^,()]*, tool=(write_file|edit_file),/.exec(content) || [];
   if (!tool) return { label: "Approved command output", failed: false };
-  const failed = /^error: /.test(String(content).split(/ approved by [^\n]*:\n/)[1] || "");
+  const output = String(content).split(/ approved by [^\n]*:\n/)[1] || "";
+  if (/^stopped; /.test(output)) return { label: `Approved ${tool} stopped`, failed: false };
+  const failed = /^error: /.test(output);
   return { label: failed ? `Approved ${tool} failed` : `Approved ${tool} result`, failed };
 }
 

@@ -3591,7 +3591,9 @@ function renderHeader() {
     activeSchedCount > 0 ? `${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"}` : "",
     budgetAlertTitle,
   ].filter(Boolean).join(", ");
-  $("#header").innerHTML = `
+  const head = $("#header");
+  const focused = headerFocusSelector(head);
+  head.innerHTML = `
     ${renderTileWorkspaceTabs()}
     <div class="header-spacer"></div>
     ${threadActionsHtml}
@@ -3739,6 +3741,20 @@ function renderHeader() {
   `;
   updateTtsSpeakingPill();
   fitHeaderToWidth();
+  const again = focused ? head.querySelector(focused) : null;
+  if (again) again.focus({ preventScroll: true });
+}
+
+// headerFocusSelector finds the focused button of the header, or of a menu that is open in it,
+// again once the header is redrawn.
+function headerFocusSelector(head) {
+  const el = head.contains && head.contains(document.activeElement) ? document.activeElement : null;
+  if (!el || el.tagName !== "BUTTON") return "";
+  if (el.id) return `#${CSS.escape(el.id)}`;
+  // A badge and an item of the menu can do the same: it is the one in the same part.
+  const part = el.closest("[id]");
+  const attrs = [...el.attributes].filter((a) => a.name.startsWith("data-") && a.value);
+  return attrs.length ? `${part ? `#${CSS.escape(part.id)} ` : ""}button${attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("")}` : "";
 }
 
 // Keep every header control on screen whatever the width (phones, a narrow
@@ -4274,9 +4290,10 @@ function vmPill(vm, pod) {
     const tip = "Encrypted workspace is locked — click to unlock with your hardware security key or offline recovery key";
     return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
   }
-  if (s === "reaped") return "";
-  if (s === "unknown") {
-    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="Not known whether this Pod runs: the sandbox does not answer" aria-label="Pod state unknown — open live top">\u2753</button></span>`;
+  if (s === "reaped" && !vm.stale) return "";
+  if (s === "unknown" || s === "reaped") {
+    const [tip, label] = s === "unknown" ? ["Not known whether this Pod runs", "Pod state unknown"] : ["Stopped when last known", "Pod stopped when last known"];
+    return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" data-vm-unknown title="${tip}: the sandbox does not answer" aria-label="${label} — open live top">\u2753</button></span>`;
   }
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
@@ -4285,9 +4302,9 @@ function vmPill(vm, pod) {
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
-  const tip = `Container: ${cname}\nState: ${s}${vm.stale ? " (last known: the sandbox does not answer)" : ""}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const tip = `Container: ${cname}\nState: ${s}${lastKnown(vm)}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
-  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button></span>`;
+  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s}${vm.stale ? ", last known" : ""} — open live top`)}">${emoji}</button></span>`;
 }
 
 // The `>_` Pod terminal button, shown on every unlocked Pod row whatever the
@@ -4301,12 +4318,23 @@ function podTerminalButton(pod) {
   const running = Boolean(vm && vm.tmux_active);
   const unknown = !running && Boolean(vm && vm.state === "unknown");
   const tip = running
-    ? "Pod terminal: running (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one"
+    ? `Pod terminal: running${lastKnown(vm)} (tmux session keeping the container alive) — click to open its terminal tile, Shift+click for a new one`
     : unknown
     ? "Pod terminal: not known whether it runs — click to open a terminal tile, Shift+click for a new one"
-    : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
-  const label = running ? "Open Pod terminal (running)" : unknown ? "Open Pod terminal (state unknown)" : "Open Pod terminal (not running)";
+    : `Pod terminal: not running${lastKnown(vm)} — click to open a terminal tile, Shift+click for a new one`;
+  const old = vm && vm.stale ? ", last known" : "";
+  const label = running ? `Open Pod terminal (running${old})` : unknown ? "Open Pod terminal (state unknown)" : `Open Pod terminal (not running${old})`;
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
+}
+
+// lastKnown marks what is shown from a status that the sandbox does not confirm any more.
+function lastKnown(vm) {
+  return vm && vm.stale ? " (last known: the sandbox does not answer)" : "";
+}
+
+// terminalDot says in the tile switcher that the Pod's terminal runs.
+function terminalDot(vm) {
+  return `<span class="pane-dot live${vm.stale ? " stale" : ""}"${vm.stale ? ` title="Terminal running${lastKnown(vm)}"` : ""}></span>`;
 }
 
 const SPEAKER_ON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.5M12.8 3.7C14.3 4.9 15 6.4 15 8C15 9.6 14.3 11.1 12.8 12.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
@@ -7800,12 +7828,24 @@ function renderTurnInterimNotes(steps, botId = "") {
   return `<div class="turn-interim-notes">${items}</div>`;
 }
 
+// stepClass is "failed", "write-stopped" for a file write that was stopped, "not-run" for a
+// call that the stop came before, or "".
+function stepClass(e) {
+  if (e.status !== "failed") return "";
+  return { stopped: "write-stopped", "not run": "not-run" }[e.failure && e.failure.badge] || "failed";
+}
+
 // Detect failed tool calls from their persisted tool_result content:
 //   1) Go tool / argument errors ("error: ...") from Engine.executeTool
 //   2) Non-zero bash command exit codes ("exit_code: <non-zero>\n...")
+//   3) What a stop of the turn left behind, which is no failure (see stepClass)
 function detectToolFailure(toolName, resultText) {
   const raw = String(resultText ?? "");
   if (!raw) return null;
+  // One that a stop of the turn came before (the server's StoppedToolResultContent).
+  if (raw === "error: tool call NOT run: the turn was stopped before it.") {
+    return { kind: "error", badge: "not run", headline: raw, detail: raw };
+  }
   if (raw.startsWith("error: ")) {
     const detail = raw.slice(7).trim() || "Tool call failed";
     const firstLine = detail.split(/\r?\n/).find((l) => l.trim() !== "") || detail;
@@ -7815,6 +7855,10 @@ function detectToolFailure(toolName, resultText) {
       headline: firstLine.trim(),
       detail,
     };
+  }
+  // A file write that was stopped before it was known how it went (the actor's writeStopped).
+  if (["write_file", "edit_file", "memory_update"].includes(toolName) && /^stopped; (the file may have changed|nothing was appended)$/.test(raw)) {
+    return { kind: "error", badge: "stopped", headline: raw, detail: raw };
   }
   if (toolName === "bash" || !toolName) {
     const m = /^exit_code:\s*(-?\d+)(?:\r?\n|$)/.exec(raw);
@@ -7981,8 +8025,8 @@ function renderLiveCmdRowHTML(entry, actKey, legacyActKey, botId = "") {
     marker = `<span class="turn-live-dot"></span>`;
     verb = "Running";
   } else if (entry.status === "failed") {
-    stateCls = "failed";
-    marker = `<span class="turn-live-check" aria-hidden="true">✕</span>`;
+    stateCls = stepClass(entry);
+    marker = `<span class="turn-live-check" aria-hidden="true">${stateCls === "failed" ? "✕" : "—"}</span>`;
     verb = (entry.failure && entry.failure.badge) || "Failed";
   }
   const copyBtn = entry.argsText
@@ -8019,7 +8063,10 @@ function computeTurnHeaderParts(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const failedCount = entries.filter((e) => e.status === "failed" && e.failure).length;
+  const countOf = (cls) => entries.filter((e) => e.failure && stepClass(e) === cls).length;
+  const failedCount = countOf("failed");
+  const stoppedCount = countOf("write-stopped");
+  const notRunCount = countOf("not-run");
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -8062,7 +8109,7 @@ function computeTurnHeaderParts(cfg) {
   if (hasSteps) {
     barSlots.push({
       slot: "steps",
-      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
+      html: `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-slot="steps" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${stoppedCount > 0 ? `<span class="steps-stop-count">· ${stoppedCount} stopped</span>` : ""}${notRunCount > 0 ? `<span class="steps-not-run-count">· ${notRunCount} not run</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`,
     });
   }
   if (thoughtOpen || stepsOpen) {
@@ -9262,6 +9309,11 @@ function buildActivityEntries(steps, opts = {}) {
   return buildPairedSteps(steps, opts);
 }
 
+function stepFailureHTML(e) {
+  const cls = stepClass(e);
+  return `<span class="step-status ${cls}">${cls === "failed" ? "✕" : "—"} ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+}
+
 function renderPairedStepHeader(e) {
   const botId = e.botId || "";
   const copyBtnHtml = (opts) => (typeof renderBotOutputCopyButton === "function" ? renderBotOutputCopyButton(opts) : "");
@@ -9274,10 +9326,7 @@ function renderPairedStepHeader(e) {
     return `<div class="activity-step-head commentary"><span>💬 Commentary</span>${copyBtn}</div>`;
   }
   if (e.kind === "orphan") {
-    const st =
-      e.status === "failed"
-        ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
-        : "";
+    const st = e.status === "failed" ? stepFailureHTML(e) : "";
     const copyBtn = copyBtnHtml({ kind: "tool-output", botId, stepSeq: e.seq, toolCallId: e.toolCallId, label: "Copy tool output", extraClass: "step-copy-btn" });
     return `<div class="activity-step-head"><span>↩ Tool result</span>${st}${copyBtn}</div>`;
   }
@@ -9289,7 +9338,7 @@ function renderPairedStepHeader(e) {
   } else if (e.status === "stopped") {
     status = `<span class="step-status stopped">— stopped</span>`;
   } else if (e.status === "failed") {
-    status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+    status = stepFailureHTML(e);
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
@@ -9302,14 +9351,14 @@ function renderPairedStepHeader(e) {
   } else if (e.toolName === "shader_view" && e.shaderView && podPreviewIframeAllowed()) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="shader-view-open-step" data-view="${escAttr(e.shaderView)}" title="Open the live view in a Webview tile">Open</button>`;
   }
-  return `<div class="activity-step-head">#${e.index} ${showText(toolIcon(e.toolName) + " " + e.summary, esc)}${openBtn}${status}</div>`;
+  return `<div class="activity-step-head">#${e.index} ${toolIcon(e.toolName)} ${showText(e.summary, esc)}${openBtn}${status}</div>`;
 }
 
 function renderPairedStepBody(e) {
   const botId = e.botId || "";
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
-  if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
+  if (e.kind === "orphan") return `<div class="activity-step-body mono ${stepClass(e)}">${esc(e.text)}</div>`;
   const showText = typeof visibleHTML === "function" ? visibleHTML : esc;
   let html = "";
   if (e.argsText) {
@@ -9334,7 +9383,7 @@ function renderPairedStepBody(e) {
       toolCallId: e.toolCallId,
       label: "Copy tool output",
     });
-    html += `<div class="activity-step-subhead"><span>Result</span>${copyResultBtn}</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
+    html += `<div class="activity-step-subhead"><span>Result</span>${copyResultBtn}</div><div class="activity-step-body mono result ${stepClass(e)}">${esc(e.resultText)}</div>`;
   }
   return html;
 }
@@ -9348,7 +9397,7 @@ function activityStepKey(e) {
 
 function renderSingleActivityStep(e) {
   return `
-    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}" data-step-key="${escAttr(activityStepKey(e))}">
+    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${stepClass(e)}" data-step-key="${escAttr(activityStepKey(e))}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`;
@@ -19952,15 +20001,36 @@ function refreshOpenPodBotsPane() {
   paintPodBotsThumbnails();
 }
 
-async function loadPodVMPane(podId, root) {
+async function loadPodVMPane(podId, root, { onlyTop = false } = {}) {
   const pane = root.querySelector('[data-pane="vm"]');
   if (!pane) return;
-  // Measured apart (and in parallel) so a slow du never delays the tab.
-  void loadPodVolumeUsage(podId);
-  // Read again for the panel: it is the one place that shows every service.
-  void fetchPodServices(podId);
+  const nth = (pane._asked = (pane._asked || 0) + 1);
+  if (!onlyTop) {
+    pane._since = Date.now();
+    // Measured apart (and in parallel) so a slow du never delays the tab.
+    void loadPodVolumeUsage(podId);
+    // Read again for the panel: it is the one place that shows every service.
+    void fetchPodServices(podId);
+  }
   try {
-    const vm = await api(`/api/pods/${podId}/top`);
+    let vm = await api(`/api/pods/${podId}/top`);
+    if (nth !== pane._asked) return; // a newer one is under way
+    const unknown = Boolean(vm && vm.state === "unknown");
+    vm = withListTime(podId, vm);
+    // A list, or a failure, from after the tab was opened will do.
+    const failed = vm.processes_error && Date.now() - (vm.processes_error_age_seconds || 0) * 1000 >= pane._since;
+    const listed = vm.processes && !vm.processes_before_kill && vm.processes_at >= pane._since;
+    if (vm.processes_pending && !failed && !listed) {
+      const again = () => {
+        if (nth !== pane._asked || !pane.isConnected) return;
+        if (pane.hidden) setTimeout(again, 1000); // another tab is shown
+        else void loadPodVMPane(podId, root, { onlyTop: true });
+      };
+      setTimeout(again, 1000);
+    }
+    if (unknown) pane.dataset.lastKnown = podId; // loaded again with the next answer
+    else delete pane.dataset.lastKnown;
+    if (unknown || vmStatusUnknown(state.pods.find((p) => p.id === podId))) vm = takeTop(podId, vm);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
     const hiddenSys = ((vm && vm.processes) || []).filter(isSystemProc).length;
     const isLocked = vm.state === "locked" || vm.locked;
@@ -19969,7 +20039,9 @@ async function loadPodVMPane(podId, root) {
       : vm.image_quarantined
         ? `<tr><td colspan="10"><div class="pod-top-sleep" data-sandbox-image-status="quarantined">⚠ ${esc(SANDBOX_IMAGE_AWAITING)} — the container will not start until an admin approves the image or the owner resets it to the server default (Runtime tab).</div></td></tr>`
       : vm.state === "reaped"
-        ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call.</div></td></tr>`
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}${vm.stale ? "Container was stopped when last known: the sandbox does not answer." : "Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call."}</div></td></tr>`
+      : vm.state === "unknown"
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">Not known: the sandbox does not answer.</div></td></tr>`
         : renderPodTopRows(rows, vm, podId, true);
     const lockActionBtn = vm.encrypted
       ? isLocked
@@ -19987,6 +20059,7 @@ async function loadPodVMPane(podId, root) {
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
       ${renderPodServicesPanel(podId)}
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
+      ${!isLocked ? podTopNotes(vm).map((note) => `<div class="muted small" style="margin-top:8px">${note}</div>`).join("") : ""}
       <div class="pod-top-table-wrap" style="margin-top:8px">
         <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
       </div>
@@ -22263,14 +22336,37 @@ function podTopFilteredSorted(vm, pt) {
   return [...procs].sort((a, b) => key(b) - key(a));
 }
 
+// The kills that the server has not answered yet, by "pod:pid": a sandbox can hang.
+const killsWaiting = new Set();
+
+// The signals sent of which no list has shown the effect yet, by "pod:pid".
+const killsSent = new Map();
+
+function killButtonsHTML(podId, pid) {
+  const waits = killsWaiting.has(`${podId}:${pid}`);
+  const btn = (cls, signal, title, label) =>
+    `<button type="button" class="btn small ${cls} kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="${signal}" title="${title}" ${waits ? "disabled" : ""}>${label}</button>`;
+  const sent = killsSent.get(`${podId}:${pid}`);
+  const says = waits ? "waiting for the sandbox…" : sent ? `${sent} sent, waiting for a fresh list` : "";
+  return `<div class="action-btns">${btn("danger", "TERM", "SIGTERM (Shift+click for SIGKILL)", "Kill")}${btn("ghost", "KILL", "SIGKILL", "Force")}</div>${says ? `<div class="muted small" role="status">${says}</div>` : ""}`;
+}
+
+// setKillWaiting shows in every table with the process whether a kill of it waits.
+function setKillWaiting(podId, pid, waits) {
+  const key = `${podId}:${pid}`;
+  if (waits) killsWaiting.add(key);
+  else killsWaiting.delete(key);
+  for (const cell of $$("[data-kill-cell]", $("#modal-root"))) if (cell.dataset.killCell === key) cell.innerHTML = killButtonsHTML(podId, pid);
+}
+
 function renderPodTopRows(procs, vm, podId, showActions = true) {
   if (!procs || !procs.length) {
-    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">No processes.</td></tr>`;
+    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">${noPodProcsText(vm)}</td></tr>`;
   }
   return procs
     .map((p) => {
       const pid = p.pid ?? "—";
-      const killable = !isSystemProc(p) && p.running !== false;
+      const killable = !isSystemProc(p) && p.running !== false && !vm.processes_from_engine;
       const cpu = Number(p.cpu_percent) || 0;
       const mem = Number(p.mem_percent) || 0;
       const rss = fmtBytes(p.rss_bytes ?? 0);
@@ -22283,14 +22379,9 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
       const procChip = p.proc_id ? `<span class="proc-id-chip" title="${escAttr(p.proc_id)}">${esc(p.proc_id)}</span>` : "";
       let actionCell = "";
       if (showActions) {
-        actionCell = `<td class="action-cell">${
-          killable
-            ? `<div class="action-btns">
-                 <button type="button" class="btn small danger kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="TERM" title="SIGTERM (Shift+click for SIGKILL)">Kill</button>
-                 <button type="button" class="btn small ghost kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="KILL" title="SIGKILL">Force</button>
-               </div>`
-            : `<span class="muted small">—</span>`
-        }</td>`;
+        actionCell = killable
+          ? `<td class="action-cell" data-kill-cell="${escAttr(`${podId}:${pid}`)}">${killButtonsHTML(podId, pid)}</td>`
+          : `<td class="action-cell"><span class="muted small">—</span></td>`;
       }
       return `<tr>
         <td class="mono">${pid}</td>
@@ -22308,8 +22399,44 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
     .join("");
 }
 
+// withoutProcesses is a status without the processes in it: those of a list of the Pods or of an
+// event have the engine's PIDs, which are not those that Kill takes.
+function withoutProcesses(vm) {
+  return vm && { ...vm, processes: undefined, processes_error: undefined, processes_before_kill: undefined, processes_from_engine: undefined };
+}
+
+// withListTime is an answer to a request for the processes of a Pod, with the time of its list,
+// which is there also if it is empty.
+function withListTime(podId, vm) {
+  if (!vm || vm.state === "unknown" || (vm.processes_pending && !vm.processes_age_seconds)) return vm;
+  if (!vm.processes_before_kill) for (const key of killsSent.keys()) if (key.startsWith(`${podId}:`)) killsSent.delete(key);
+  return { ...vm, processes: vm.processes || [], processes_at: Date.now() - (vm.processes_age_seconds || 0) * 1000 };
+}
+
+// podTopNotes says what is special about the list of processes of vm.
+function podTopNotes(vm) {
+  if (vm.stale) return [];
+  return [
+    vm.processes_error ? `Could not gather the processes: ${esc(vm.processes_error)}` : "",
+    vm.processes_before_kill && vm.processes ? "A process was sent a signal since this list: waiting for a fresh one" : "",
+    vm.processes_from_engine ? "This list is from the container engine, as there was none from inside the container: its PIDs are others, so nothing can be killed from it" : "",
+  ].filter(Boolean);
+}
+
+// podProcsUnknown: the page has no list of the processes. It is not that there are none.
+function podProcsUnknown(vm) {
+  return !vm.processes && !["reaped", "locked"].includes(vm.state) && !vm.locked;
+}
+
+function noPodProcsText(vm) {
+  if (!podProcsUnknown(vm)) return "No processes.";
+  if (vmStatusUnknown({ vm_status: vm })) return "Not known: the sandbox does not answer.";
+  return vm === podTop.vm && podTop.paused ? "Not known: the page has no list of the processes yet." : "Gathering the processes…";
+}
+
 function renderPodTopGauges(vm) {
   const s = vm.state || "reaped";
+  const none = s === "unknown"; // its figures are no figures
   const stateCls = s === "idle_grace" ? "idle" : s;
   const cpu = Number(vm.cpu_percent) || 0;
   const cpuLimit = Number(vm.cpu_limit) || 0;
@@ -22323,16 +22450,16 @@ function renderPodTopGauges(vm) {
   const memLabel = memLimit > 0 ? `${fmtBytes(memBytes)} / ${fmtBytes(memLimit)}` : `${fmtBytes(memBytes)}${s === "reaped" ? " / unlimited" : ""}`;
   return `
     <div class="pod-top-gauges">
-      <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}</span></div>
+      <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}${vm.stale ? " (last known)" : ""}</span></div>
       <div class="top-stat"><span class="top-stat-label">Container</span><span class="mono small">${esc(vm.container_name || "—")}</span></div>
-      <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${vm.active_turns ?? 0}</span></div>
-      <div class="top-stat"><span class="top-stat-label">User procs</span><span>${vm.user_procs ?? 0}</span></div>
+      <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${none ? "—" : vm.active_turns ?? 0}</span></div>
+      <div class="top-stat"><span class="top-stat-label">User procs</span><span>${podProcsUnknown(vm) ? "—" : vm.user_procs ?? 0}</span></div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>CPU</span><span class="mono">${cpu.toFixed(1)}% ${esc(cpuCapLabel)}</span></div>
+        <div class="top-gauge-head"><span>CPU</span><span class="mono">${none ? "—" : `${cpu.toFixed(1)}% ${esc(cpuCapLabel)}`}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill cpu" style="width:${cpuFill}%"></div></div>
       </div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>MEM</span><span class="mono">${esc(memLabel)}</span></div>
+        <div class="top-gauge-head"><span>MEM</span><span class="mono">${none ? "—" : esc(memLabel)}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill mem" style="width:${memPct}%"></div></div>
       </div>
     </div>`;
@@ -22346,7 +22473,7 @@ function openPodTopModal(podId) {
   podTop.sort = "cpu";
   podTop.showInit = false;
   podTop.filter = "";
-  podTop.vm = pod.vm_status || null;
+  podTop.vm = withoutProcesses(pod.vm_status) || null;
 
   const sortBtn = (key, label) =>
     `<button type="button" class="btn small ${podTop.sort === key ? "primary" : "ghost"}" data-action="pod-top-sort" data-sort="${key}">${label}</button>`;
@@ -22418,13 +22545,7 @@ async function fetchPodTop(podId) {
   if (podTop.inflight) return;
   podTop.inflight = true;
   try {
-    const vm = await api(`/api/pods/${podId}/top`);
-    podTop.vm = vm;
-    const pod = state.pods.find((p) => p.id === podId);
-    if (pod) pod.vm_status = vm;
-    syncPodSettingsHints();
-    renderSidebar();
-    renderPodTopUI();
+    takeTop(podId, await api(`/api/pods/${podId}/top`));
   } catch (e) {
     const note = $("#pod-top-note");
     if (note) note.innerHTML = `<span class="muted small">${esc(e.message)}</span>`;
@@ -22439,7 +22560,8 @@ function renderPodTopUI() {
   const gauges = $("#pod-top-gauges");
   if (gauges) gauges.innerHTML = renderPodTopGauges(vm);
   const live = $("#pod-top-live");
-  if (live) live.innerHTML = podTop.paused ? `<span class="lamp-dot paused"></span> Paused` : `<span class="lamp-dot"></span> Live (2s)`;
+  const silent = vmStatusUnknown({ vm_status: vm });
+  if (live) live.innerHTML = podTop.paused ? `<span class="lamp-dot paused"></span> Paused` : silent ? `<span class="lamp-dot stale"></span> No answer from the sandbox` : `<span class="lamp-dot"></span> Live (2s)`;
   const pauseBtn = $("#pod-top-pause-btn");
   if (pauseBtn) pauseBtn.textContent = podTop.paused ? "▶ Live (2s)" : "⏸ Pause";
   renderPodTopTableOnly();
@@ -22465,7 +22587,7 @@ function renderPodTopTableOnly() {
   }
   if (vm.state === "reaped") {
     const encPrefix = vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : "";
-    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${encPrefix}Container is stopped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${encPrefix}${vm.stale ? "Container was stopped when last known: the sandbox does not answer." : "Container is stopped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call."}</div></td></tr>`;
     if (note) note.innerHTML = "";
     return;
   }
@@ -22473,23 +22595,26 @@ function renderPodTopTableOnly() {
   const systemHidden = podTop.showInit ? 0 : all.filter(isSystemProc).length;
   const filtered = podTopFilteredSorted(vm, podTop);
   if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
-  if (note) note.innerHTML = systemHidden > 0 ? `<span class="muted small">${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden</span>` : "";
+  const age = vm.processes_pending && all.length ? Math.round((Date.now() - vm.processes_at) / 1000) : 0;
+  const notes = [
+    ...podTopNotes(vm),
+    !vm.stale && age > 4 ? `gathering… (list ${age} s old)` : "",
+    vm.stale && !podProcsUnknown(vm) ? "Processes when last known: the sandbox does not answer" : "",
+    systemHidden > 0 ? `${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden` : "",
+  ].filter(Boolean);
+  if (note) note.innerHTML = notes.length ? `<span class="muted small">${notes.join(" · ")}</span>` : "";
 }
 
 async function killPodPid(el, pid, signal) {
   const podId = el.dataset.podId || podTop.podId;
-  if (!podId) return;
+  if (!podId || killsWaiting.has(`${podId}:${pid}`)) return;
   const force = signal === "KILL";
   if (force && !confirm(`Force KILL PID ${pid}?`)) return;
+  setKillWaiting(podId, pid, true);
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
-    if (podTop.podId === podId) {
-      podTop.vm = vm;
-      renderPodTopUI();
-    }
-    const pod = state.pods.find((p) => p.id === podId);
-    if (pod) pod.vm_status = vm;
-    renderSidebar();
+    killsSent.set(`${podId}:${pid}`, signal);
+    takeTop(podId, vm);
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -22497,6 +22622,8 @@ async function killPodPid(el, pid, signal) {
     toast(`${force ? "Force killed" : "Sent TERM to"} PID ${pid}`, "ok");
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    setKillWaiting(podId, pid, false);
   }
 }
 
@@ -22538,11 +22665,16 @@ async function loadPodWebhooksPane(podId, root) {
   } catch (e) {
     if (nth !== pane._asked) return;
     const list = pane.querySelector("[data-webhook-list]");
+    if (list && e.status === 404) return readPodRole(podId);
     if (list) toast(e.message, "error"); // what is being written stays
     else pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
     return;
   }
   if (nth !== pane._asked) return; // a newer list is under way
+  renderWebhooksPane(podId, pane, whs);
+}
+
+function renderWebhooksPane(podId, pane, whs) {
   if (!pane.querySelector("[data-webhook-list]")) {
     pane.innerHTML = `
       <form data-form="webhook" data-pod-id="${escAttr(podId)}" style="margin-bottom:16px">
@@ -22563,7 +22695,10 @@ async function loadPodWebhooksPane(podId, root) {
   pane._webhooks = whs;
   const mayEdit = isPodEditorOrOwner(state.pods.find((x) => x.id === podId));
   const create = pane.querySelector('form[data-form="webhook"]');
-  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) closeWebhookEdit(pane);
+  if (!mayEdit && pane.querySelector('form[data-form="webhook-edit"]')) {
+    closeWebhookEdit(pane);
+    toast("The form was closed: you can no longer change the webhooks of this Pod", "warn");
+  }
   create.hidden = !mayEdit || Boolean(pane.querySelector('form[data-form="webhook-edit"]'));
   const html =
     (mayEdit ? "" : `<div class="muted small">Only an owner or an editor of this Pod can change its webhooks.</div>`) +
@@ -22670,6 +22805,7 @@ async function saveWebhook(form) {
     if (form.isConnected) closeWebhookEdit(pane);
   } catch (e) {
     say(`Not saved: ${e.message}`, true);
+    refusedWebhookChange(e);
   } finally {
     form._saving = btn.disabled = false;
   }
@@ -22678,7 +22814,32 @@ async function saveWebhook(form) {
 
 function handleWebhooksChanged(ev) {
   const pane = $('#modal-root [data-pane="webhooks"]');
-  if (pane && ev.pod_id && pane.dataset.podId === ev.pod_id) void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
+  if (!pane || !ev.pod_id || pane.dataset.podId !== ev.pod_id) return;
+  void loadPodWebhooksPane(ev.pod_id, $("#modal-root"));
+  void readPodRole(ev.pod_id);
+}
+
+// refusedWebhookChange looks whether a change was refused because the role is another one now:
+// what is in a Pod is not found for who has no role in it.
+function refusedWebhookChange(e) {
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if ((e.status === 403 || e.status === 404) && pane) void readPodRole(pane.dataset.podId);
+}
+
+// readPodRole asks for the user's role in a Pod, of whose change no event tells, and shows the
+// Webhooks tab for it. A Pod that is not found is one that they have no role in any more.
+async function readPodRole(podId) {
+  let role = "none";
+  try {
+    role = (await api(`/api/pods/${encodeURIComponent(podId)}`)).member_role;
+  } catch (e) {
+    if (e.status !== 404) return;
+  }
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod || !role || pod.member_role === role) return;
+  pod.member_role = role;
+  const pane = $('#modal-root [data-pane="webhooks"]');
+  if (pane && pane.dataset.podId === podId && pane._webhooks) renderWebhooksPane(podId, pane, pane._webhooks);
 }
 
 function renderSkillChecks(skills) {
@@ -26244,6 +26405,7 @@ async function refreshPods() {
     forgetFilesOfGonePods();
     forgetPreviewOfGonePods();
     syncPodSettingsHints();
+    for (const p of state.pods) followVMStatus(p);
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
@@ -26797,7 +26959,7 @@ function renderTileSwitcher(pod) {
       const num = kindCount.get(key) > 1 ? ` ${n}` : "";
       const live = l.kind === "terminal" && Boolean(tp && tp.vm_status && tp.vm_status.tmux_active);
       const active = maxLeaf ? maxLeaf.id === l.id : Boolean(shown && shown.id === l.id);
-      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
+      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileLeafLabel(l) + num)} · ${esc(podName(tp))}</span>${live ? terminalDot(tp.vm_status) : ""}</button>`;
     }
     const bot = l.botId ? findBot(l.botId) : null;
     const label = bot ? (isTaskBot(bot) ? taskTitle(bot) : botLabel(bot)) : "Chat";
@@ -26828,7 +26990,7 @@ function renderTileSwitcher(pod) {
   const wsMenu = tileWorkspaceMenuHTML();
   const triggerDot =
     shown && shown.kind === "terminal" && shownPod && shownPod.vm_status && shownPod.vm_status.tmux_active
-      ? `<span class="pane-dot live"></span>`
+      ? terminalDot(shownPod.vm_status)
       : wsMenu.waiting
         ? `<span class="pane-dot tile-ws-waiting" title="Another workspace has something waiting"></span>`
         : "";
@@ -27087,15 +27249,7 @@ async function compactBot(botId) {
 async function resetVM(podId) {
   try {
     const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
-    const pod = state.pods.find((x) => x.id === podId);
-    if (pod && st) {
-      takeVMStatus(pod, st);
-      renderSidebar();
-    }
-    if (podTop.podId === podId && st) {
-      podTop.vm = st;
-      renderPodTopUI();
-    }
+    if (st) takeTop(podId, { ...withoutProcesses(st), processes_pending: true }); // it is no list
     const modalRoot = $("#modal-root");
     if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
       loadPodVMPane(podId, modalRoot);
@@ -27113,6 +27267,7 @@ async function deleteWebhook(id) {
     closeModal();
   } catch (e) {
     toast(e.message, "error");
+    refusedWebhookChange(e);
   }
 }
 async function deleteSchedule(id, botId) {
@@ -27260,7 +27415,7 @@ async function recreatePodWorkspace(id) {
 // transcripts from it starts fresh.
 async function recreatePodWorkspaceAfter(id, pod, res) {
   if (podTop.podId === id && res && res.vm_status) {
-    podTop.vm = res.vm_status;
+    podTop.vm = withoutProcesses(res.vm_status);
     renderPodTopUI();
   }
   await purgePodHistoryClientState(id, { vmStatus: res && res.vm_status });
@@ -28251,6 +28406,7 @@ async function createWebhook(form) {
     loadPodWebhooksPane(podId, $("#modal-root"));
   } catch (e) {
     toast(e.message, "error");
+    refusedWebhookChange(e);
   }
 }
 
@@ -40241,7 +40397,7 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
         }
         pv.cdpStoppedByServer = true;
         clearPodPreviewCanvas(pv);
-        if (isPodPreviewPodSleeping(curPod) || (errStr && /asleep|not running|stopped|reaped/i.test(errStr))) {
+        if (isPodPreviewPodSleeping(curPod) || msg.code === "pod_asleep") {
           setPodPreviewStatus(pv, "asleep", errStr);
         } else {
           setPodPreviewStatus(pv, "idle");
@@ -40250,12 +40406,7 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
       }
       if (msg.status === "error") {
         pv.screenshotBusy = false;
-        if (msg.error && /asleep|not running|stopped|reaped/i.test(String(msg.error))) {
-          pv.cdpStoppedByServer = true;
-          setPodPreviewStatus(pv, "asleep", String(msg.error));
-        } else {
-          setPodPreviewStatus(pv, "error", msg.error || "Live Chrome preview failed.");
-        }
+        setPodPreviewStatus(pv, "error", msg.error || "Live Chrome preview failed.");
       }
       break;
     }
@@ -42439,6 +42590,7 @@ function handlePodVMStatus(ev) {
   if (!podId) return;
   const pod = state.pods.find((x) => x.id === podId);
   if (pod) {
+    const before = pod.vm_status;
     const prevLocked = isPodLocked(pod);
     const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     const prevQuarantined = Boolean(pod.vm_status && pod.vm_status.image_quarantined);
@@ -42454,7 +42606,7 @@ function handlePodVMStatus(ev) {
     const wasTermActiveBeforeLock = terminalCtrlsForPod(podId).some(
       (c) => c.ws && (c.status === "live" || c.status === "connecting")
     );
-    renderSidebar();
+    showVMStatus(pod, before);
 
     // Scrub chat state while locked, and drop the chat log + composer on every
     // tile showing a bot in this Pod.
@@ -42518,6 +42670,53 @@ function takeVMStatus(pod, vm, was = pod.vm_status) {
     pod.vm_status = { ...was, encrypted, locked, unlocked_until, auto_lock_seconds, image_quarantined, stale: true };
   }
   askForVMStatusLater();
+}
+
+// showVMStatus shows the status of pod, which was before, wherever the page has it.
+function showVMStatus(pod, before) {
+  renderSidebar();
+  const now = pod.vm_status || {};
+  const was = before || {};
+  // The tile switcher has a dot for the terminal.
+  if (Boolean(was.tmux_active) !== Boolean(now.tmux_active) || Boolean(was.stale) !== Boolean(now.stale)) renderHeader();
+  followVMStatus(pod);
+}
+
+// followVMStatus marks an open live top of pod, also a paused one, and loads the Container tab
+// again that was loaded while the sandbox did not answer.
+function followVMStatus(pod) {
+  const now = pod.vm_status || {};
+  const top = podTop.podId === pod.id ? podTop.vm : null;
+  if (top && (top.state === "unknown" || Boolean(top.stale) !== Boolean(now.stale))) {
+    podTop.vm = top.state === "unknown" ? withoutProcesses(now) : { ...top, stale: now.stale }; // it can be paused
+    renderPodTopUI();
+  }
+  const modalRoot = $("#modal-root");
+  const pane = modalRoot && !vmStatusUnknown(pod) && modalRoot.querySelector('[data-pane="vm"][data-last-known]');
+  if (pane && pane.dataset.lastKnown === pod.id) void loadPodVMPane(pod.id, modalRoot);
+}
+
+// takeTop is for an answer with the processes of a Pod, and returns what to show of it. While
+// the sandbox does not answer, those that the live top has stay.
+function takeTop(podId, vm) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const top = podTop.podId === podId ? podTop.vm : null;
+  const { processes, processes_at, user_procs, processes_from_engine } = top || {};
+  vm = withListTime(podId, vm);
+  // One that the server has not kept, while it gathers a newer one.
+  if (vm.processes_pending && !vm.processes && processes && top.container_id === vm.container_id) vm = { ...vm, processes, processes_at, user_procs, processes_from_engine };
+  if (pod) {
+    const before = pod.vm_status;
+    takeVMStatus(pod, vm, before && { ...before, processes, processes_at, processes_from_engine });
+    vm = pod.vm_status;
+    syncPodSettingsHints();
+    showVMStatus(pod, before);
+  }
+  if (podTop.podId === podId) {
+    podTop.vm = vm;
+    renderPodTopUI();
+  }
+  return vm;
 }
 
 const vmStatusUnknown = (pod) => Boolean(pod && pod.vm_status && (pod.vm_status.stale || pod.vm_status.state === "unknown"));

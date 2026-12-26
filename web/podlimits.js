@@ -15,7 +15,7 @@ export function quotaCapText(pod, resource) {
   const cap = Number(from[KINDS[resource].cap]);
   if (!(cap > 0)) return "";
   const amount = resource === "cpu" ? `${cap} ${cap === 1 ? "CPU" : "CPUs"}` : `${cap} MB`;
-  return `No limit set: capped at ${amount} by ${isMine(pod) ? "your" : "its owner's"} quota while running`;
+  return `No limit set: capped at ${amount} by ${isMine(pod) ? "your" : "its owner's"} quota while running${from.stale ? " (last known: the sandbox does not answer)" : ""}`;
 }
 
 // limitRule says what a Pod without a limit gets. me is the answer of /api/me, with the

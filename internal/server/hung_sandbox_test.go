@@ -119,6 +119,13 @@ func TestStatusWithoutAnswerIsUnknown(t *testing.T) {
 	check("it answers", "reaped", "")
 	env.sb.onStatus = func() { time.Sleep(25 * time.Millisecond) } // then its ctx is over
 	check("it gives up", "unknown", "the sandbox did not answer in time")
+	env.sb.onTop = env.sb.onStatus
+	for id, want := range map[string]string{"plain": "unknown", "enc": "locked"} {
+		var st model.PodVMStatus
+		if err := json.Unmarshal(env.do(t, http.MethodGet, "/api/pods/"+id+"/top", "").Body.Bytes(), &st); err != nil || st.State != want {
+			t.Errorf("the top of %s: %+v %v", id, st, err)
+		}
+	}
 	events := len(env.hub.events())
 	env.put("/api/pods/plain", `{"display_name":"x"}`)
 	for _, ev := range env.hub.events()[events:] {

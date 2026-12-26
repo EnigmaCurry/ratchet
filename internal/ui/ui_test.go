@@ -1004,6 +1004,18 @@ vm.runInContext([
   pod1.vm_status = { state: "reaped" };
   ws.receive({ type: "status", status: "stopped", error: "" });
   assert.equal(vm.runInContext("__pv.status", sandbox), "asleep");
+  // While the sandbox does not answer, no text of an error makes the Pod asleep, only the server's code does.
+  for (const last of ["reaped", "active"]) {
+    pod1.vm_status = { state: last, stale: true };
+    for (const error of ["sandbox: pod container is not running", "chromium stopped"]) {
+      ws.receive({ type: "status", status: "error", error });
+      assert.equal(vm.runInContext("__pv.status", sandbox), "error");
+      ws.receive({ type: "status", status: "stopped", error });
+      assert.equal(vm.runInContext("__pv.status", sandbox), "idle");
+    }
+  }
+  ws.receive({ type: "status", status: "stopped", error: "x", code: "pod_asleep" });
+  assert.equal(vm.runInContext("__pv.status", sandbox), "asleep");
 
   // toolSummary formatting for show_preview:
   const sum = vm.runInContext('toolSummary("show_preview", JSON.stringify({ port: 5173, path: "/dashboard", viewport: "mobile", screenshot: "true" }))', sandbox);
@@ -2066,6 +2078,42 @@ threads.set("bot-1", {
 const oneFail = renderBotTurnHTML("bot-1");
 assert.equal(oneFail.includes("tool-fail-card"), false, "legacy resolved row must NOT hoist .tool-fail-card");
 assert.ok(oneFail.includes('<span class="steps-fail-count">· 1 failed</span>'), "single failure shows · 1 failed: " + oneFail);
+
+// 2b. A file write that was stopped is counted apart.
+for (const [fails, seq] of [[false, 13], [true, 16]]) {
+  threads.set("bot-1", {
+    messages: [
+      { seq, role: "assistant", event_type: "assistant_reply", tool_calls: [
+        { id: "call_w", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a", content: "b" }) } },
+        { id: "call_e", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "a" }) } },
+      ] },
+      { seq: seq + 1, role: "tool", event_type: "tool_result", tool_call_id: "call_w", content: "stopped; the file may have changed" },
+      { seq: seq + 2, role: "tool", event_type: "tool_result", tool_call_id: "call_e", content: fails ? "error: no such text" : "stopped; the file may have changed" },
+    ],
+  });
+  const html = renderBotTurnHTML("bot-1");
+  assert.ok(html.includes('<span class="steps-stop-count">· ' + (fails ? 1 : 2) + ' stopped</span>'), html);
+  assert.equal(html.includes("· 1 failed</span>"), fails, html);
+  assert.equal(html.includes("has-failures"), fails, "only a failure makes the chip red");
+  sandbox.state.openGroups.add("act:bot-1:" + seq);
+  const opened = renderBotTurnHTML("bot-1");
+  sandbox.state.openGroups.clear();
+  assert.equal(opened.split('class="step-status write-stopped">— stopped</span>').length - 1, fails ? 1 : 2, opened);
+  assert.equal(opened.split("mono result write-stopped").length - 1, fails ? 1 : 2);
+  assert.equal(opened.includes("✕"), fails, "only a failure has a cross");
+  assert.equal(/class="[^"]*\bfailed\b/.test(opened), fails, "or the class of one");
+}
+
+// 2c. So is a call that the stop of the turn came before.
+threads.set("bot-1", {
+  messages: [
+    { seq: 19, role: "assistant", event_type: "assistant_reply", tool_calls: ["w", "x", "y"].map((id) => ({ id, type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a", content: "b" }) } })) },
+    ...["stopped; the file may have changed", "error: tool call NOT run: the turn was stopped before it.", "error: tool call NOT run: the turn was stopped before it."].map((content, i) => ({ seq: 20 + i, role: "tool", event_type: "tool_result", tool_call_id: "wxy"[i], content })),
+  ],
+});
+const notRun = renderBotTurnHTML("bot-1");
+assert.ok(notRun.includes('· 1 stopped</span><span class="steps-not-run-count">· 2 not run</span>'), notRun);
+assert.equal(/steps-fail-count|has-failures/.test(notRun), false, notRun);
 
 // 3. Turn with zero failed tool calls omits .steps-fail-count and has-failures.
 threads.set("bot-1", {
@@ -3557,8 +3605,8 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 
 	taskModalsJS := sliceSection("function openEditTaskModal(task)", "async function taskReopenAction(taskId)")
 	speechModalJS := sliceSection("function openSpeechHistoryModal(botId)", "function auditionSpeechFromEl(el)")
-	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root)")
-	podTopModalJS := sliceSection("function openPodTopModal(podId)", "function wirePodTopControls(podId, root)")
+	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root")
+	podTopModalJS := sliceSection("function withoutProcesses(vm)", "function wirePodTopControls(podId, root)")
 	botModalJS := sliceSection("function openBotModal(existing, podId, opts = {})", "function openGlobalSkills()")
 	unlockPodJS := sliceSection("function renderUnlockPodBody(pod)", "function resetUnlockedWorkspaceState(podId)")
 	unlockSubmitJS := sliceSection("async function submitUnlockPodRecovery(form)", "async function lockPod(podId)")

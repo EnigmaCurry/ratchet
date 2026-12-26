@@ -484,7 +484,7 @@ test("a dialog and the list of Pods do not take an answer that is older than an 
       return [{ id: "p1", created_at: "x", env: {}, bots: [{ id: "b1", created_at: "x", env: {}, state: "thinking" }] }, { id: "p2", created_at: "x", env: {}, locked: true }];
     },
   };
-  for (const name of ["forgetFilesOfGonePods", "forgetPreviewOfGonePods", "syncPodSettingsHints", "applyBotState", "purgeLockedPodClientState", "rearmParkedFilesTilePreviews", "toast"]) page[name] = () => {};
+  for (const name of ["forgetFilesOfGonePods", "forgetPreviewOfGonePods", "syncPodSettingsHints", "followVMStatus", "applyBotState", "purgeLockedPodClientState", "rearmParkedFilesTilePreviews", "toast"]) page[name] = () => {};
   vm.runInNewContext(`${fn("takeVMStatus")}\n${fn("takeListedBots")}\n${fn("refreshPods")}\nglobalThis.refresh = refreshPods;`, page);
   await page.refresh();
   assert.deepEqual(shown.map((x) => x.env), [{ NEW: "1" }, {}], "a locked Pod shows nothing");

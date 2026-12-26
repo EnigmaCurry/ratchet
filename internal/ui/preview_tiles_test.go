@@ -439,7 +439,7 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   run("closePodPreviewCdpWs")(pvT);
   run("connectPodPreviewCdp")(pvT, "p1", 3000, "/app", { attachExisting: true, syncViewport: true, navigateIfStopped: true });
   const s3 = pvT.cdpWs;
-  status(s3, { status: "stopped", error: "pod is asleep" });
+  status(s3, { status: "stopped", error: "pod is asleep", code: "pod_asleep" });
   assert.equal(navs(s3).length, 0);
   // show_preview's own attach (no hand-over) keeps today's behaviour.
   run("closePodPreviewCdpWs")(pvT);
