@@ -140,9 +140,9 @@ func TestTopFailureFlood(t *testing.T) {
 // TestLongTopFailure: a long text takes no long time, and its begin tells which failure it is.
 func TestLongTopFailure(t *testing.T) {
 	setTopFailureEvery(t, time.Hour)
-	for _, part := range []string{"1.1234h", "1234h1.", "é1:"} {
+	for _, part := range []string{"1.1234h", "1234h1.", "éé:"} {
 		var f topFailures
-		long := "x" + strings.Repeat(part, 32<<10/len(part)) // é is on the odd bytes, the cut in one
+		long := "x" + strings.Repeat(part, 32<<10/len(part)) // the cut is in an é
 		began := time.Now()
 		_, first := f.due("p", long+"a")
 		notes, second := f.due("p", long+"b")
