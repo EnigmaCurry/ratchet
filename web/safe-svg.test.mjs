@@ -172,21 +172,97 @@ test("what is not a drawing gives null", () => {
   for (const bad of ["", "x", "<p>x</p>", "<svg>", '<svg xmlns="http://www.w3.org/1999/xhtml"/>', "<svg xmlns='http://www.w3.org/2000/svg'><g></svg>"]) assert.equal(sanitizeSVG(bad), null, bad);
 });
 
+// As the browser's CSSStyleSheet gives them.
+class StyleSheet {
+  replaceSync(text) {
+    this.cssRules = [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
+      const said = new Map(m[2].split(";").filter((d) => d.trim()).map((d) => [d.split(":")[0].trim(), d.slice(d.indexOf(":") + 1).trim()]));
+      return { selectorText: m[1].trim(), style: Object.assign([...said.keys()], { getPropertyValue: (n) => said.get(n) }) };
+    });
+  }
+}
+
 test("the drawing's own style sheet becomes attributes", () => {
-  // As the browser's CSSStyleSheet gives them.
-  globalThis.CSSStyleSheet = class {
-    replaceSync(text) {
-      this.cssRules = [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
-        const said = new Map(m[2].split(";").filter((d) => d.trim()).map((d) => [d.split(":")[0].trim(), d.slice(d.indexOf(":") + 1).trim()]));
-        return { selectorText: m[1].trim(), style: Object.assign([...said.keys()], { getPropertyValue: (n) => said.get(n) }) };
-      });
-    }
-  };
+  globalThis.CSSStyleSheet = StyleSheet;
   try {
     const out = sanitizeSVG(`<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red;position:fixed;stroke:url(//evil.invalid)} rect{fill:blue;stroke:green} #sidebar{fill:red} body *{fill:red}</style><rect class="a" style="opacity:.5"/><rect/></svg>`);
     assert.ok(out.includes('<rect fill="red" stroke="green" opacity=".5"></rect><rect fill="blue" stroke="green"></rect>'), out);
   } finally {
     delete globalThis.CSSStyleSheet;
+  }
+});
+
+test("style sheets that cost too much are left out, the drawing stays", () => {
+  globalThis.CSSStyleSheet = StyleSheet;
+  try {
+    const drawn = (rules, shapes, more = "") => sanitizeSVG(`<svg><style>${rules}</style>${more}${'<rect class="a" width="1"/>'.repeat(shapes)}</svg>`);
+    const many = (n, rule) => Array.from({ length: n }, (_, i) => rule(i)).join("");
+    // An ordinary large drawing: 60 classes, 2,000 shapes.
+    assert.equal(drawn(many(60, (i) => `.${i ? "c" + i : "a"}{fill:red}`), 2000).match(/<rect width="1" fill="red">/g).length, 2000);
+    // More than 500 rules are no trouble by themselves.
+    assert.match(drawn(many(600, (i) => `.c${i}{fill:blue}`) + ".a{fill:red}", 3), /fill="red"/);
+    for (const [what, out] of [
+      ["500 rules for 1,000 shapes", drawn(many(500, (i) => `rect{fill:#${100000 + i}}`), 1000)],
+      ["3,000 rules that name no shape", drawn(many(3000, () => ".zz{fill:red}") + ".a{fill:red}", 1000)],
+      ["one with 3,000 selectors", drawn("a,".repeat(3000) + ".a{fill:red}", 1000)],
+      ["one long value", drawn(`.a{font-family:${"x".repeat(5000)}}`, 1000)],
+      ["shapes deep in others", drawn(many(40, () => "g rect{fill:red}"), 500, "<g>".repeat(900) + "</g>".repeat(900))],
+      [":has()", drawn("rect:has(a){fill:red}", 1)],
+    ]) {
+      assert.doesNotMatch(out, /fill=|font-family=/, what);
+      assert.ok(out.match(/<rect width="1">/g).length >= 1, what);
+      checkSafe(out, what);
+    }
+  } finally {
+    delete globalThis.CSSStyleSheet;
+  }
+});
+
+test("a drawing of parts of parts of parts stays small", () => {
+  const levels = (n, ten) => `<svg><defs><g id="l0">${"<rect/>".repeat(ten)}</g>${Array.from({ length: n }, (_, i) => `<g id="l${i + 1}">${`<use href="#l${i}"/>`.repeat(ten)}</g>`).join("")}</defs><use href="#l${n}"/><use href="#l0"/></svg>`;
+  // How many elements a browser draws of it.
+  const drawnBy = (out) => {
+    const { documentElement: root } = new DOMParser().parseFromString(out);
+    const all = root.descendants();
+    const count = (el) => 1 + el.childNodes.reduce((n, c) => n + count(c), 0) + (el.localName === "use" ? count(all.find((e) => `#${e.getAttribute("id")}` === el.getAttribute("href"))) : 0);
+    return count(root);
+  };
+  const small = sanitizeSVG(levels(2, 10));
+  assert.equal(small.match(/<use/g).length, 22, "an ordinary one keeps them all");
+  for (const n of [4, 6, 30]) {
+    const out = sanitizeSVG(levels(n, 10));
+    assert.ok(drawnBy(out) < 30000, `${n} levels: ${drawnBy(out)}`);
+    assert.match(out, /<use href="#svg-\w+-l0"><\/use><\/svg>$/, "a small one after a large one stays");
+  }
+  // Two with one name (the first is not drawn, or is small), and parts that stand in themselves.
+  const big = `<g id="x">${"<rect/>".repeat(300)}</g>`;
+  for (const first of ['<foo id="x"/>', '<g id="x" ID="y"/>', '<g id="x"/>']) assert.ok((sanitizeSVG(`<svg>${first}${big}${'<use href="#x"/>'.repeat(300)}</svg>`).match(/<use/g) || []).length <= 67, first);
+  assert.doesNotMatch(sanitizeSVG('<svg id="r"><g id="a"><use href="#b"/></g><g id="b"><use xlink:href="#a" xmlns:xlink="http://www.w3.org/1999/xlink"/></g><use href="#r"/></svg>'), /<use/);
+});
+
+test("no way of writing the outermost element's name lets it be animated", () => {
+  const set = (id, href) => sanitizeSVG(`<svg ${id}><g id="g"><set ${href} attributeName="overflow" to="visible"/></g></svg>`);
+  assert.match(set('id="r"', 'href="#g"'), /<set /, "another element may");
+  for (const [id, href] of [
+    ['id="r"', 'href="#r"'],
+    ['ID="r"', 'href="#r"'],
+    ['Id="r"', 'HREF="#r"'],
+    ['id="q" ID="r"', 'href="#r"'],
+    ['ID="r"', 'xlink:href="#r" xmlns:xlink="http://www.w3.org/1999/xlink"'],
+    ['id="r"', 'href=" #\u200br"'],
+    ['id="ü"', 'href="#ü"'],
+  ]) assert.doesNotMatch(set(id, href), /<set/, `${id} ${href}`);
+  // A name with a % is refused: the browser reads #r%78 as #rx.
+  for (const [id, href] of [['id="rx"', "#r%78"], ['id="r"', "#%72"], ['id="r%78"', "#r%78"]]) assert.doesNotMatch(set(id, `href="${href}"`), /href=/, href);
+});
+
+test("Expand shows a diagram as an image, an empty one too", () => {
+  const code = slice('case "expand-visual": {', 'case "download-svg": {');
+  for (const [cls, source, want] of [["mermaid-card", "", "image"], ["mermaid-card", "eA==", "image"], ["svg-card", undefined, "markup"]]) {
+    const shown = [];
+    const card = { classList: { contains: (c) => c === cls }, dataset: { mermaid: source } };
+    vm.runInNewContext(`switch ("expand-visual") { ${code} }`, { el: { closest: () => card }, visualSVGString: () => "<svg>", svgImageHTML: () => "image", openSVGLightbox: (x) => shown.push(x === "<svg>" ? "markup" : x) });
+    assert.deepEqual(shown, [want], `${cls} ${source}`);
   }
 });
 

@@ -44547,7 +44547,7 @@ document.addEventListener("click", (e) => {
       const card = el.closest(".visual-card");
       const svg = visualSVGString(card);
       // A diagram is not cleaned markup, only fit for an image.
-      if (svg) openSVGLightbox(card.dataset.mermaid ? svgImageHTML(svg, "Diagram") : svg);
+      if (svg) openSVGLightbox(card.classList.contains("mermaid-card") ? svgImageHTML(svg, "Diagram") : svg);
       break;
     }
     case "download-svg": {

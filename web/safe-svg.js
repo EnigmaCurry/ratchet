@@ -85,10 +85,12 @@ function cleanValue(value, renameId) {
 
 // An address: of a part of the drawing or, where `web` allows it, http(s). A
 // browser drops tabs, line ends and leading control characters from an address,
-// so they are dropped before it is looked at, and stay dropped.
+// so they are dropped before it is looked at, and stay dropped. A part whose name
+// is written with a % is refused: the browser would look for another name than
+// the one that is seen here.
 function cleanHref(value, renameId, web) {
   const v = value.replace(/[\u0000-\u0020\u007f-\u00a0\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]/g, "");
-  if (/^#./.test(v)) return `#${renameId(v.slice(1))}`;
+  if (/^#./.test(v)) return v.includes("%") ? "" : `#${renameId(v.slice(1))}`;
   return web && /^https?:\/\/[^/]/i.test(v) ? v : "";
 }
 
@@ -121,38 +123,117 @@ function declarations(style) {
   return out;
 }
 
-const MAX_RULES = 500;
+// What the drawing's style sheets may cost: elements looked at, times the parts
+// of the selectors, and characters put on elements. Past either the drawing is
+// shown without them.
+const MAX_STYLE_LOOKS = 2e6;
+const MAX_STYLE_COPIED = 2e6;
+// How many elements the <use>s of a drawing may add; those past it are left out.
+const MAX_USED = 20000;
 
-// What the drawing's own <style> elements say of each of its elements. A
-// <style> in the page would style the whole page, so none is passed on: its
-// simple rules are looked up here and become attributes of the elements they
-// match. Media queries, animations and the like are left out.
-function styledElements(root, isStyle) {
+// What the drawing's own <style> elements say of each of its elements, as `said`
+// makes attributes of it. A <style> in the page would style the whole page, so
+// none is passed on: its simple rules are looked up here and become attributes of
+// the elements they match. Media queries, animations and the like are left out.
+function styledElements(root, isStyle, said) {
   const found = new Map();
   if (typeof CSSStyleSheet !== "function") return found;
+  const all = [...root.querySelectorAll("*")];
+  const depths = new Map([[root, 1]]);
+  let deepest = 1;
+  for (const el of all) {
+    const depth = depths.get(el.parentNode) + 1;
+    depths.set(el, depth);
+    deepest = Math.max(deepest, depth);
+  }
   const rules = [];
-  for (const el of root.querySelectorAll("*")) {
+  let looks = 0;
+  for (const el of all) {
     if (!isStyle(el)) continue;
+    let sheet;
     try {
-      const sheet = new CSSStyleSheet();
+      sheet = new CSSStyleSheet();
       sheet.replaceSync(el.textContent);
-      for (const rule of sheet.cssRules) if (rule.selectorText && rule.style && rules.length < MAX_RULES) rules.push(rule);
     } catch {
-      /* not a style sheet, or a browser that cannot read one here */
+      continue; // not a style sheet, or a browser that cannot read one here
+    }
+    for (const { selectorText: sel, style } of sheet.cssRules) {
+      if (!sel || !style || /:has\(/i.test(sel)) continue;
+      const parts = (sel.match(/[\s,>+~.#:[]+/g) || []).length;
+      // "a b" is looked for in all that an element stands in, "a ~ b" beside it.
+      const far = (/[^\s,>+~]\s+[^\s,>+~]/.test(sel) ? deepest / 50 : 0) + (sel.includes("~") ? all.length / 50 : 0);
+      looks += (all.length + 1) * (1 + parts) * (1 + far) + style.length;
+      if (looks > MAX_STYLE_LOOKS) return found;
+      rules.push({ sel, style, weight: (sel.match(/#/g) || []).length * 100 + (sel.match(/[.[:]/g) || []).length * 10 });
     }
   }
-  const weight = (sel) => (sel.match(/#/g) || []).length * 100 + (sel.match(/[.[:]/g) || []).length * 10;
-  rules.map((rule) => ({ rule, w: weight(rule.selectorText) })).sort((a, b) => a.w - b.w).forEach(({ rule }) => {
-    let hit = [];
+  let copied = 0;
+  for (const { sel, style } of rules.sort((a, b) => a.weight - b.weight)) {
+    const says = said([...style].map((name) => [name, style.getPropertyValue(name)]));
+    const size = says.reduce((n, [key, value]) => n + key.length + value.length, 0);
+    if (!size) continue;
+    let hit;
     try {
-      hit = [...(root.matches(rule.selectorText) ? [root] : []), ...root.querySelectorAll(rule.selectorText)];
+      hit = [...(root.matches(sel) ? [root] : []), ...root.querySelectorAll(sel)];
     } catch {
-      return;
+      continue;
     }
-    const says = [...rule.style].map((name) => [name, rule.style.getPropertyValue(name)]);
-    for (const el of hit) found.set(el, [...(found.get(el) || []), ...says]);
-  });
+    copied += hit.length * size;
+    if (copied > MAX_STYLE_COPIED) return new Map();
+    for (const el of hit) {
+      if (!found.has(el)) found.set(el, new Map());
+      for (const [key, value] of says) found.get(el).set(key, value);
+    }
+  }
   return found;
+}
+
+// A count of what each <use> adds to the drawing: what it names, with what the
+// <use>s in there add, and so on (ten of ten of ten ...).
+function usedElements(root, targetOf) {
+  const byId = new Map();
+  for (const el of [root, ...root.querySelectorAll("*")]) {
+    // Of several with one name, the largest counts: which of them stays is not known here.
+    for (const { localName, namespaceURI, value } of el.attributes) {
+      if (!namespaceURI && localName.toLowerCase() === "id") {
+        if (!byId.has(value)) byId.set(value, []);
+        byId.get(value).push(el);
+      }
+    }
+  }
+  const memo = (of) => {
+    const known = new Map();
+    return (key) => {
+      if (!known.has(key)) {
+        known.set(key, Infinity); // a <use> of what it stands in, of which browsers draw none
+        known.set(key, of(key));
+      }
+      return known.get(key);
+    };
+  };
+  const size = memo((el) => {
+    let n = 1 + added(el);
+    for (const child of el.childNodes) if (child.nodeType === 1) n += size(child);
+    return n;
+  });
+  const named = memo((id) => (byId.get(id) || []).reduce((most, el) => Math.max(most, size(el)), 0));
+  const added = (el) => {
+    const id = targetOf(el);
+    return id ? named(id) : 0;
+  };
+  return added;
+}
+
+// The address an element gives: the plain href before the one of XLink.
+function hrefOf(el) {
+  let old = "";
+  let href = "";
+  for (const { localName, namespaceURI, value } of el.attributes) {
+    if (localName.toLowerCase() !== "href") continue;
+    if (!namespaceURI) href = value;
+    else if (namespaceURI === "http://www.w3.org/1999/xlink") old = old || value;
+  }
+  return href || old;
 }
 
 // sanitizeSVG returns the drawing in `source` as markup for innerHTML, or null
@@ -168,9 +249,27 @@ export function sanitizeSVG(source) {
     const ns = root && root.namespaceURI ? SVG : null;
     if (!root || (root.namespaceURI || null) !== ns || root.localName.toLowerCase() !== "svg") return null;
     const own = (el) => (el.namespaceURI || null) === ns;
-    const styled = styledElements(root, (el) => own(el) && el.localName.toLowerCase() === "style");
     const prefix = drawingName(text);
     const renameId = (id) => prefix + id;
+    // Of [property, value] pairs of a style, those that may stay, as attributes; "background" is for the root.
+    const said = (list) => {
+      const out = [];
+      for (const [prop, value] of list) {
+        if (STYLES.has(prop)) {
+          const v = cleanValue(String(value), renameId);
+          if (v) out.push([STYLES.get(prop), v]);
+        } else if (/^background(-color)?$/.test(prop) && /^(#[0-9a-f]{3,8}|[a-z]+|rgba?\([\d\s.,%/]*\)|hsla?\([\d\s.,%/a-z]*\))$/i.test(value)) out.push(["background", value]);
+      }
+      return out;
+    };
+    const styled = styledElements(root, (el) => own(el) && el.localName.toLowerCase() === "style", said);
+    let rootId = null;
+    let used = 0;
+    const adds = usedElements(root, (el) => {
+      if (!own(el) || el.localName.toLowerCase() !== "use") return null;
+      const to = cleanHref(hrefOf(el), renameId, false);
+      return to ? to.slice(1 + prefix.length) : null;
+    });
 
     const attributesOf = (el, name) => {
       const out = new Map();
@@ -180,22 +279,20 @@ export function sanitizeSVG(source) {
       };
       let background = "";
       const style = (list) => {
-        for (const [prop, value] of list) {
-          if (STYLES.has(prop)) put(STYLES.get(prop), value);
-          else if (/^background(-color)?$/.test(prop) && /^(#[0-9a-f]{3,8}|[a-z]+|rgba?\([\d\s.,%/]*\)|hsla?\([\d\s.,%/a-z]*\))$/i.test(value)) background = value;
+        for (const [key, value] of list) {
+          if (key === "background") background = value;
+          else out.set(key, value);
         }
       };
       const animation = ANIMATIONS.has(name);
-      let href = "";
+      const href = hrefOf(el);
       let inline = "";
       for (const attr of [...el.attributes]) {
         const key = attr.localName.toLowerCase();
         const value = attr.value;
         if (attr.namespaceURI) {
-          if (key === "href" && attr.namespaceURI === "http://www.w3.org/1999/xlink") href = href || value;
-          else if (key === "space" && attr.prefix === "xml" && value === "preserve") out.set("xml:space", value);
-        } else if (key === "href") href = value;
-        else if (key === "style") inline = value;
+          if (key === "space" && attr.prefix === "xml" && value === "preserve") out.set("xml:space", value);
+        } else if (key === "style") inline = value;
         else if (key === "id") {
           if (value) out.set("id", renameId(value));
         } else if (key === "aria-label" || key === "aria-hidden") out.set(key, value);
@@ -212,7 +309,7 @@ export function sanitizeSVG(source) {
         }
       }
       style(styled.get(el) || []);
-      style(declarations(inline));
+      style(said(declarations(inline)));
       if (href) {
         const to = cleanHref(href, renameId, name === "a" || name === "image");
         if (to) out.set("href", to);
@@ -227,6 +324,7 @@ export function sanitizeSVG(source) {
         out.set("width", "100%");
         out.set("overflow", "hidden");
         if (!out.has("preserveAspectRatio")) out.set("preserveAspectRatio", "xMidYMid meet");
+        rootId = out.get("id");
         if (background) out.set("style", `background-color:${background}`);
       }
       return out;
@@ -242,7 +340,12 @@ export function sanitizeSVG(source) {
       // An animation of something that is not allowed to change does nothing.
       if ((name === "animate" || name === "set" || name === "animateTransform") && !attrs.has("attributeName")) return "";
       // Nor may one change the outermost <svg> (NOT_ON_ROOT).
-      if (ANIMATIONS.has(name) && (attrs.has("href") ? attrs.get("href") === `#${renameId(root.getAttribute("id") || "")}` : el.parentNode === root)) return "";
+      if (ANIMATIONS.has(name) && (attrs.has("href") ? rootId && attrs.get("href") === `#${rootId}` : el.parentNode === root)) return "";
+      if (name === "use") {
+        const more = adds(el);
+        if (used + more > MAX_USED) return "";
+        used += more;
+      }
       const label = name === "title" || name === "desc";
       const textHere = label || inText || TEXT.has(name);
       let inner = "";
