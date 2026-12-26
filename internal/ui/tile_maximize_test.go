@@ -1169,6 +1169,7 @@ const sb = {
   botLabel: (b) => b.display_name || b.id,
   taskTitle: (b) => b.display_name || b.id,
   isPodEditorOrOwner: () => true,
+  releaseTerminalKeyboard: () => {},
   getTerminalTileCtrl: () => null,
   captureComposerDraft: () => {},
   closePaneMenu: () => {},

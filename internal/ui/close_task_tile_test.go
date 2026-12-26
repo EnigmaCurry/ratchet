@@ -39,7 +39,7 @@ func TestCloseTaskFromTileClosesTileVM(t *testing.T) {
 		slice("function taskTitle(t)", "function selectedBot()"),
 		slice("function selectedBot()", "function getThread("),
 		slice("function isPodLocked(pod)", "// Fully scrub a locked encrypted Pod"),
-		slice("function taskCloseAction(", "async function taskReopenAction("),
+		slice("const closingTasks =", "async function taskReopenAction("),
 		slice("function openTaskMenu(", "// Right-click (or long-press)"),
 		slice("function renderStatePill(s, bot)", "function pauseBanner("),
 		slice("function renderWorkspaceDesktopHTML()", "// ---- Mounted Chat Tile Registry"),
@@ -72,7 +72,7 @@ const disposedTiles = [];
 const makeForm = (html) => {
   const taskMatch = html.match(/data-task-id="([^"]*)"/);
   const tileMatch = html.match(/data-tile-id="([^"]*)"/);
-  const submitBtn = { disabled: false, textContent: "Close Task" };
+  const submitBtn = { disabled: false, textContent: "Close Task", setAttribute: () => {}, removeAttribute: () => {}, focus: () => {} };
   const notifyCb = { checked: false };
   return {
     dataset: {
@@ -92,6 +92,8 @@ class MiniFormData {
 
 const sb = {
   FormData: MiniFormData,
+  setTimeout,
+  clearTimeout,
   POD_LOCKED_EMOJI: "L",
   location: { pathname: "/", search: "", hash: "" },
   history: {
@@ -341,7 +343,7 @@ func TestCloseSoleTaskTileNarrowUnwindVM(t *testing.T) {
 		slice("function selectedBot()", "function getThread("),
 		slice("function isPodLocked(pod)", "// Fully scrub a locked encrypted Pod"),
 		slice("const mobileBackStack = [];", "function sidebarCollapsed()"),
-		slice("function taskCloseAction(", "async function taskReopenAction("),
+		slice("const closingTasks =", "async function taskReopenAction("),
 		slice("function renderWorkspaceDesktopHTML()", "// ---- Mounted Chat Tile Registry"),
 		slice("function openModal(title, bodyHTML, opts = {})", "function openImageLightbox("),
 		slice("function syncBotHash(botId)", "async function refreshPods()"),
@@ -436,7 +438,7 @@ const modalRoot = {
 const makeForm = (html) => {
   const taskMatch = html.match(/data-task-id="([^"]*)"/);
   const tileMatch = html.match(/data-tile-id="([^"]*)"/);
-  const submitBtn = { disabled: false, textContent: "Close Task" };
+  const submitBtn = { disabled: false, textContent: "Close Task", setAttribute: () => {}, removeAttribute: () => {}, focus: () => {} };
   const notifyCb = { checked: false };
   return {
     dataset: {
@@ -456,6 +458,8 @@ class MiniFormData {
 
 const sb = {
   FormData: MiniFormData,
+  setTimeout,
+  clearTimeout,
   window: {
     innerWidth: 390,
     addEventListener: (type, fn) => { if (listeners[type]) listeners[type].push(fn); },
@@ -617,5 +621,16 @@ const run = (src) => vm.runInContext(src, sb);
 	}
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// TestCloseTaskButtonUnitTests runs web/close-task.test.mjs: the button while the server closes the task.
+func TestCloseTaskButtonUnitTests(t *testing.T) {
+	nodePath := findNodeBinary()
+	if nodePath == "" {
+		t.Skip("node not installed")
+	}
+	if out, err := exec.Command(nodePath, "--test", "../../web/close-task.test.mjs").CombinedOutput(); err != nil {
+		t.Fatalf("node --test web/close-task.test.mjs failed: %v\n%s", err, out)
 	}
 }

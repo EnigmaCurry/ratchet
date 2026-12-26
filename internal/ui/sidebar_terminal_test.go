@@ -94,6 +94,13 @@ const sandbox = {
   getTerminalTileCtrl: (view) => sandbox.__ctrls[view] || null,
   revealToolTile: (id) => { calls.push(["focusTile", id]); },
   openTerminalTileForPod: (id) => { calls.push(["newTile", id]); },
+  isAnyTileMaximized: () => false,
+  // One workspace only (the others: web/sidebar-terminal.test.mjs).
+  baseTileWorkspaces: () => null,
+  releaseTerminalKeyboard: () => {},
+  takeTerminalKeyboard: (ctrl) => ctrl.term.focus(),
+  activeTileWorkspaceId: "ws1",
+  findTileWorkspaceForTool: () => null,
   requestAnimationFrame: (fn) => fn(),
   __chats: true, __tools: [], __followPod: "", __ctrls: {},
 };
@@ -194,4 +201,10 @@ console.log("ok");
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)
 	}
+}
+
+// TestSidebarTerminalWorkspaceUnitTests runs web/sidebar-terminal.test.mjs: a
+// click on >_ finds the Pod's terminal tile in the other workspaces too.
+func TestSidebarTerminalWorkspaceUnitTests(t *testing.T) {
+	runWebNodeTest(t, "sidebar-terminal.test.mjs")
 }

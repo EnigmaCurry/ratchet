@@ -4523,10 +4523,10 @@ function assertNoModalFooter(label) {
   apiImpl = () => new Promise((_, rej) => { rejectTaskClose = rej; });
   sandbox.activeForm = taskClose.form;
   const saveCloseP = vm.runInContext("saveCloseTask(activeForm)", sandbox);
-  assert.equal(taskClose.submitBtn.disabled, true);
+  assert.equal(taskClose.submitBtn.getAttribute("aria-disabled"), "true");
   rejectTaskClose(new Error("fail"));
   await saveCloseP;
-  assert.equal(taskClose.submitBtn.disabled, false);
+  assert.ok(!taskClose.submitBtn.getAttribute("aria-disabled"));
 
   // 5. Async & remaining migrated modals:
   // 5a. Account · Image Generation:

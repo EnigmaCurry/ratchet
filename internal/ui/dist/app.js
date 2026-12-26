@@ -149,6 +149,7 @@ import {
   tileWorkspaceMarks,
   tileWorkspaceLeaves,
   findTileWorkspaceForBot,
+  findTileWorkspaceForTool,
   removeBotFromOtherTileWorkspaces,
   neighborTileId,
   tileShortcutOf,
@@ -165,6 +166,8 @@ import { offerWebAuthnClickRetry, securityKeySummary } from "/securitykeys.js";
 import { sandboxImageRequestValue, renderSandboxImageField, adminSandboxImagesHTML, SANDBOX_IMAGE_AWAITING } from "/sandboximage.js";
 import { normalizeContextUsage, mergeContextUsage, contextUsageView, contextPieSVG } from "/context-pie.js";
 import { podSlugProblem, POD_SLUG_INPUT_PATTERN, POD_SLUG_MAX_LEN, POD_SLUG_RULE } from "/podslug.js";
+import { sanitizeSVG, svgImageHTML } from "/safe-svg.js";
+import { mermaidRenderer } from "/mermaid-frame.js";
 import { limitHint, stepFor, syncLimitHints } from "/podlimits.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -249,7 +252,6 @@ const DRAW_TOOLS = [
 ];
 
 const MERMAID_ERROR_SENTINEL = "__mermaid_error__";
-let mermaidSeq = 0;
 
 // Minimum horizontal space inside .shell (after accounting for the left Pods
 // sidebar when expanded) required to keep Chat and the /workspace quickbar
@@ -2812,12 +2814,158 @@ function configureMarkdown() {
     if (!src) return alt ? `<span class="md-image-missing">${alt}</span>` : "";
     return `<img src="${escAttr(src)}" alt="${alt}" loading="lazy">`;
   };
-  window.marked.use({ gfm: true, breaks: false, renderer });
+  window.marked.use({ gfm: true, breaks: false, renderer, tokenizer: boundedTokenizer() });
+  boundInlineText();
 }
 
-function configureMermaid() {
-  if (!window.mermaid) return;
-  window.mermaid.initialize({
+// What one text may cost to render. marked looks for the end of an opened `**`,
+// link or `~~` through the rest of the paragraph, for each one anew, and
+// rewrites the paragraph for each part it hides from that search, so a long
+// paragraph of marks took it seconds, and that squared with the length.
+//
+// Most of that is not needed. Where each run of `*` or `_` can end something is
+// noted once per paragraph (emphasisRuns), and a mark that nothing ends is known
+// to be one without a look at the text; so is a `~~`, and a `[` that is no link
+// costs marked nothing. The result is the same. What is left is counted, in
+// characters looked at, from the start of each renderMarkdown: MARKDOWN_SEARCH_LIMIT
+// for links that break off after `](` and for text inside of other marks (times its
+// depth); MARKDOWN_INLINE_LIMIT for the rewriting. Past them marks stay as they
+// are written. Logs and code pasted without a fence stay far below.
+const MARKDOWN_SEARCH_LIMIT = 3e6;
+const MARKDOWN_INLINE_LIMIT = 3e9;
+let markdownSearched = 0;
+let markdownInline = 0;
+let markdownParagraph = null; // what is noted of the text being read: {text, depth, runs, tildes}
+
+// The runs of the delimiters that `rule` (marked's own expression) finds in a
+// paragraph: at[i] is the place of the i-th; ends[n % 3][i] says how many
+// opened marks the runs from the i-th on can end at most (of an opener of n,
+// marked passes over some runs by the rule of three).
+function emphasisRuns(rule, text) {
+  const at = [];
+  const found = [];
+  const behindBlank = " " + text; // the rule's own first case is for the start of a search
+  rule.lastIndex = 1;
+  for (let m; (m = rule.exec(behindBlank)); ) {
+    const run = m[1] || m[2] || m[3] || m[4] || m[5] || m[6];
+    if (!run) continue;
+    at.push(m.index + m[0].length - run.length - 1);
+    found.push([run.length, Boolean(m[3] || m[4]), Boolean(m[5] || m[6])]);
+  }
+  const ends = [0, 1, 2].map((rest) => {
+    const most = new Array(at.length + 1).fill(-Infinity);
+    for (let i = at.length - 1; i >= 0; i--) {
+      const [size, opens, either] = found[i];
+      const passed = either && rest && !((rest + size) % 3);
+      most[i] = (opens ? -size : passed ? 0 : size) + Math.max(0, most[i + 1]);
+    }
+    return most;
+  });
+  return { at, ends };
+}
+
+// The first case of marked's expressions: from an opener on, one mark is passed over.
+const PASSED_OVER = { "*": /[^_*]*?__[^_*]*?\*[^_*]*?(?=__)/y, _: /[^_*]*?\*\*[^_*]*?_[^_*]*?(?=\*\*)/y };
+
+// Whether something ends the run of `*` or `_` that src (the rest of the
+// paragraph `text`, with its code and links hidden) starts with.
+function emphasisEnds(rules, src, text) {
+  const mark = src[0];
+  const size = /^(?:\*+|_+)/.exec(src)[0].length;
+  const { at, ends } = (markdownParagraph.runs[mark] ||= emphasisRuns(mark === "*" ? rules.emStrongRDelimAst : rules.emStrongRDelimUnd, text));
+  let from = text.length - src.length + size;
+  const passed = PASSED_OVER[mark];
+  passed.lastIndex = from;
+  if (passed.test(text)) from = passed.lastIndex;
+  let lo = 0;
+  for (let hi = at.length; lo < hi; ) {
+    const mid = (lo + hi) >> 1;
+    if (at[mid] < from) lo = mid + 1;
+    else hi = mid;
+  }
+  return ends[size % 3][lo] >= size;
+}
+
+// How far from its end the paragraph has the last `~` and the last `~~` that can end something.
+function lastTildes(text) {
+  const last = { "~": -1, "~~": -1 };
+  for (const m of text.matchAll(/~+/g)) {
+    const end = m.index + m[0].length;
+    if (m[0].length <= 2 && /[^\s~]/.test(text[m.index - 1] || " ")) last[m[0]] = text.length - end;
+    // Behind a backslash any character may stand before it, a `~` too.
+    if (text.slice(Math.max(0, m.index - 2), m.index).includes("\\")) last["~"] = last["~~"] = text.length - end;
+  }
+  return last;
+}
+
+function boundedTokenizer() {
+  const own = window.marked.Tokenizer.prototype;
+  // undefined: no such mark here. (false would mean: do as without this.)
+  return {
+    emStrong(src, text, before) {
+      if (!/^[*_]/.test(src) || !emphasisEnds(this.rules.inline, src, text)) return undefined;
+      return own.emStrong.call(this, src, text, before);
+    },
+    link(src) {
+      if (!/^!?\[/.test(src) || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
+      const token = own.link.call(this, src);
+      if (!token) {
+        const address = /^!?\[(?:\[(?:\\.|[^[\]\\])*\]|\\.|`[^`]*`|[^[\]\\`])*?\]\(\s*[^\s]*(\s+["'(])?/.exec(src);
+        if (address) markdownSearched += address[1] ? src.length : address[0].length;
+      }
+      return token;
+    },
+    del(src) {
+      const mark = /^~~?(?=[^\s~])/.exec(src);
+      if (!mark || markdownSearched > MARKDOWN_SEARCH_LIMIT) return undefined;
+      const last = (markdownParagraph.tildes ||= lastTildes(markdownParagraph.text))[mark[0]];
+      if (last < 0 || last >= src.length - mark[0].length) return undefined;
+      const token = own.del.call(this, src);
+      if (!token) markdownSearched += src.length;
+      return token;
+    },
+  };
+}
+
+function boundInlineText() {
+  const lexer = window.marked.Lexer.prototype;
+  const own = lexer.inlineTokens;
+  lexer.inlineTokens = function (src, tokens = []) {
+    const outer = markdownParagraph;
+    let cost = 0;
+    if (src.length > 1000) {
+      // Code, escapes, tags and links are hidden one by one.
+      const hidden = Object.keys(this.tokens.links || {}).length ? /[`\\<[]/g : /[`\\<]|\]\(/g;
+      cost = src.length * (src.match(hidden) || []).length;
+      // At each mark in a long word marked looks for an e-mail address up to its end, which takes ten times as long.
+      for (const [word] of src.matchAll(/[\w.!#$%&'*+/=?`{|}~-]{200,}/g)) cost += 10 * word.length * (word.match(/[*_`~]/g) || []).length;
+    }
+    const depth = outer ? outer.depth + 1 : 0;
+    markdownSearched += src.length * depth;
+    if (markdownInline + cost > MARKDOWN_INLINE_LIMIT || (depth && markdownSearched > MARKDOWN_SEARCH_LIMIT)) {
+      tokens.push({ type: "text", raw: src, text: src, escaped: false });
+      return tokens;
+    }
+    markdownInline += cost;
+    markdownParagraph = { text: src, depth, runs: {}, tildes: null };
+    try {
+      return own.call(this, src, tokens);
+    } finally {
+      markdownParagraph = outer;
+    }
+  };
+}
+
+// Mermaid draws in a sandboxed frame (mermaid-frame.js), never in the page.
+let mermaidDrawing = null;
+const drawMermaid = (source) => (mermaidDrawing ||= mermaidRenderer(MERMAID)).render(source);
+const MERMAID = {
+  loadLibrary: async () => {
+    const res = await fetch("/vendor/mermaid.min.js");
+    if (!res.ok) throw new Error(`Mermaid did not load (${res.status})`);
+    return res.text();
+  },
+  config: {
     startOnLoad: false,
     securityLevel: "strict",
     theme: "dark",
@@ -2829,14 +2977,15 @@ function configureMermaid() {
       primaryBorderColor: "#3b82f6",
       lineColor: "#6e829e",
     },
-  });
-}
+  },
+};
 
 function renderMarkdown(text) {
   const s = String(text ?? "");
   if (!s.trim()) return "";
   const prevSlugger = activeHeadingSlugger;
   activeHeadingSlugger = createHeadingSlugger();
+  markdownSearched = markdownInline = 0;
   try {
     if (window.marked) {
       try {
@@ -3250,42 +3399,6 @@ function buildMermaidCard(source) {
   return el;
 }
 
-function sanitizeSVG(source) {
-  try {
-    const doc = new DOMParser().parseFromString(String(source), "image/svg+xml");
-    if (doc.querySelector("parsererror")) return null;
-    const rootEl = doc.documentElement;
-    if (!rootEl || rootEl.tagName.toLowerCase() !== "svg") return null;
-    const banned = new Set(["script", "foreignobject", "iframe", "object", "embed"]);
-    for (const el of [...doc.getElementsByTagName("*")]) {
-      const tag = el.tagName.toLowerCase();
-      if (banned.has(tag)) {
-        el.remove();
-        continue;
-      }
-      for (const attr of [...el.attributes]) {
-        const name = attr.name.toLowerCase();
-        if (name.startsWith("on")) {
-          el.removeAttribute(attr.name);
-          continue;
-        }
-        if ((name === "href" || name === "xlink:href" || name === "src") && /^\s*(javascript:|data:text\/html)/i.test(attr.value)) {
-          el.removeAttribute(attr.name);
-        }
-      }
-    }
-    rootEl.setAttribute("preserveAspectRatio", rootEl.getAttribute("preserveAspectRatio") || "xMidYMid meet");
-    rootEl.setAttribute("width", "100%");
-    if (rootEl.getAttribute("viewBox")) rootEl.removeAttribute("height");
-    else rootEl.setAttribute("height", "auto");
-    const style = rootEl.getAttribute("style") || "";
-    rootEl.setAttribute("style", `${style} max-width:100%; height:auto;`);
-    return new XMLSerializer().serializeToString(rootEl);
-  } catch {
-    return null;
-  }
-}
-
 function sanitizeSVGCached(source) {
   if (!state.svgCache.has(source)) state.svgCache.set(source, sanitizeSVG(source));
   return state.svgCache.get(source);
@@ -3351,7 +3464,7 @@ function shouldSuppressCaption(alt) {
 
 function processImages(root, pod) {
   for (const img of [...root.querySelectorAll("img")]) {
-    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head") || img.closest(".md-figure")) continue;
+    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head") || img.closest(".md-figure, .visual-card")) continue;
     const orig = img.getAttribute("src") || "";
     const resolved = resolveImageSrc(orig, pod);
     if (resolved !== orig) img.setAttribute("src", resolved);
@@ -3378,7 +3491,7 @@ function processImages(root, pod) {
 
 function paintMermaid(card, svg) {
   const renderEl = card.querySelector(".mermaid-render");
-  if (renderEl) renderEl.innerHTML = svg;
+  if (renderEl) renderEl.innerHTML = svgImageHTML(svg, "Diagram");
   card.dataset.svg = b64encode(svg);
 }
 
@@ -3405,18 +3518,14 @@ async function renderMermaidCard(card) {
   }
   let promise = state.mermaidInflight.get(source);
   if (!promise) {
-    promise = window.mermaid
-      .render("mmd" + ++mermaidSeq, source)
-      .then((r) => {
-        const svg = r && r.svg ? r.svg : "";
+    promise = drawMermaid(source)
+      .then((svg) => {
         if (svg) state.mermaidCache.set(source, svg);
         else state.mermaidCache.set(source, MERMAID_ERROR_SENTINEL);
         return svg;
       })
-      .catch(() => {
-        state.mermaidCache.set(source, MERMAID_ERROR_SENTINEL);
-        return "";
-      })
+      // Mermaid did not load or answer: the source shows, and a later look tries again.
+      .catch(() => "")
       .finally(() => state.mermaidInflight.delete(source));
     state.mermaidInflight.set(source, promise);
   }
@@ -3431,7 +3540,6 @@ async function renderMermaidCard(card) {
 }
 
 async function hydrateMermaid(root) {
-  if (!window.mermaid) return;
   const cards = [...root.querySelectorAll(".mermaid-card")];
   // Cached items paint synchronously so already-rendered diagrams never flicker.
   for (const card of cards) {
@@ -5009,7 +5117,17 @@ async function saveEditTask(form) {
   }
 }
 
+// The tasks the server is closing for this page: id -> the last attempt, which
+// is waited for (waiting) until it has not answered for CLOSE_TASK_WAIT_MS.
+const closingTasks = new Map();
+const CLOSE_TASK_WAIT_MS = 30000;
+const isClosingTask = (taskId) => Boolean(closingTasks.get(taskId)?.waiting);
+
 function taskCloseAction(taskId, opts = {}) {
+  if (isClosingTask(taskId)) {
+    toast("This task is being closed", "info");
+    return;
+  }
   const task = findBot(taskId);
   if (task && isTaskBot(task)) openCloseTaskModal(task, opts);
 }
@@ -5027,8 +5145,11 @@ function openCloseTaskModal(task, opts = {}) {
         ${field("Note / summary for parent", `<input type="text" name="summary" placeholder="e.g. Shipped the requested change" autocomplete="off">`)}
         ${field("Deliverable / output", `<textarea name="output" rows="4" placeholder="Leave blank to automatically include the task's latest reply" style="resize:vertical; min-height:64px"></textarea>`)}
       </div>
+      <div class="task-cross-endpoint-warn" id="task-close-error" role="alert" hidden></div>
     </form>`, {
-    footerHTML: `<button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+      <button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
     onMount: (root) => {
       const cb = root.querySelector('input[name="notify_parent"]');
       const fields = root.querySelector(".task-close-notify-fields");
@@ -5044,25 +5165,65 @@ function openCloseTaskModal(task, opts = {}) {
   });
 }
 
+// setCloseTaskBusy shows in the dialog that the server is closing the task, or no longer. The
+// button is not disabled, only says so (a second click does nothing, see saveCloseTask): a
+// disabled one would drop the focus out of the dialog.
+function setCloseTaskBusy(form, btn, busy) {
+  for (const el of form.elements || []) if (el !== btn) el.disabled = busy;
+  if (!btn) return;
+  btn.focus({ preventScroll: true });
+  const label = esc(btn.textContent.trim());
+  btn.innerHTML = busy ? `<span class="spinner" aria-hidden="true"></span> ${label}` : label;
+  for (const name of ["aria-busy", "aria-disabled"]) {
+    if (busy) btn.setAttribute(name, "true");
+    else btn.removeAttribute(name);
+  }
+}
+
 async function saveCloseTask(form) {
   const taskId = form.dataset.taskId;
+  if (isClosingTask(taskId)) return;
   const tileId = form.dataset.tileId || "";
   const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
   const summary = String(new FormData(form).get("summary") || "").trim();
   const output = String(new FormData(form).get("output") || "").trim();
   const btn = findFormSubmitButton(form);
-  if (btn) btn.disabled = true;
+  const errEl = form.querySelector("#task-close-error");
+  if (errEl) errEl.hidden = true;
+  // The dialog can be dismissed meanwhile, and another one be open.
+  const dismissed = () => form.isConnected === false;
+  // The dialog can be used again, and says why.
+  const giveBack = (why) => {
+    if (dismissed()) return;
+    setCloseTaskBusy(form, btn, false);
+    if (errEl) {
+      errEl.textContent = why;
+      errEl.hidden = false;
+    }
+  };
+  const attempt = { waiting: true };
+  closingTasks.set(taskId, attempt);
+  setCloseTaskBusy(form, btn, true);
+  const timer = setTimeout(() => {
+    attempt.waiting = false;
+    giveBack(`The server has not answered for ${CLOSE_TASK_WAIT_MS / 1000} seconds. It may still close the task: this dialog closes when it does. You can also try again, or close the dialog.`);
+  }, CLOSE_TASK_WAIT_MS);
   try {
     await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
+    if (!closingTasks.delete(taskId)) return; // another attempt closed it
     toast(notifyParent ? "Task closed & parent notified" : "Task closed", "ok");
-    closeModal();
+    if (!dismissed()) closeModal();
     if (tileId && typeof closeTile === "function") {
       const leaf = typeof findTileLeafById === "function" ? findTileLeafById(state.tileRoot, tileId) : null;
       if (typeof findTileLeafById !== "function" || (leaf && leaf.botId === taskId)) closeTile(tileId);
     }
   } catch (e) {
+    if (closingTasks.get(taskId) !== attempt) return; // another attempt closed it, or is under way
+    closingTasks.delete(taskId);
     toast(e.message, "error");
-    if (btn) btn.disabled = false;
+    giveBack(e.message);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -9609,6 +9770,19 @@ function renderCompactText(s) {
   return esc(String(s ?? "")).replace(/\n/g, "<br>");
 }
 
+// A task's deliverable is Markdown from a model: rendered and sanitised as a bot's reply is.
+function renderTaskOutputBody(cls, output) {
+  return `<div class="${cls} msg-content">${renderMarkdown(output)}</div>`;
+}
+
+// A click in a deliverable that is on none of its own buttons.
+function isPlainTaskOutputClick(target) {
+  const output = target.closest(".task-event-output");
+  if (!output) return false;
+  const el = target.closest("[data-action]");
+  return !el || !output.contains(el);
+}
+
 function renderTaskEventMetaRows(p) {
   const rows = [];
   if (Array.isArray(p.cancelled_timers) && p.cancelled_timers.length) {
@@ -9635,12 +9809,12 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   if (p.summary) details += `<div class="task-event-summary">${renderCompactText(p.summary)}</div>`;
   // Show the complete deliverable inside the green completion card when it is
   // non-empty and differs (trimmed) from the summary, so the user sees it
-  // cleanly without the parent repeating it. Escaped via renderCompactText.
+  // cleanly without the parent repeating it.
   const summaryTrim = String(p.summary || "").trim();
   const outputTrim = String(p.output || "").trim();
   if (outputTrim && outputTrim !== summaryTrim) {
     const outputCopyBtn = renderBotOutputCopyButton({ kind: "task-event-output", msgSeq: m.seq, label: "Copy deliverable" });
-    details += `<details open class="task-event-output"><summary><span>Deliverable</span>${outputCopyBtn}</summary><div class="task-event-output-body">${renderCompactText(outputTrim)}</div></details>`;
+    details += `<details open class="task-event-output"><summary><span>Deliverable</span>${outputCopyBtn}</summary>${renderTaskOutputBody("task-event-output-body", outputTrim)}</details>`;
   }
   if (p.facts) details += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(p.facts)}</div>`;
   details += renderTaskEventMetaRows(p);
@@ -9690,7 +9864,7 @@ function renderTaskBottomSummaryCard(bot, thread) {
   html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span>${renderBotOutputCopyButton({ kind: "task-bottom", botId: bot.id, label: "Copy task summary", extraClass: "push-right" })}</div>`;
   if (summary) html += `<div class="task-completion-summary">${renderCompactText(summary)}</div>`;
   if (payload && payload.output) {
-    html += `<details class="task-completion-output"><summary><span>Task output</span>${renderBotOutputCopyButton({ kind: "task-bottom-output", botId: bot.id, label: "Copy task output" })}</summary><div class="task-completion-output-body">${renderCompactText(payload.output)}</div></details>`;
+    html += `<details class="task-completion-output"><summary><span>Task output</span>${renderBotOutputCopyButton({ kind: "task-bottom-output", botId: bot.id, label: "Copy task output" })}</summary>${renderTaskOutputBody("task-completion-output-body", payload.output)}</details>`;
   }
   if (payload && payload.facts) html += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(payload.facts)}</div>`;
   html += renderTaskEventMetaRows(payload || {});
@@ -14125,6 +14299,7 @@ function openTerminalTileForPod(podId) {
     openUnlockPodModal(pod.id);
     return;
   }
+  releaseTerminalKeyboard();
   placeToolTileBeside("", "terminal", pod.id);
 }
 
@@ -14236,9 +14411,11 @@ function terminalTilesOfPod(podId) {
   return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
 }
 
-// The Pod row's >_ button: focuses the Pod's terminal tile, or adds one to the
-// current workspace when it has none (Shift+click: always a new one). It never
-// starts tmux or the container by itself: the tile's own Start does.
+// The Pod row's >_ button, by the rule of a click on a chat (selectBot): focuses
+// the Pod's terminal tile in the current workspace; else switches to the
+// workspace that has one and focuses it there; else adds one to the current
+// workspace (Shift+click: always a new one here). It never starts tmux or the
+// container by itself: the tile's own Start does.
 function focusOrOpenTerminalTileForPod(podId, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
   if (!pod) return;
@@ -14248,15 +14425,22 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     return;
   }
   if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
-  if (typeof leaveMaximizedTile === "function" && isAnyTileMaximized()) leaveMaximizedTile();
-  const existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
+  let existing = opts.newTile ? null : terminalTilesOfPod(pod.id)[0] || null;
+  if (!existing && !opts.newTile) {
+    // As saved, not as this tab last knew: another tab may have closed the tile.
+    const hit = findTileWorkspaceForTool(baseTileWorkspaces(), "terminal", pod.id, activeTileWorkspaceId);
+    // Switching leaves a maximized tile by itself.
+    if (hit && switchTileWorkspace(hit.workspace.id)) existing = terminalTilesOfPod(pod.id)[0] || null;
+  }
+  if (isAnyTileMaximized()) leaveMaximizedTile();
   if (!existing) {
     openTerminalTileForPod(pod.id);
     return;
   }
+  releaseTerminalKeyboard();
   revealToolTile(existing.id);
   const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
-  if (ctrl && ctrl.term) requestAnimationFrame(() => ctrl.term && ctrl.term.focus());
+  if (ctrl) requestAnimationFrame(() => takeTerminalKeyboard(ctrl));
 }
 
 // ---- Files tiles ------------------------------------------------------------
@@ -16674,7 +16858,8 @@ function setupTwaPttBridge() {
   }
   window.addEventListener("message", (event) => {
     const port = event.ports && event.ports[0];
-    if (!port) return;
+    // The Android app is not a frame of this page; a Pod's preview is.
+    if (!port || (event.source && event.source.parent !== event.source)) return;
     adoptTwaPort(port, event.data);
   });
 }
@@ -19089,6 +19274,7 @@ function closeModal(opts = {}) {
       }
     }
   }
+  if (hadModal && typeof giveKeyboardAfterDialog === "function") giveKeyboardAfterDialog();
   if (hadModal && state.pendingLLMOnboardingAfterProfile) {
     state.pendingLLMOnboardingAfterProfile = false;
     if (state.me && state.me.llm_ready === false) {
@@ -19112,13 +19298,14 @@ function openImageLightbox(src) {
   });
 }
 
-function openSVGLightbox(svg) {
+// graphic: an image of the drawing, or what sanitizeSVG made of it.
+function openSVGLightbox(graphic) {
   stopPodTopPolling();
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
-      <div class="lightbox-stage svg">${svg}</div>
+      <div class="lightbox-stage svg">${graphic}</div>
       <button class="lightbox-close" data-action="close-modal">×</button>
     </div>`;
   const bd = root.querySelector(".lightbox-backdrop");
@@ -38548,6 +38735,35 @@ function terminalSessionHTML(pod, ctrl) {
     </div>`;
 }
 
+// The keyboard goes to the tile the user last asked for (state.focusedToolTileId:
+// >_, a new tile, a click), and to no terminal they did not ask for. Terminals
+// connect in any order, so one that is ready takes the keyboard only when it is
+// that tile's, or when its tile is the only one here. A dialog keeps it, and
+// closing the dialog gives it to that terminal (giveKeyboardAfterDialog).
+let terminalBehindDialog = null;
+
+function takeTerminalKeyboard(ctrl) {
+  if (!ctrl.term) return;
+  const asked = state.focusedToolTileId;
+  if (asked ? terminalViewIdForTile(asked) !== ctrl.tileId : collectTileLeaves(state.tileRoot).length !== 1) return;
+  if (typeof isModalOpen === "function" && isModalOpen()) terminalBehindDialog = ctrl;
+  else ctrl.term.focus();
+}
+
+function giveKeyboardAfterDialog() {
+  const ctrl = terminalBehindDialog;
+  terminalBehindDialog = null;
+  if (ctrl && getTerminalTileCtrl(ctrl.tileId) === ctrl) takeTerminalKeyboard(ctrl);
+}
+
+// The user asks for a terminal: until it is ready, what they type goes to no
+// other. Called before the grid is drawn, which gives the focus back to the
+// element that had it, and its tile with it.
+function releaseTerminalKeyboard() {
+  const el = document.activeElement;
+  if (el && typeof el.closest === "function" && el.closest(".term-tile-host")) el.blur();
+}
+
 function renderTerminalActive(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
   const stage = terminalSlot(host, "stage");
@@ -38565,7 +38781,7 @@ function renderTerminalActive(host, pod, ctrl) {
   }
   requestAnimationFrame(() => {
     fitTerminalCtrl(ctrl);
-    if (ctrl.term) ctrl.term.focus();
+    takeTerminalKeyboard(ctrl);
     startTerminalCountdown(ctrl, pod);
   });
 }
@@ -41179,7 +41395,7 @@ function handleTerminalTextMessage(pod, ctrl, data) {
       updateTerminalToolbar(pod, ctrl);
       requestAnimationFrame(() => {
         fitTerminalCtrl(ctrl, { force: true });
-        if (ctrl.term) ctrl.term.focus();
+        takeTerminalKeyboard(ctrl);
         startTerminalCountdown(ctrl, pod);
       });
       break;
@@ -42822,10 +43038,7 @@ function switchVisualTab(el) {
 }
 
 function visualSVGString(card) {
-  if (card.dataset.svg) return b64decode(card.dataset.svg);
-  const svgEl = card.querySelector(".mermaid-render svg");
-  if (svgEl) return svgEl.outerHTML;
-  return "";
+  return card.dataset.svg ? b64decode(card.dataset.svg) : "";
 }
 
 function downloadText(filename, text, mime) {
@@ -42945,7 +43158,8 @@ document.addEventListener("click", (e) => {
   }
   // Selecting/copying text or toggling <details> inside a task deliverable
   // output block must never trigger the card's select-bot navigation.
-  if (e.target.closest(".task-event-output") && !e.target.closest('[data-action="copy-bot-output"]')) return;
+  // The buttons inside it (copy, code blocks, diagrams, images) do work.
+  if (isPlainTaskOutputClick(e.target)) return;
   const el = e.target.closest("[data-action]");
   if (!el) {
     const stepEl = e.target.closest ? e.target.closest(".activity-step") : null;
@@ -44437,7 +44651,8 @@ document.addEventListener("click", (e) => {
     case "expand-visual": {
       const card = el.closest(".visual-card");
       const svg = visualSVGString(card);
-      if (svg) openSVGLightbox(svg);
+      // A diagram is not cleaned markup, only fit for an image.
+      if (svg) openSVGLightbox(card.classList.contains("mermaid-card") ? svgImageHTML(svg, "Diagram") : svg);
       break;
     }
     case "download-svg": {
@@ -45365,7 +45580,6 @@ async function init() {
   wireChatTileDragAndFocus();
   setupChatTileResizers();
   configureMarkdown();
-  configureMermaid();
   initPrimaryAudioCoordinator();
 
   // Clear unread for all visible tiles when the tab becomes visible again,

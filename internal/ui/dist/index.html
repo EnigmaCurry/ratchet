@@ -16,7 +16,7 @@
     // Capture an early Android TWA postMessage MessagePort even if it arrives
     // before the app.js ES module finishes loading.
     window.addEventListener("message", function (e) {
-      if (e.ports && e.ports[0] && !window.__ratchetTwaAdopted) {
+      if (e.ports && e.ports[0] && !(e.source && e.source.parent !== e.source) && !window.__ratchetTwaAdopted) {
         window.__ratchetTwaPort = e.ports[0];
         window.__ratchetTwaInitData = e.data;
       }
@@ -45,7 +45,6 @@
   <!-- Demo mode (?demo): inert unless the URL asks for it; must run before app.js. -->
   <script src="/demo.js"></script>
   <script src="/vendor/marked.min.js"></script>
-  <script src="/vendor/mermaid.min.js"></script>
   <script src="/vendor/xterm.min.js"></script>
   <script src="/vendor/xterm-addon-fit.min.js"></script>
   <script src="/vendor/highlight.min.js"></script>

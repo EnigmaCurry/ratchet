@@ -514,6 +514,9 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 - **Durable Zero-Cost Turn Suspension (`ask_questions`):** When a bot calls `ask_questions` (either with flat `question` + `options` for a quick multiple-choice prompt or `questions_json` for a multi-step interview), the normalized `InterviewPrompt` JSON is persisted as an `interview_prompt` tool message and the turn exits cleanly into the durable `waiting_input` state—releasing the LLM slot and Pod container hold so an unanswered question consumes zero compute and survives Control Plane restarts.
 - **Structured Resume (`POST /api/bots/{botID}/interview-reply`):** Submitting the interactive card delivers an `<event type="interview_response" interview_id="...">` Markdown summary at `PriorityUI`, immediately waking the bot to continue with the user's choices.
 - **Diagrams, Vector Drawings & Pod Images:** Bots can emit ` ```mermaid ` diagrams, ` ```svg ` vector drawings/charts/schematics, or generate `.png`/`.svg`/`.webp`/`.jpg` files inside `/workspace/...` (served authenticated and Pod-isolated via `GET /api/pods/{podID}/files?path=/workspace/...` with strict `nosniff` and `Content-Security-Policy` headers, §4.1). Users can also sketch or annotate images directly in the browser (with a screen-only guide grid never baked into exported PNGs) and attach them via `POST /api/pods/{podID}/media`: attached images are passed directly to multimodal models as OpenAI `image_url` base64 parts (routing automatically to the bot's configured vision model `vision_llm_model_id` when set, and surfacing clear upstream `Logs` + inline error notices if an endpoint lacks `mmproj` rather than burning tool loops on ad-hoc scripts).
+  - **Rendering is bounded:** a chat reply and a task's deliverable go through one renderer. A text made to be slow (thousands of `**` never closed) costs `marked` the square of its length, so what it may search and rewrite is counted for each text; past the bound the rest of its marks stay as they are written, escaped. Real documents stay far below it.
+  - **A drawing is hostile until written anew:** the source of a ` ```svg ` block (in a chat or in a task's deliverable) and of an `.svg` opened in Files is read as XML, but the page reads what it is given as HTML, and what is a comment, CDATA or the text of a `<style>` to the one can be live tags to the other. So `sanitizeSVG` (`web/safe-svg.js`) passes no markup on: it only looks at the XML tree and writes new markup from it, made of an allow-list of SVG elements and attributes, quoted and escaped, with text only where text is drawn (no tags at all inside `<title>` and `<desc>`), so both languages read it alike. No scripts, styles, foreign elements, handlers, classes or `data-` attributes; links go to http(s) or a part of the drawing, everything else that names something (`use`, `url()`) only to a part of the drawing; ids get a prefix of the drawing's own; an animation may change shapes and colours, never an address or the outermost `<svg>` (a reference with a `%` in it is dropped, as the browser would look for another name). The simple rules of the drawing's own `<style>` become attributes of the elements they match. What a drawing may cost is bounded too: past 2 million looks at elements for its style rules, or 2 million characters put on elements by them, it is shown without those rules, and a `<use>` that would take the elements added by `<use>`s past 20,000 is left out. Embedded `data:` images are dropped.
+  - **Mermaid runs outside of the page:** it puts text of the diagram into its document as HTML while it draws, so it does that in a hidden frame with `sandbox="allow-scripts"` (an origin of its own: no session, no page) and a policy that loads nothing and runs no inline handlers (`web/mermaid-frame.js`). The page takes a string back and shows it only as an `<img>`, where no script runs and nothing is loaded; so links in a diagram cannot be clicked. A diagram not drawn within 20 seconds shows its source, and the next one gets a new frame.
 
 ### 6.4 Near-Realtime Voice Transcription (`CohereLabs/cohere-transcribe-2.0`)
 - **Transformers FastAPI Sidecar (`deploy/transcribe/`):** Runs [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (or `cohere-transcribe-2.0-nano`) on `mrfusion-docker-nvidia` via NVIDIA CDI (`devices: [nvidia.com/gpu=all]`), exposing an OpenAI-compatible `POST /v1/audio/transcriptions` endpoint. Includes a sub-millisecond in-memory 16 kHz WAV PCM fast path (`soundfile`) for live streaming windows alongside `ffmpeg` resampling for arbitrary browser formats, `transcript_mode="clean"` (removing spoken fillers like `"uh"` for crisp prompt dictation), `audio_chunk_index` rejoining for >35 s monologues, ~4.5 GB BF16 VRAM footprint alongside `Qwen4-35B-A3B`, and optional `COHERE_ASR_IDLE_UNLOAD_SECONDS` auto-unload.
@@ -1287,13 +1290,21 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   and task threads (Started / Completed / Closed / Reopened / Renamed), with a
   non-clickable `(deleted)` card when the task no longer exists and a bottom
   **completion card** on a closed task's own thread (summary + facts + Reopen).
+  The deliverable on both cards is rendered as Markdown, sanitised like a bot's
+  reply; its copy button gives the Markdown source. Summary and facts are plain
+  text.
 - **Close Task modal:** Close in the task's ⋯ menu (on its tile title bar or
   its sidebar row) opens a **Close Task** modal with a `Notify parent bot`
   checkbox (unchecked by default, so ongoing tasks close quietly with one
   click). When checked, optional *Note / summary* and *Deliverable / output*
   fields appear (the output placeholder notes the latest reply is auto-captured
   when blank); the submit button reads *Close Task* or *Close & Notify Parent*
-  and posts `{ notify_parent, summary, output }`.
+  and posts `{ notify_parent, summary, output }`. Until the server
+  answers the button has a spinner and does nothing more, and keeps the focus;
+  the dialog can be dismissed (Cancel, ×, Escape: the close goes on), but not
+  opened again for that task. A failure is shown in the dialog, or only as a
+  toast if it was dismissed. After 30 seconds without an answer the dialog says
+  so and can be used again; the answer still counts when it comes.
 - **Whitelisted composer slash commands:** the composer matches only the
   whitelisted `/task` and `/interview` commands (plus autocomplete); any other
   `/`-prefixed text (`/workspace/…`, `/etc/hosts`, `/unknown`) is passed straight
@@ -1333,11 +1344,18 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     the tiles while the Pod is locked) and the tile switcher's "＋ … tile"
     entries when tiles are collapsed. A new tool tile stays bound to its Pod
     and goes beside the focused tile (or fills the grid in an empty workspace).
-    A Pod row's green `>_` focuses (or, on a narrow window, shows) the Pod's
-    terminal tile, picking the focused one for that Pod first, else its first
-    terminal tile, and adds one when none is open (including in an empty
-    workspace with no chat tile).
-    **Shift+click** on `>_` always adds a new terminal tile. None of these
+    A Pod row's `>_` follows the rule of a click on a conversation (see
+    "Sticky conversations"): it focuses (or, on a narrow window, shows) the
+    Pod's terminal tile in the active workspace, picking the focused one for
+    that Pod first, else its first terminal tile; when that workspace has none,
+    it switches to the first workspace in tab order that has one and focuses
+    its first there; and it adds one to the active workspace when none
+    is open anywhere (including in an empty workspace with no chat tile).
+    **Shift+click** on `>_` always adds a new terminal tile to the active
+    workspace. The keyboard goes to the tile the user last asked for, once its
+    terminal is ready, and to no terminal they did not ask for: one that merely
+    connects (in the workspace switched to, after a reload) does not take it,
+    unless its tile is the only one there. None of these
     starts tmux or wakes the container: the tile's own **Start** does.
   - **The old sidebar's layout moves in once:** a browser that had the right
     sidebar open keeps its tools. On the first Pod refresh that finds a chat
@@ -1910,7 +1928,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 - **Main Thread Pane (Selected Bot — Uncluttered Studio View):**
   - Collapsible Pods sidebar (`Ctrl+B` / `Cmd+B`) for distraction-free focus, non-destructive DOM slot updates that preserve drafts/attachments across live SSE events, and smart scroll tracking (`↓ Latest` pill when scrolled up).
   - **Stable Single-Line Turn Header (Thought · Steps · Timestamp) & Inline Tool Failure Logging:** Raw `#seq` database IDs are hidden; each assistant turn keeps `Thought` locked in slot 1 and `Steps` (`N steps` + `✕ K failed`) locked in slot 2 so chips never swap positions between thinking and tool execution. While a turn is in flight before prose streams, a calm 4-line live progress box displays active tool status and live streaming chain-of-thought; multi-step turns retain accumulated thoughts across tool calls, and any failed tool call (`error: ...` or non-zero `bash` exit code) logs an expandable red failure card directly in the chat timeline.
-  - **Full GFM Markdown, Mermaid & Vector/Image Rendering:** Bundled offline `marked` + `mermaid` rendering GFM tables, task lists, GitHub callout alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), syntax-labeled code blocks with one-click copy, interactive ` ```mermaid ` and sanitized ` ```svg ` visual cards (diagram/source toggle, zoom lightbox, SVG download), and Pod `/workspace/...` images with zoom and one-click annotation.
+  - **Full GFM Markdown, Mermaid & Vector/Image Rendering:** Bundled offline `marked` + `mermaid` rendering GFM tables, task lists, GitHub callout alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), syntax-labeled code blocks with one-click copy, interactive ` ```mermaid ` and sanitized ` ```svg ` visual cards (diagram/source toggle, zoom lightbox, SVG download), and Pod `/workspace/...` images with zoom and one-click annotation. Rendering stays quick with hostile text: a mark that nothing ends is known without a search for its end, and what remains of marked's searching is bounded per text, far above what pasted logs or code need.
   - **HTML5 Canvas Drawing & Annotation Studio (`✏️ Draw`):** Built-in browser canvas for freehand pen, highlighter, arrows, lines, shapes, text labels, and screenshot/diagram annotation, plus clipboard paste and drag-and-drop image attachments.
   - **Near-Realtime Voice Prompt Dictation (`🎙` / `Alt+M`):** Web Audio 16 kHz PCM capture + live waveform bar streams rolling WAV windows to `POST /api/transcribe` (`CohereLabs/cohere-transcribe-2.0`, `transcript_mode="clean"`), showing words live at the composer cursor (or inside Interview `Other…` / `Notes` inputs) as you speak, with an optional hands-free `⚡ Auto-send` toggle.
   - **Interactive Multiple-Choice & Interview Wizard:** Inline single-question radio/checkbox cards and multi-step `Question X of N` interview steppers (with `Recommended` badges, custom `Other…` inputs, notes, and a `🎯 Interview me` / `/interview` composer trigger), plus live SSE token streaming, expandable compaction checkpoint dividers, and a `■` Stop button in each chat tile's title bar.

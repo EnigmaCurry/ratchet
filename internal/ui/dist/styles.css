@@ -1539,6 +1539,8 @@ body.ui-dragging .pod-preview-canvas {
 }
 .btn:hover { background: var(--bg-3); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn[aria-busy="true"] { opacity: 0.8; cursor: progress; }
+.btn.primary > .spinner { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover { background: #3f8de4; }
 .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
@@ -2546,7 +2548,7 @@ button.turn-live-status:hover {
 .visual-body.source pre { margin: 0; padding: 0; background: transparent; font-family: var(--mono); font-size: calc(12px * var(--chat-text-scale)); overflow-x: auto; }
 .visual-body.source code { background: transparent; padding: 0; color: var(--text-dim); }
 .mermaid-render { display: flex; justify-content: center; overflow-x: auto; }
-.mermaid-render svg { max-width: 100%; height: auto; }
+.mermaid-render img { max-width: 100%; height: auto; }
 .visual-loading { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 12.5px; }
 .visual-error { color: var(--amber); font-size: 12.5px; padding: 4px 0; }
 .svg-render { display: flex; justify-content: center; }
@@ -7163,7 +7165,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   color: var(--text-dim);
   line-height: 1.5;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
   max-height: 420px;
   overflow-y: auto;
 }
